@@ -6258,6 +6258,106 @@ mod tests {
         Ok(())
     }
 
+    /// 固定目标上下文、不同无关 owner 数量的冷/暖扫描计数与耗时。
+    ///
+    /// debug profile、单机同构建内相对比较；不用于 release 生产数值。它验证的是
+    /// 目标性质：暖态 load/CAS 的 owner 扫描次数与无关 owner 数量无关（恒为 0），
+    /// 冷态仍是一次 O(N) 权威扫描。
+    #[tokio::test]
+    #[ignore = "profile measurement; run explicitly with --ignored"]
+    async fn owner_count_scaling_profile() -> crate::error::Result<()> {
+        fn managed_owner(
+            runtime_state_id: &str,
+            scope_id: &str,
+        ) -> crate::error::Result<RuntimeStateOwner> {
+            Ok(RuntimeStateOwner {
+                version: RUNTIME_STATE_RECORD_VERSION,
+                runtime_state_id: runtime_state_id.to_string(),
+                scope_id: scope_id.to_string(),
+                phase: RuntimeStatePhase::Active,
+                checkpoint: Some(managed_checkpoint(runtime_state_id, "scaling")?),
+                state_version: RuntimeStateVersion::Managed { revision: 1 },
+                conversation_epoch: Some(1),
+                scope_revision: 1,
+                scope_lifecycle: RuntimeScopeLifecycle::Active,
+                cas_expected_state_version: None,
+                cas_expected_scope_revision: 0,
+                transcript_ack_proof: None,
+            })
+        }
+        for owners in [1_usize, 10, 100] {
+            let temp = tempfile::tempdir().map_err(FileRuntimeStateStore::to_react_err)?;
+            let store = FileRuntimeStateStore::new(temp.path())?;
+            let scope_id = "scaling-scope".to_string();
+            let target_id = "scaling-target".to_string();
+            let bytes = serde_json::to_vec_pretty(&managed_owner(&target_id, &scope_id)?)
+                .map_err(|error| FileRuntimeStateStore::invalid_state(error.to_string()))?;
+            std::fs::write(store.runtime_owner_path(&target_id)?, &bytes)
+                .map_err(FileRuntimeStateStore::to_react_err)?;
+            for index in 1..owners {
+                let id = format!("scaling-owner-{index}");
+                let bytes = serde_json::to_vec_pretty(&managed_owner(&id, &scope_id)?)
+                    .map_err(|error| FileRuntimeStateStore::invalid_state(error.to_string()))?;
+                std::fs::write(store.runtime_owner_path(&id)?, &bytes)
+                    .map_err(FileRuntimeStateStore::to_react_err)?;
+            }
+            let mut samples = Vec::new();
+            for phase in ["cold", "warm"] {
+                let started = std::time::Instant::now();
+                let before = store.runtime_scans_for_test();
+                let call =
+                    crate::memory::PersistenceCallContext::with_timeout(Duration::from_secs(10))?;
+                let loaded = store
+                    .load_runtime_state_with_context(call, &scope_id, &target_id)
+                    .await?
+                    .ok_or_else(|| {
+                        FileRuntimeStateStore::invalid_state("scaling target owner missing")
+                    })?;
+                let expected_state_version = match loaded.version {
+                    RuntimeStateVersion::Managed { revision } => {
+                        RuntimeStateExpectedVersion::Managed { revision }
+                    }
+                    _ => {
+                        return Err(FileRuntimeStateStore::invalid_state(
+                            "scaling target must be managed",
+                        ));
+                    }
+                };
+                let mut checkpoint = loaded.checkpoint.ok_or_else(|| {
+                    FileRuntimeStateStore::invalid_state("scaling target checkpoint missing")
+                })?;
+                checkpoint.timestamp += chrono::Duration::milliseconds(1);
+                let receipt = store
+                    .compare_and_save_checkpoint_with_context(
+                        call,
+                        RuntimeCheckpointCasRequest {
+                            managed_import: None,
+                            scope_id: scope_id.clone(),
+                            runtime_state_id: target_id.clone(),
+                            conversation_epoch: Some(1),
+                            expected_scope_revision: loaded.scope.revision,
+                            expected_state_version,
+                            checkpoint,
+                        },
+                    )
+                    .await?;
+                assert_eq!(receipt.status, RuntimeCheckpointCasStatus::Applied);
+                samples.push((
+                    phase,
+                    started.elapsed(),
+                    store.runtime_scans_for_test() - before,
+                ));
+            }
+            for (phase, elapsed, scans) in samples {
+                eprintln!(
+                    "OWNER_SCALING owners={owners} phase={phase} elapsed_ms={} scans={scans}",
+                    elapsed.as_millis()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// 显式选择的脱敏观测：只复制原 owner 到临时 Store，原文件全程只读。
     #[tokio::test]
     #[ignore = "requires explicit ECHO_RELIABILITY_SAMPLE, runs only in a frozen profile window"]
