@@ -200,8 +200,7 @@ complete on framework `main`.
 
 本节只补记 ACK 结算路径的成本与投影降级，不改变上文已 Accepted 的合同：
 operation identity、payload digest、conversation epoch、scope revision、cursor、
-retirement fence、proof 与 receipt 形状均保持原样。该行为在本分支源码实现，
-完整门禁、A/B 性能矩阵与 App 验收未执行。
+retirement fence、proof 与 receipt 形状均保持原样。该行为在本分支源码实现；定向、根库、合并门禁、A/B 性能矩阵与 App 验收按各自实际回执分别记录。
 
 ### 背景：一次真实超时
 
@@ -213,20 +212,14 @@ retirement fence、proof 与 receipt 形状均保持原样。该行为在本分�
 
 ### 决策
 
-1. **ACK 单次解析。** 同一次 `acknowledge_transcript_projection` 内，请求
-   payload 只调用一次 `restore_managed_runtime_payload`，供 pending 校验与
-   owner 写共用；目标 owner 的 payload 也只解码一次，`validate_transcript_ack`
-   改为接收调用方已解码的 payload。scope reconcile 与 generation 定位复用同
-   一次 `runtime_records_sync` 的扫描结果；扫描命中即使用该记录，未命中仍走
-   权威读取，以免把 Unmanaged deleting 墓碑当成不存在。既有不变量全部保留：
-   operation/payload digest、conversation epoch、scope revision、`cursor_after`、
-   messages、`active_skills`/`blocked_reason`/`working_dir`、retirement fence
-   与 proof 结构校验。
-2. **提交后不再同步物化 `_scope_index`。** ACK 成功只耐久提交 runtime owner
-   与 scope owner；`_scope_index` 是可重建投影，ACK 不再同步物化该投影（也不再
-   为此做全库扫描）。其缺失、损坏或只读都不改变保存确认，也不得据此撤销已提交
-   事实；枚举与恢复入口按需从 owner 权威重建。当前框架内没有该投影的读取点，
-   它只被写入。
+1. **同操作解析结果复用。** CAS 和 ACK 的请求解析放入原 keyed blocking 执行器，
+   目标 owner 读取/校验返回其已解析 payload，transition、proof 与 writer 使用同一个
+   不可变结果。带 ACK proof 的 owner 不重复恢复 payload；冷恢复的原目标同样复用。
+   operation/digest、epoch/revision、cursor、原生正文、技能、阻塞原因和 cwd 的校验均保留，
+   不能跨 revision 复用旧结果。scope admission 仍校验本 scope 的实际 generation。
+2. **提交后不再同步物化 `_scope_index`。** prepare CAS 与 ACK 都只等待必要的 runtime
+   owner 和 scope owner 耐久提交；可重建索引由原枚举/恢复入口按需补全。索引缺失、损坏
+   或慢写不进入这两个正常回执路径。目录恢复准入与短临界区见 ADR 0006。
 3. **ACK 超时后用原请求再核对一次。** effect deadline（总预算减去 2 秒的
    `PERSISTENCE_FAILURE_RECORD_RESERVE`）到期时，仅当总 deadline 仍有剩余预算，
    协调器才在剩余预算内至多再用同一 `RuntimeTranscriptAckRequest`（同一

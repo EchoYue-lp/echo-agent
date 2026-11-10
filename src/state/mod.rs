@@ -22,6 +22,19 @@ use sha2::{Digest, Sha256};
 
 const RUNTIME_STATE_OPERATION_SCHEMA_VERSION: u16 = 1;
 
+#[cfg(test)]
+fn managed_payload_restore_counts_for_test<T>(
+    observe: impl FnOnce(&mut std::collections::HashMap<String, usize>) -> T,
+) -> T {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    let mut counts = COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    observe(&mut counts)
+}
+
 /// 仅记录阶段与预算；不包含正文，也不把离开阶段当成提交成功。
 /// Drop 在错误和调用方撤回时同样记录，物理提交仍以原 Store 回执为准。
 pub(crate) struct PersistenceStage {
@@ -328,6 +341,11 @@ impl AgentCheckpoint {
     pub fn restore_managed_runtime_payload(
         &self,
     ) -> crate::error::Result<ManagedAgentCheckpointPayload> {
+        #[cfg(test)]
+        managed_payload_restore_counts_for_test(|counts| {
+            let count = counts.entry(self.conversation_id.clone()).or_default();
+            *count += 1;
+        });
         let payload = self.restore_payload()?;
         validate_tool_message_pairing(&payload.messages)?;
         self.validate_transcript_projection(payload.transcript_projection.as_ref())?;

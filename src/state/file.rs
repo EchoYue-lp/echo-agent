@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use super::{
     AgentCheckpoint, ManagedRuntimeStateSnapshot, RuntimeCheckpointCasReceipt,
@@ -104,6 +104,18 @@ struct RuntimeScopeOwner {
     completed_retirements: Vec<ScopeRetirementReceipt>,
 }
 
+/// 仅在同次 blocking 操作中传递已校验的正文；不进入暖态目录或持久化格式。
+struct DecodedRuntimeOwner {
+    owner: RuntimeStateOwner,
+    payload: Option<super::ManagedAgentCheckpointPayload>,
+}
+
+/// 冷恢复在分片锁之前独占准入；暖态操作共享准入，目录锁只保护元数据。
+enum RuntimeRecoveryAdmission<'a> {
+    Warm { _guard: RwLockReadGuard<'a, ()> },
+    Cold { _guard: RwLockWriteGuard<'a, ()> },
+}
+
 /// 暖态目录里一个 scope 的聚合视图。
 ///
 /// 只保存 `_runtime_owners` 中该 scope 见到的最高 `scope_revision` 及对应
@@ -137,6 +149,7 @@ struct WarmRuntime {
 ///   置位后任何 scope 都不得命中，下一次操作回退权威扫描并重建。
 #[derive(Default)]
 struct WarmDirectory {
+    initialized: bool,
     scopes: HashMap<String, WarmScope>,
     runtimes: HashMap<String, WarmRuntime>,
     poisoned: bool,
@@ -192,16 +205,17 @@ impl WarmDirectory {
 
     /// 使一个 scope 失效：移除聚合与它名下的全部 runtime 定位。
     fn invalidate_scope(&mut self, scope_id: &str) {
+        self.initialized = false;
         self.scopes.remove(scope_id);
         self.runtimes
             .retain(|_, runtime| runtime.scope_id != scope_id);
     }
 
-    /// 整表重建：以一次完整权威扫描的结果替换目录。
-    ///
-    /// 调用方必须持有目录锁执行扫描（见 `runtime_records_sync`），这样扫描
-    /// 期间不会有吸收点插入新 owner，避免"扫描看不到、目录又没记上"。
-    fn rebuild_from_records(&mut self, records: &[RuntimeStateOwner]) {
+    /// 冷恢复独占准入期间扫描完成后，短时锁内只发布已校验的元数据。
+    fn rebuild_from_records<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = &'a RuntimeStateOwner>,
+    ) {
         let mut scopes = HashMap::new();
         let mut runtimes = HashMap::new();
         for record in records {
@@ -225,6 +239,7 @@ impl WarmDirectory {
         self.scopes = scopes;
         self.runtimes = runtimes;
         self.poisoned = false;
+        self.initialized = true;
     }
 }
 
@@ -234,10 +249,11 @@ impl WarmDirectory {
 /// before entering latency-sensitive async work, or call it from a blocking
 /// setup task. The [`RuntimeStateStore`] methods offload their file operations.
 struct FileRuntimeStateAuthority {
+    recovery: RwLock<()>,
     scope_shards: [Mutex<()>; RUNTIME_STATE_SHARDS],
     shards: [Mutex<()>; RUNTIME_STATE_SHARDS],
-    /// 暖态目录的叶子锁：持它时不得再获取 scope/runtime 锁，锁序固定为
-    /// scope → runtime → warm，避免与既有锁序成环。
+    /// 锁序：recovery 准入 → scope → runtime → warm。warm 不跨正文 I/O，
+    /// 冷恢复只能在取得 scope/runtime 分片之前进入，禁止锁升级。
     warm: Mutex<WarmDirectory>,
     _lease: ExclusiveFileLease,
 }
@@ -245,6 +261,7 @@ struct FileRuntimeStateAuthority {
 impl FileRuntimeStateAuthority {
     fn new(lease: ExclusiveFileLease) -> Self {
         Self {
+            recovery: RwLock::new(()),
             scope_shards: std::array::from_fn(|_| Mutex::new(())),
             shards: std::array::from_fn(|_| Mutex::new(())),
             warm: Mutex::new(WarmDirectory::default()),
@@ -269,6 +286,8 @@ pub struct FileRuntimeStateStore {
     /// It is not a production counter and never affects behaviour.
     #[cfg(test)]
     runtime_scans: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    scan_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl FileRuntimeStateStore {
@@ -307,6 +326,8 @@ impl FileRuntimeStateStore {
             call_context: None,
             #[cfg(test)]
             runtime_scans: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            scan_hook: None,
         })
     }
 
@@ -379,6 +400,7 @@ impl FileRuntimeStateStore {
     fn warm_directory_invalidate_all(&self) {
         let mut warm = self.lock_warm_directory();
         warm.poisoned = true;
+        warm.initialized = false;
         warm.scopes.clear();
         warm.runtimes.clear();
     }
@@ -407,73 +429,108 @@ impl FileRuntimeStateStore {
             .as_ref()
             .map(|record| record.authority.revision)
             .unwrap_or(0);
-        if warm_scope.is_some_and(|warm_scope| warm_scope.revision <= record_revision) {
+        let known_absent = {
+            let warm = self.lock_warm_directory();
+            warm.initialized && !warm.poisoned && !warm.scopes.contains_key(scope_id)
+        };
+        if known_absent
+            || warm_scope.is_some_and(|warm_scope| warm_scope.revision <= record_revision)
+        {
             return Ok(record);
         }
         let owners = self.runtime_records_sync()?;
         self.reconcile_scope_owner_from_records_sync(scope_id, &owners)
     }
 
-    /// 从暖态目录派生 `_scope_index` 的身份集合；目录不可用时回退权威扫描。
-    fn reconcile_scope_index_from_directory_sync(
+    fn managed_recovery_admission(
         &self,
-        scope_id: &str,
-    ) -> crate::error::Result<()> {
-        let runtime_state_ids = {
+        target: &str,
+    ) -> crate::error::Result<(
+        RuntimeRecoveryAdmission<'_>,
+        Option<Vec<DecodedRuntimeOwner>>,
+    )> {
+        let guard = self.authority.recovery.read().map_err(|error| {
+            Self::to_react_err(format!("runtime recovery admission poisoned: {error}"))
+        })?;
+        self.ensure_active_deadline("runtime recovery read admission")?;
+        let ready = {
             let warm = self.lock_warm_directory();
-            if warm.poisoned || !warm.scopes.contains_key(scope_id) {
-                None
-            } else {
-                Some(
-                    warm.runtimes
-                        .iter()
-                        .filter(|(_, runtime)| runtime.scope_id == scope_id)
-                        .map(|(runtime_state_id, _)| runtime_state_id.clone())
-                        .collect::<BTreeSet<_>>(),
-                )
-            }
+            warm.initialized && !warm.poisoned
         };
-        match runtime_state_ids {
-            Some(runtime_state_ids) => self.write_scope_index_sync(&RuntimeStateScopeIndex {
-                version: SCOPE_INDEX_VERSION,
-                scope_id: scope_id.to_string(),
-                runtime_state_ids,
-            }),
-            None => {
-                let records = self.runtime_records_sync()?;
-                self.reconcile_scope_index_sync(scope_id, &records)
-            }
+        if ready {
+            return Ok((RuntimeRecoveryAdmission::Warm { _guard: guard }, None));
         }
+        drop(guard);
+        let guard = self.authority.recovery.write().map_err(|error| {
+            Self::to_react_err(format!("runtime recovery admission poisoned: {error}"))
+        })?;
+        self.ensure_active_deadline("runtime recovery write admission")?;
+        let ready = {
+            let warm = self.lock_warm_directory();
+            warm.initialized && !warm.poisoned
+        };
+        let recovered = if ready {
+            None
+        } else {
+            let recovered = self.runtime_records_with_payload_sync(Some(target))?;
+            self.ensure_active_deadline("runtime recovery scan completion")?;
+            // 所有真实变更都在 recovery 共享准入内；独占恢复时没有并发 writer。
+            // 正文离开此冷操作即丢弃，只把小元数据发布到目录。
+            self.lock_warm_directory()
+                .rebuild_from_records(recovered.iter().map(|record| &record.owner));
+            Some(recovered)
+        };
+        // 冷操作保持独占准入直到原操作完成，允许复用刚校验的目标且不出现失效窗口。
+        Ok((RuntimeRecoveryAdmission::Cold { _guard: guard }, recovered))
     }
 
-    /// 用暖态目录重写 `_scope_index`；目录不可用时回退权威扫描。
-    /// 投影写失败只告警，owner/scope 记录仍是权威，不影响本次操作结果。
-    fn repair_scope_index_from_directory_best_effort(&self, scope_id: &str) {
-        if let Err(error) = self.reconcile_scope_index_from_directory_sync(scope_id) {
-            tracing::warn!(
-                %scope_id,
-                %error,
-                "runtime scope projection repair failed; owner records remain authoritative"
+    fn run_managed_blocking<'a, T, F>(
+        &'a self,
+        runtime_state_id: String,
+        operation: F,
+    ) -> BoxFuture<'a, crate::error::Result<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(Self, String, Option<DecodedRuntimeOwner>, bool) -> crate::error::Result<T>
+            + Send
+            + 'static,
+    {
+        let store = self.clone();
+        Box::pin(async move {
+            store.ensure_active_deadline("managed runtime admission")?;
+            let safe = safe_segment(&runtime_state_id)?;
+            let key = BlockingFileOperationKey::new(
+                "runtime-state",
+                store.base.clone(),
+                BlockingFileOperationScope::Entity(safe),
             );
-        }
+            run_keyed_file_operation(key, move || {
+                let authority = store.clone();
+                let (_admission, recovered) =
+                    authority.managed_recovery_admission(&runtime_state_id)?;
+                store.ensure_active_deadline("managed runtime durable work")?;
+                let cold = recovered.is_some();
+                let target = recovered.and_then(|records| {
+                    records
+                        .into_iter()
+                        .find(|record| record.owner.runtime_state_id == runtime_state_id)
+                });
+                operation(store, runtime_state_id, target, cold)
+            })
+            .await
+            .map_err(Self::to_react_err)?
+        })
     }
 
     fn commit_checkpoint_cas<'a>(
         &'a self,
         request: RuntimeCheckpointCasRequest,
     ) -> BoxFuture<'a, crate::error::Result<RuntimeCheckpointCasReceipt>> {
-        // One decode of the incoming payload is reused by every later stage of
-        // this CAS (pending-transition check, owner validation, write).
-        let validation = self
-            .call_context
-            .map(|context| super::PersistenceStage::new(context, "cas_validate"));
-        let request_payload = match Self::validate_checkpoint_cas_request(&request) {
-            Ok(payload) => payload,
-            Err(error) => return Box::pin(async move { Err(error) }),
-        };
-        drop(validation);
         let runtime_state_id = request.runtime_state_id.clone();
-        self.run_blocking(runtime_state_id, move |store, runtime_state_id| {
+        self.run_managed_blocking(runtime_state_id, move |store, runtime_state_id, recovered, _cold| {
+            let validation = store.call_context.map(|context| super::PersistenceStage::new(context, "cas_validate"));
+            let request_payload = Self::validate_checkpoint_cas_request(&request)?;
+            drop(validation);
             let span = tracing::debug_span!("runtime_checkpoint_cas", scope_hash = %format!("{:x}", Sha256::digest(request.scope_id.as_bytes())), runtime_hash = %format!("{:x}", Sha256::digest(runtime_state_id.as_bytes())));
             let _entered = span.enter();
             let _scope = store.lock_scope(&request.scope_id)?;
@@ -482,14 +539,13 @@ impl FileRuntimeStateStore {
             let _cas_stage = store
                 .call_context
                 .map(|context| super::PersistenceStage::new(context, "cas_physical"));
-            // 暖态目录命中时不做全库 owner 扫描：目录只提供 scope 聚合与定位，
-            // 目标 owner 仍然逐次真实读取并全量校验（`read_live_runtime_owner_sync`
-            // → `validate_loaded_runtime_owner`）。目录缺失/不可用/无法安全推导时
-            // 回退一次权威扫描，扫描结果复用给下面的索引投影。
+            // 暖态只读取目标；冷恢复借用同次扫描已经校验的目标与 payload。
+            // 目录只保元数据，不能替代真实 owner 校验或提交回执。
             let mut scope_record =
                 store.reconcile_scope_owner_hot_path_sync(&request.scope_id)?;
-            let owner = store.read_live_runtime_owner_sync(&runtime_state_id)?;
-            if let Some(owner) = owner.as_ref()
+            let decoded = store.read_live_runtime_owner_with_payload_sync(&runtime_state_id, recovered)?;
+            let owner = decoded.as_ref().map(|record| &record.owner);
+            if let Some(owner) = owner
                 && owner.scope_id != request.scope_id
             {
                 return Err(Self::invalid_state(format!(
@@ -500,9 +556,9 @@ impl FileRuntimeStateStore {
             let scope = Self::authority_or_unmanaged_owner(
                 &request.scope_id,
                 scope_record.as_ref(),
-                owner.as_ref(),
+                owner,
             );
-            let current_version = owner.as_ref().map(Self::owner_state_version).transpose()?;
+            let current_version = owner.map(Self::owner_state_version).transpose()?;
             if let Some(RuntimeStateVersion::Retired { .. }) = current_version.as_ref() {
                 return Ok(RuntimeCheckpointCasReceipt {
                     scope,
@@ -538,7 +594,7 @@ impl FileRuntimeStateStore {
                     status: RuntimeCheckpointCasStatus::ScopeFenced,
                 });
             }
-            if let Some(owner) = owner.as_ref()
+            if let Some(owner) = owner
                 && Self::is_direct_cas_replay(owner, &request)?
             {
                 return Ok(RuntimeCheckpointCasReceipt {
@@ -565,9 +621,10 @@ impl FileRuntimeStateStore {
                 });
             }
             Self::validate_pending_transition(
-                owner.as_ref(),
+                owner,
                 &request.checkpoint,
                 &request_payload,
+                decoded.as_ref().and_then(|record| record.payload.as_ref()),
             )?;
             let current_state_revision = current_version
                 .as_ref()
@@ -611,9 +668,7 @@ impl FileRuntimeStateStore {
                 current_retirement: None,
                 completed_retirements,
             })?;
-            // `_scope_index` 是可重建投影：从已经吸收本次写入的暖态目录重写，
-            // 绝不为派生投影再扫一遍；目录不可用时才回退权威扫描。
-            store.repair_scope_index_from_directory_best_effort(&request.scope_id);
+            // 辅助索引由枚举/恢复按需物化，不进入 prepare 的提交回执路径。
             Ok(RuntimeCheckpointCasReceipt {
                 scope: authority,
                 runtime_state_id,
@@ -757,10 +812,6 @@ impl FileRuntimeStateStore {
             ));
         }
         Ok(())
-    }
-
-    fn validate_runtime_owner_payload(owner: &RuntimeStateOwner) -> crate::error::Result<()> {
-        Self::validate_runtime_owner_payload_with(owner, None)
     }
 
     /// Validate one owner record.
@@ -961,24 +1012,8 @@ impl FileRuntimeStateStore {
         owner: Option<&RuntimeStateOwner>,
         checkpoint: &AgentCheckpoint,
         next: &super::ManagedAgentCheckpointPayload,
+        current: Option<&super::ManagedAgentCheckpointPayload>,
     ) -> crate::error::Result<()> {
-        let current = match owner {
-            Some(owner) if matches!(owner.state_version, RuntimeStateVersion::Managed { .. }) => {
-                Some(
-                    owner
-                        .checkpoint
-                        .as_ref()
-                        .ok_or_else(|| {
-                            Self::invalid_state(format!(
-                                "managed runtime state {} lost its checkpoint",
-                                owner.runtime_state_id
-                            ))
-                        })?
-                        .restore_managed_runtime_payload()?,
-                )
-            }
-            _ => None,
-        };
         let current_revision = owner
             .map(|owner| Self::state_revision(&owner.state_version))
             .unwrap_or(0);
@@ -1441,6 +1476,15 @@ impl FileRuntimeStateStore {
         &self,
         runtime_state_id: &str,
     ) -> crate::error::Result<Option<RuntimeStateOwner>> {
+        Ok(self
+            .read_runtime_owner_with_payload_sync(runtime_state_id)?
+            .map(|record| record.owner))
+    }
+
+    fn read_runtime_owner_with_payload_sync(
+        &self,
+        runtime_state_id: &str,
+    ) -> crate::error::Result<Option<DecodedRuntimeOwner>> {
         let path = self.runtime_owner_path(runtime_state_id)?;
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
@@ -1455,7 +1499,7 @@ impl FileRuntimeStateStore {
                 path.display()
             )));
         }
-        Self::validate_loaded_runtime_owner(owner, &path).map(Some)
+        Self::validate_loaded_runtime_owner_with_payload(owner, &path).map(Some)
     }
 
     /// Validate one already-decoded owner record.
@@ -1464,10 +1508,10 @@ impl FileRuntimeStateStore {
     /// read and one decode per record: the scan previously re-read and re-parsed
     /// every file it had just decoded. The checks themselves are unchanged, so
     /// every record a caller may act on is still fully validated.
-    fn validate_loaded_runtime_owner(
+    fn validate_loaded_runtime_owner_with_payload(
         owner: RuntimeStateOwner,
         path: &std::path::Path,
-    ) -> crate::error::Result<RuntimeStateOwner> {
+    ) -> crate::error::Result<DecodedRuntimeOwner> {
         if owner.version != RUNTIME_STATE_RECORD_VERSION {
             return Err(Self::invalid_state(format!(
                 "unsupported runtime state owner record version at {}",
@@ -1481,25 +1525,11 @@ impl FileRuntimeStateStore {
                 path.display()
             )));
         }
-        if let Some(proof) = owner.transcript_ack_proof.as_ref() {
-            let checkpoint = owner.checkpoint.as_ref().ok_or_else(|| {
-                Self::invalid_state(format!(
-                    "acknowledged runtime state is missing checkpoint at {}",
-                    path.display()
-                ))
-            })?;
-            let payload = checkpoint.restore_managed_runtime_payload()?;
-            if proof.operation_id.trim().is_empty()
-                || proof.payload_digest.trim().is_empty()
-                || !matches!(owner.state_version, RuntimeStateVersion::Managed { .. })
-                || payload.pending_transcript_projection.is_some()
-            {
-                return Err(Self::invalid_state(format!(
-                    "runtime transcript acknowledgement proof is corrupt at {}",
-                    path.display()
-                )));
-            }
-        }
+        let payload = owner
+            .checkpoint
+            .as_ref()
+            .map(AgentCheckpoint::restore_managed_runtime_payload)
+            .transpose()?;
         match owner.phase {
             RuntimeStatePhase::Active => {
                 if owner
@@ -1531,8 +1561,8 @@ impl FileRuntimeStateStore {
                 }
             }
         }
-        Self::validate_runtime_owner_payload(&owner)?;
-        Ok(owner)
+        Self::validate_runtime_owner_payload_with(&owner, payload.as_ref())?;
+        Ok(DecodedRuntimeOwner { owner, payload })
     }
 
     /// 当前Unmanaged清除崩溃切点；模式显式存在，不从旧version推断删除许可。
@@ -1540,15 +1570,38 @@ impl FileRuntimeStateStore {
         &self,
         runtime_state_id: &str,
     ) -> crate::error::Result<Option<RuntimeStateOwner>> {
-        let owner = self.read_runtime_owner_sync(runtime_state_id)?;
-        if owner.as_ref().is_some_and(|owner| {
-            matches!(owner.state_version, RuntimeStateVersion::Unmanaged { .. })
-                && owner.phase == RuntimeStatePhase::Deleting
+        Ok(self
+            .read_live_runtime_owner_with_payload_sync(runtime_state_id, None)?
+            .map(|record| record.owner))
+    }
+
+    fn read_live_runtime_owner_with_payload_sync(
+        &self,
+        runtime_state_id: &str,
+        recovered: Option<DecodedRuntimeOwner>,
+    ) -> crate::error::Result<Option<DecodedRuntimeOwner>> {
+        let record = match recovered {
+            Some(record) => Some(record),
+            None => self.read_runtime_owner_with_payload_sync(runtime_state_id)?,
+        };
+        if record.is_none()
+            && self
+                .lock_warm_directory()
+                .runtimes
+                .contains_key(runtime_state_id)
+        {
+            self.warm_directory_invalidate_runtime(runtime_state_id);
+        }
+        if record.as_ref().is_some_and(|record| {
+            matches!(
+                record.owner.state_version,
+                RuntimeStateVersion::Unmanaged { .. }
+            ) && record.owner.phase == RuntimeStatePhase::Deleting
         }) {
             let _removed = self.remove_runtime_record_sync(runtime_state_id)?;
             return Ok(None);
         }
-        Ok(owner)
+        Ok(record)
     }
 
     fn write_runtime_owner_sync(&self, owner: &RuntimeStateOwner) -> crate::error::Result<()> {
@@ -1656,17 +1709,28 @@ impl FileRuntimeStateStore {
     }
 
     fn runtime_records_sync(&self) -> crate::error::Result<Vec<RuntimeStateOwner>> {
+        Ok(self
+            .runtime_records_with_payload_sync(None)?
+            .into_iter()
+            .map(|record| record.owner)
+            .collect())
+    }
+
+    fn runtime_records_with_payload_sync(
+        &self,
+        retain_payload_for: Option<&str>,
+    ) -> crate::error::Result<Vec<DecodedRuntimeOwner>> {
         #[cfg(test)]
         self.runtime_scans
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // 持目录锁完成整次扫描与重建：目录锁是叶子锁（持它不获取 scope/runtime
-        // 锁），因此不会与既有锁序成环；同时保证扫描期间没有吸收点插队，
-        // 扫描结果与目录快照之间不存在"扫描看不到、目录又没记上"的窗口。
-        // 已落盘但尚未吸收的 owner 会在写入点随后补进目录。
-        let mut warm = self.lock_warm_directory();
+        // 扫描不持目录锁；只有原准入层的独占冷恢复会发布完整目录。
         let _scan = self
             .call_context
             .map(|context| super::PersistenceStage::new(context, "owner_scan"));
+        #[cfg(test)]
+        if let Some(hook) = self.scan_hook.as_ref() {
+            hook();
+        }
         let root = self.base.join("_runtime_owners");
         let mut records = Vec::new();
         for entry in std::fs::read_dir(&root).map_err(Self::to_react_err)? {
@@ -1698,19 +1762,27 @@ impl FileRuntimeStateStore {
             let validation = self
                 .call_context
                 .map(|context| super::PersistenceStage::new(context, "owner_payload_validate"));
-            let validated = Self::validate_loaded_runtime_owner(record, &path)?;
+            let mut validated = Self::validate_loaded_runtime_owner_with_payload(record, &path)?;
             drop(validation);
             if matches!(
-                validated.state_version,
+                validated.owner.state_version,
                 RuntimeStateVersion::Unmanaged { .. }
-            ) && validated.phase == RuntimeStatePhase::Deleting
+            ) && validated.owner.phase == RuntimeStatePhase::Deleting
             {
                 continue;
             }
+            // 非目标正文校验后立即释放；恢复集合只保留原 owner/raw checkpoint。
+            // 只有同次冷操作的目标保留解析结果，避免叠加全库 decoded messages。
+            if retain_payload_for != Some(validated.owner.runtime_state_id.as_str()) {
+                validated.payload = None;
+            }
             records.push(validated);
         }
-        records.sort_by(|left, right| left.runtime_state_id.cmp(&right.runtime_state_id));
-        warm.rebuild_from_records(&records);
+        records.sort_by(|left, right| {
+            left.owner
+                .runtime_state_id
+                .cmp(&right.owner.runtime_state_id)
+        });
         tracing::debug!(
             owner_reads = records.len(),
             owner_decodes = records.len(),
@@ -1993,6 +2065,8 @@ impl FileRuntimeStateStore {
                 BlockingFileOperationScope::Entity(safe),
             );
             run_keyed_file_operation(key, move || {
+                let authority = store.authority.clone();
+                let _admission = authority.recovery.read().map_err(Self::to_react_err)?;
                 store.ensure_active_deadline("runtime-state entity durable work")?;
                 operation(store, conversation_id)
             })
@@ -2020,6 +2094,8 @@ impl FileRuntimeStateStore {
                 BlockingFileOperationScope::Collection(safe),
             );
             run_keyed_file_operation(key, move || {
+                let authority = store.authority.clone();
+                let _admission = authority.recovery.read().map_err(Self::to_react_err)?;
                 store.ensure_active_deadline("runtime-state scope durable work")?;
                 operation(store, scope_id)
             })
@@ -2150,47 +2226,101 @@ impl RuntimeStateStore for FileRuntimeStateStore {
     ) -> BoxFuture<'a, crate::error::Result<Option<ManagedRuntimeStateSnapshot>>> {
         let scope_id = scope_id.to_string();
         let runtime_state_id = runtime_state_id.to_string();
-        self.run_blocking(runtime_state_id, move |store, runtime_state_id| {
-            let _scope = store.lock_scope(&scope_id)?;
-            let _runtime = store.lock_runtime(&runtime_state_id)?;
-            store.ensure_active_deadline("runtime-state load after lock")?;
-            // 暖态目录命中时只读目标 owner；目录缺失/不可用时回退一次权威扫描。
-            // 目标 owner 的正文与全量校验始终走真实读取，目录不代替它。
-            let scope_record = store.reconcile_scope_owner_hot_path_sync(&scope_id)?;
-            let Some(owner) = store.read_live_runtime_owner_sync(&runtime_state_id)? else {
-                return Ok(None);
-            };
-            if owner.scope_id != scope_id {
-                return Err(Self::invalid_state(format!(
-                    "runtime state {runtime_state_id} belongs to scope {}, not {scope_id}",
-                    owner.scope_id
-                )));
-            }
-            let scope =
-                Self::authority_or_unmanaged_owner(&scope_id, scope_record.as_ref(), Some(&owner));
-            let version = Self::owner_state_version(&owner)?;
-            Ok(Some(ManagedRuntimeStateSnapshot {
-                scope,
-                runtime_state_id,
-                version,
-                checkpoint: owner.checkpoint,
-            }))
-        })
+        self.run_managed_blocking(
+            runtime_state_id,
+            move |store, runtime_state_id, recovered, _cold| {
+                let _scope = store.lock_scope(&scope_id)?;
+                let _runtime = store.lock_runtime(&runtime_state_id)?;
+                store.ensure_active_deadline("runtime-state load after lock")?;
+                // 暖态目录命中时只读目标 owner；目录缺失/不可用时回退一次权威扫描。
+                // 目标 owner 的正文与全量校验始终走真实读取，目录不代替它。
+                let scope_record = store.reconcile_scope_owner_hot_path_sync(&scope_id)?;
+                let Some(decoded) = store
+                    .read_live_runtime_owner_with_payload_sync(&runtime_state_id, recovered)?
+                else {
+                    return Ok(None);
+                };
+                let owner = decoded.owner;
+                if owner.scope_id != scope_id {
+                    return Err(Self::invalid_state(format!(
+                        "runtime state {runtime_state_id} belongs to scope {}, not {scope_id}",
+                        owner.scope_id
+                    )));
+                }
+                let scope = Self::authority_or_unmanaged_owner(
+                    &scope_id,
+                    scope_record.as_ref(),
+                    Some(&owner),
+                );
+                let version = Self::owner_state_version(&owner)?;
+                Ok(Some(ManagedRuntimeStateSnapshot {
+                    scope,
+                    runtime_state_id,
+                    version,
+                    checkpoint: owner.checkpoint,
+                }))
+            },
+        )
     }
 
     fn load_scope_authority<'a>(
         &'a self,
         scope_id: &'a str,
     ) -> BoxFuture<'a, crate::error::Result<Option<RuntimeScopeAuthority>>> {
-        self.run_scope_blocking(scope_id.to_string(), move |store, scope_id| {
+        self.run_managed_blocking(scope_id.to_string(), move |store, scope_id, _, cold| {
             let _scope = store.lock_scope(&scope_id)?;
             store.ensure_active_deadline("runtime scope load after lock")?;
-            let record = store.reconcile_scope_owner_sync(&scope_id)?;
-            if let Some(record) = record {
-                return Ok(Some(record.authority));
+            let authority = store.reconcile_scope_owner_hot_path_sync(&scope_id)?;
+            let mut synthetic: Option<RuntimeScopeAuthority> = None;
+            if cold && authority.is_none() {
+                // 冷扫描已经验证真实 owner；raw Unmanaged scope 保留原 revision=0 观察。
+                synthetic = store
+                    .lock_warm_directory()
+                    .scopes
+                    .get(&scope_id)
+                    .map(|scope| RuntimeScopeAuthority {
+                        scope_id: scope_id.clone(),
+                        conversation_epoch: scope.conversation_epoch,
+                        revision: scope.revision,
+                        lifecycle: scope.lifecycle,
+                    });
             }
-            let owners = store.runtime_records_sync()?;
-            Ok(Self::synthetic_scope_authority(&scope_id, &owners))
+            if !cold {
+                // Scope 准入只验证其自身 generation；无关 scope 的正文被排除。
+                let ids: Vec<_> = {
+                    let warm = store.lock_warm_directory();
+                    warm.runtimes
+                        .iter()
+                        .filter(|(_, runtime)| runtime.scope_id == scope_id)
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                };
+                for id in ids {
+                    let Some(owner) = store.read_runtime_owner_sync(&id)? else {
+                        // 缺失 generation 不删除稳定 scope，也不许可旧 Managed CAS 复活。
+                        store.warm_directory_invalidate_runtime(&id);
+                        continue;
+                    };
+                    if owner.scope_id != scope_id {
+                        store.warm_directory_invalidate_scope(&scope_id);
+                        return Err(Self::invalid_state(
+                            "runtime scope directory no longer matches its owner",
+                        ));
+                    }
+                    if synthetic
+                        .as_ref()
+                        .is_none_or(|current| owner.scope_revision >= current.revision)
+                    {
+                        synthetic = Some(RuntimeScopeAuthority {
+                            scope_id: scope_id.clone(),
+                            conversation_epoch: owner.conversation_epoch,
+                            revision: owner.scope_revision,
+                            lifecycle: owner.scope_lifecycle,
+                        });
+                    }
+                }
+            }
+            Ok(authority.map(|record| record.authority).or(synthetic))
         })
     }
 
@@ -2205,164 +2335,160 @@ impl RuntimeStateStore for FileRuntimeStateStore {
         &'a self,
         request: RuntimeTranscriptAckRequest,
     ) -> BoxFuture<'a, crate::error::Result<RuntimeCheckpointCasReceipt>> {
-        // One request decode is reused by the pending check and the owner
-        // write instead of decoding the same checkpoint three times.
-        let request_payload = match Self::validate_transcript_ack_request(&request) {
-            Ok(payload) => payload,
-            Err(error) => return Box::pin(async move { Err(error) }),
-        };
         let runtime_state_id = request.runtime_state_id.clone();
-        self.run_blocking(runtime_state_id, move |store, runtime_state_id| {
-            let _scope = store.lock_scope(&request.scope_id)?;
-            let _runtime = store.lock_runtime(&runtime_state_id)?;
-            store.ensure_active_deadline("runtime transcript acknowledgement after lock")?;
-            // 暖态目录命中时不做全库扫描；目标 owner 仍逐次真实读取并全量校验。
-            // 目标缺失时也走权威读取，Unmanaged deleting tombstone 因此照旧被清理，
-            // 不会被目录掩盖。
-            let mut scope_record = store.reconcile_scope_owner_hot_path_sync(&request.scope_id)?;
-            let owner = store.read_live_runtime_owner_sync(&runtime_state_id)?;
-            if let Some(owner) = owner.as_ref()
-                && owner.scope_id != request.scope_id
-            {
-                return Err(Self::invalid_state(format!(
-                    "runtime state {runtime_state_id} belongs to scope {}, not {}",
-                    owner.scope_id, request.scope_id
-                )));
-            }
-            let scope = Self::authority_or_unmanaged_owner(
-                &request.scope_id,
-                scope_record.as_ref(),
-                owner.as_ref(),
-            );
-            let current_version = owner.as_ref().map(Self::owner_state_version).transpose()?;
-            if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::GenerationRetired,
-                });
-            }
-            if scope.lifecycle != RuntimeScopeLifecycle::Active
-                || scope.conversation_epoch != Some(request.conversation_epoch)
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::ScopeFenced,
-                });
-            }
-            if let Some(owner) = owner.as_ref()
-                && owner.cas_expected_state_version.as_ref()
-                    == Some(&request.expected_state_version)
-                && owner.cas_expected_scope_revision == request.expected_scope_revision
-                && request.expected_scope_revision.checked_add(1) == Some(owner.scope_revision)
-                && owner.transcript_ack_proof.as_ref()
-                    == Some(&RuntimeTranscriptAckProof {
-                        operation_id: request.projection_receipt.operation_id.clone(),
-                        payload_digest: request.projection_receipt.payload_digest.clone(),
-                    })
-                && Self::checkpoint_is_current(owner, &request.checkpoint)?
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id,
-                    version: current_version.ok_or_else(|| {
-                        Self::invalid_state("acknowledged runtime state lost its version")
-                    })?,
-                    status: RuntimeCheckpointCasStatus::AlreadyCurrent,
-                });
-            }
-            if scope.revision != request.expected_scope_revision
-                || !Self::state_matches_expected(
-                    current_version.as_ref(),
-                    &request.expected_state_version,
-                )
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::RevisionConflict,
-                });
-            }
-            let owner = owner.as_ref().ok_or_else(|| {
-                echo_core::error::RuntimeStateError::NotFound(format!(
-                    "runtime state {runtime_state_id} is absent"
-                ))
-            })?;
-            // Decode the current owner payload once: the acknowledgement check
-            // compares it with the request payload decoded above.
-            let owner_payload = owner
-                .checkpoint
-                .as_ref()
-                .ok_or_else(|| {
-                    Self::invalid_state(format!(
-                        "managed runtime state {runtime_state_id} lost its checkpoint"
+        self.run_managed_blocking(
+            runtime_state_id,
+            move |store, runtime_state_id, recovered, _cold| {
+                let request_payload = Self::validate_transcript_ack_request(&request)?;
+                let _scope = store.lock_scope(&request.scope_id)?;
+                let _runtime = store.lock_runtime(&runtime_state_id)?;
+                store.ensure_active_deadline("runtime transcript acknowledgement after lock")?;
+                // 暖态目录命中时不做全库扫描；目标 owner 仍逐次真实读取并全量校验。
+                // 目标缺失时也走权威读取，Unmanaged deleting tombstone 因此照旧被清理，
+                // 不会被目录掩盖。
+                let mut scope_record =
+                    store.reconcile_scope_owner_hot_path_sync(&request.scope_id)?;
+                let decoded = store
+                    .read_live_runtime_owner_with_payload_sync(&runtime_state_id, recovered)?;
+                let owner = decoded.as_ref().map(|record| &record.owner);
+                if let Some(owner) = owner
+                    && owner.scope_id != request.scope_id
+                {
+                    return Err(Self::invalid_state(format!(
+                        "runtime state {runtime_state_id} belongs to scope {}, not {}",
+                        owner.scope_id, request.scope_id
+                    )));
+                }
+                let scope = Self::authority_or_unmanaged_owner(
+                    &request.scope_id,
+                    scope_record.as_ref(),
+                    owner,
+                );
+                let current_version = owner.map(Self::owner_state_version).transpose()?;
+                if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
+                    return Ok(RuntimeCheckpointCasReceipt {
+                        scope,
+                        runtime_state_id,
+                        version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                        status: RuntimeCheckpointCasStatus::GenerationRetired,
+                    });
+                }
+                if scope.lifecycle != RuntimeScopeLifecycle::Active
+                    || scope.conversation_epoch != Some(request.conversation_epoch)
+                {
+                    return Ok(RuntimeCheckpointCasReceipt {
+                        scope,
+                        runtime_state_id,
+                        version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                        status: RuntimeCheckpointCasStatus::ScopeFenced,
+                    });
+                }
+                if let Some(owner) = owner
+                    && owner.cas_expected_state_version.as_ref()
+                        == Some(&request.expected_state_version)
+                    && owner.cas_expected_scope_revision == request.expected_scope_revision
+                    && request.expected_scope_revision.checked_add(1) == Some(owner.scope_revision)
+                    && owner.transcript_ack_proof.as_ref()
+                        == Some(&RuntimeTranscriptAckProof {
+                            operation_id: request.projection_receipt.operation_id.clone(),
+                            payload_digest: request.projection_receipt.payload_digest.clone(),
+                        })
+                    && Self::checkpoint_is_current(owner, &request.checkpoint)?
+                {
+                    return Ok(RuntimeCheckpointCasReceipt {
+                        scope,
+                        runtime_state_id,
+                        version: current_version.ok_or_else(|| {
+                            Self::invalid_state("acknowledged runtime state lost its version")
+                        })?,
+                        status: RuntimeCheckpointCasStatus::AlreadyCurrent,
+                    });
+                }
+                if scope.revision != request.expected_scope_revision
+                    || !Self::state_matches_expected(
+                        current_version.as_ref(),
+                        &request.expected_state_version,
+                    )
+                {
+                    return Ok(RuntimeCheckpointCasReceipt {
+                        scope,
+                        runtime_state_id,
+                        version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                        status: RuntimeCheckpointCasStatus::RevisionConflict,
+                    });
+                }
+                let owner = owner.ok_or_else(|| {
+                    echo_core::error::RuntimeStateError::NotFound(format!(
+                        "runtime state {runtime_state_id} is absent"
                     ))
-                })?
-                .restore_managed_runtime_payload()?;
-            Self::validate_transcript_ack(owner, &request, &owner_payload, &request_payload)?;
-            let state_revision = Self::next_revision(
-                current_version
+                })?;
+                let owner_payload = decoded
                     .as_ref()
-                    .map(Self::state_revision)
-                    .unwrap_or(0),
-                &runtime_state_id,
-            )?;
-            let scope_revision = Self::next_revision(scope.revision, &request.scope_id)?;
-            let version = RuntimeStateVersion::Managed {
-                revision: state_revision,
-            };
-            let authority = RuntimeScopeAuthority {
-                scope_id: request.scope_id.clone(),
-                conversation_epoch: Some(request.conversation_epoch),
-                revision: scope_revision,
-                lifecycle: RuntimeScopeLifecycle::Active,
-            };
-            store.write_runtime_owner_with_payload_sync(
-                &RuntimeStateOwner {
-                    version: RUNTIME_STATE_RECORD_VERSION,
-                    runtime_state_id: runtime_state_id.clone(),
+                    .and_then(|record| record.payload.as_ref())
+                    .ok_or_else(|| {
+                        Self::invalid_state("managed runtime state lost its decoded payload")
+                    })?;
+                Self::validate_transcript_ack(owner, &request, owner_payload, &request_payload)?;
+                let state_revision = Self::next_revision(
+                    current_version
+                        .as_ref()
+                        .map(Self::state_revision)
+                        .unwrap_or(0),
+                    &runtime_state_id,
+                )?;
+                let scope_revision = Self::next_revision(scope.revision, &request.scope_id)?;
+                let version = RuntimeStateVersion::Managed {
+                    revision: state_revision,
+                };
+                let authority = RuntimeScopeAuthority {
                     scope_id: request.scope_id.clone(),
-                    phase: RuntimeStatePhase::Active,
-                    checkpoint: Some(request.checkpoint),
-                    state_version: version.clone(),
                     conversation_epoch: Some(request.conversation_epoch),
-                    scope_revision,
-                    scope_lifecycle: RuntimeScopeLifecycle::Active,
-                    cas_expected_state_version: Some(request.expected_state_version),
-                    cas_expected_scope_revision: request.expected_scope_revision,
-                    transcript_ack_proof: Some(RuntimeTranscriptAckProof {
-                        operation_id: request.projection_receipt.operation_id,
-                        payload_digest: request.projection_receipt.payload_digest,
-                    }),
-                },
-                Some(&request_payload),
-            )?;
-            let completed_retirements = scope_record
-                .take()
-                .map(|record| record.completed_retirements)
-                .unwrap_or_default();
-            store.write_scope_owner_sync(&RuntimeScopeOwner {
-                version: RUNTIME_SCOPE_RECORD_VERSION,
-                authority: authority.clone(),
-                current_retirement: None,
-                completed_retirements,
-            })?;
-            // `_scope_index` is a rebuildable projection. Acknowledgement does
-            // not rescan or rewrite it: the durable owner and scope records are
-            // the authority, and enumeration rebuilds the projection on demand.
-            // A stale or unwritable projection can therefore never turn a
-            // committed save into a reported failure or a second scan.
-            Ok(RuntimeCheckpointCasReceipt {
-                scope: authority,
-                runtime_state_id,
-                version,
-                status: RuntimeCheckpointCasStatus::Applied,
-            })
-        })
+                    revision: scope_revision,
+                    lifecycle: RuntimeScopeLifecycle::Active,
+                };
+                store.write_runtime_owner_with_payload_sync(
+                    &RuntimeStateOwner {
+                        version: RUNTIME_STATE_RECORD_VERSION,
+                        runtime_state_id: runtime_state_id.clone(),
+                        scope_id: request.scope_id.clone(),
+                        phase: RuntimeStatePhase::Active,
+                        checkpoint: Some(request.checkpoint),
+                        state_version: version.clone(),
+                        conversation_epoch: Some(request.conversation_epoch),
+                        scope_revision,
+                        scope_lifecycle: RuntimeScopeLifecycle::Active,
+                        cas_expected_state_version: Some(request.expected_state_version),
+                        cas_expected_scope_revision: request.expected_scope_revision,
+                        transcript_ack_proof: Some(RuntimeTranscriptAckProof {
+                            operation_id: request.projection_receipt.operation_id,
+                            payload_digest: request.projection_receipt.payload_digest,
+                        }),
+                    },
+                    Some(&request_payload),
+                )?;
+                let completed_retirements = scope_record
+                    .take()
+                    .map(|record| record.completed_retirements)
+                    .unwrap_or_default();
+                store.write_scope_owner_sync(&RuntimeScopeOwner {
+                    version: RUNTIME_SCOPE_RECORD_VERSION,
+                    authority: authority.clone(),
+                    current_retirement: None,
+                    completed_retirements,
+                })?;
+                // `_scope_index` is a rebuildable projection. Acknowledgement does
+                // not rescan or rewrite it: the durable owner and scope records are
+                // the authority, and enumeration rebuilds the projection on demand.
+                // A stale or unwritable projection can therefore never turn a
+                // committed save into a reported failure or a second scan.
+                Ok(RuntimeCheckpointCasReceipt {
+                    scope: authority,
+                    runtime_state_id,
+                    version,
+                    status: RuntimeCheckpointCasStatus::Applied,
+                })
+            },
+        )
     }
 
     fn retire_runtime_generation<'a>(
@@ -3563,6 +3689,349 @@ mod tests {
             RuntimeCheckpointCasStatus::AlreadyCurrent
         );
         std::fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    fn payload_restores(id: &str) -> usize {
+        super::super::managed_payload_restore_counts_for_test(|counts| {
+            counts.get(id).copied().unwrap_or_default()
+        })
+    }
+
+    #[tokio::test]
+    async fn review_fix_prepare_does_not_materialize_scope_index() -> crate::error::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = FileRuntimeStateStore::new(temp.path())?;
+        let path = store.scope_index_path("review-prepare-scope")?;
+        std::fs::write(&path, b"original auxiliary index")?;
+        let result = store
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: "review-prepare-scope".to_string(),
+                runtime_state_id: "review-prepare-runtime".to_string(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: 0,
+                expected_state_version: RuntimeStateExpectedVersion::Absent,
+                checkpoint: managed_checkpoint("review-prepare-runtime", "fact")?,
+            })
+            .await?;
+        assert_eq!(result.status, RuntimeCheckpointCasStatus::Applied);
+        assert_eq!(std::fs::read(path)?, b"original auxiliary index");
+        Ok(())
+    }
+
+    #[test]
+    fn review_fix_scan_releases_directory_mutex_before_io() -> crate::error::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut store = FileRuntimeStateStore::new(temp.path())?;
+        let authority = store.authority.clone();
+        let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = unlocked.clone();
+        store.scan_hook = Some(Arc::new(move || {
+            observed.store(
+                authority.warm.try_lock().is_ok(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+        store.runtime_records_sync()?;
+        assert!(
+            unlocked.load(std::sync::atomic::Ordering::SeqCst),
+            "scan held global directory lock across I/O"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_fix_ack_reuses_decoded_owner_payload() -> crate::error::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = FileRuntimeStateStore::new(temp.path())?;
+        let runtime = format!("review-decode-{}", uuid::Uuid::new_v4());
+        let scope = "review-decode-scope";
+        let checkpoint = pending_checkpoint(&runtime, scope)?;
+        let prepared = store
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: scope.to_string(),
+                runtime_state_id: runtime.clone(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: 0,
+                expected_state_version: RuntimeStateExpectedVersion::Absent,
+                checkpoint: checkpoint.clone(),
+            })
+            .await?;
+        let ack = transcript_ack_request(
+            &checkpoint,
+            prepared.scope.revision,
+            1,
+            crate::memory::TranscriptProjectionApplyStatus::Applied,
+        )?;
+        let before = payload_restores(&runtime);
+        let future = store.acknowledge_transcript_projection(ack.clone());
+        assert_eq!(
+            payload_restores(&runtime),
+            before,
+            "request decode must wait for blocking admission"
+        );
+        assert_eq!(future.await?.status, RuntimeCheckpointCasStatus::Applied);
+        assert_eq!(
+            payload_restores(&runtime) - before,
+            2,
+            "one request and one target decode"
+        );
+        let next_checkpoint = ack.checkpoint.clone();
+        let before = payload_restores(&runtime);
+        assert_eq!(
+            store.acknowledge_transcript_projection(ack).await?.status,
+            RuntimeCheckpointCasStatus::AlreadyCurrent
+        );
+        assert_eq!(
+            payload_restores(&runtime) - before,
+            2,
+            "proof replay also decodes each payload once"
+        );
+        let before = payload_restores(&runtime);
+        let future = store.compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+            managed_import: None,
+            scope_id: scope.to_string(),
+            runtime_state_id: runtime.clone(),
+            conversation_epoch: Some(1),
+            expected_scope_revision: 2,
+            expected_state_version: RuntimeStateExpectedVersion::Managed { revision: 2 },
+            checkpoint: next_checkpoint,
+        });
+        assert_eq!(
+            payload_restores(&runtime),
+            before,
+            "CAS request decode waits for blocking admission"
+        );
+        assert_eq!(future.await?.status, RuntimeCheckpointCasStatus::Applied);
+        assert_eq!(
+            payload_restores(&runtime) - before,
+            2,
+            "CAS reuses decoded proof owner"
+        );
+        drop(store);
+        let reopened = FileRuntimeStateStore::new(temp.path())?;
+        let before = payload_restores(&runtime);
+        assert!(
+            reopened
+                .load_runtime_state(scope, &runtime)
+                .await?
+                .is_some()
+        );
+        assert_eq!(
+            payload_restores(&runtime) - before,
+            1,
+            "cold scan lends its checked target to the same operation"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_fix_warm_scope_admission_skips_unrelated_payloads() -> crate::error::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let store = FileRuntimeStateStore::new(temp.path())?;
+        let runtime = "review-admission-runtime";
+        let scope = "review-admission-scope";
+        store
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: scope.to_string(),
+                runtime_state_id: runtime.to_string(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: 0,
+                expected_state_version: RuntimeStateExpectedVersion::Absent,
+                checkpoint: managed_checkpoint(runtime, "fact")?,
+            })
+            .await?;
+        std::fs::write(
+            store.runtime_owner_path("unrelated-corrupt")?,
+            b"{broken unrelated owner",
+        )?;
+        let before = store.runtime_scans_for_test();
+        assert_eq!(
+            store.load_scope_authority(scope).await?.map(|v| v.revision),
+            Some(1)
+        );
+        assert_eq!(store.runtime_scans_for_test(), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_fix_unrelated_scan_does_not_delay_ack_receipt() -> crate::error::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = FileRuntimeStateStore::new(temp.path())?;
+        let pending = pending_checkpoint("concurrent-ack-runtime", "concurrent-ack-scope")?;
+        let prepared = store
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: "concurrent-ack-scope".to_string(),
+                runtime_state_id: "concurrent-ack-runtime".to_string(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: 0,
+                expected_state_version: RuntimeStateExpectedVersion::Absent,
+                checkpoint: pending.clone(),
+            })
+            .await?;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let mut scanner = store.clone();
+        scanner.scan_hook = Some(Arc::new(move || {
+            if let Some(entered) = entered.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = entered.send(());
+                let _ = release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(5));
+            }
+        }));
+        // 原 raw writer 的恢复扫描与 managed ACK 共用同一 lease，但 scope/runtime 不同。
+        let scan = tokio::spawn(async move {
+            scanner
+                .save_checkpoint_for_scope(
+                    "concurrent-scan-scope",
+                    &checkpoint("concurrent-scan-runtime", "other"),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .map_err(FileRuntimeStateStore::to_react_err)?
+            .map_err(FileRuntimeStateStore::to_react_err)?;
+        let ack = transcript_ack_request(
+            &pending,
+            prepared.scope.revision,
+            1,
+            crate::memory::TranscriptProjectionApplyStatus::Applied,
+        )?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.acknowledge_transcript_projection(ack),
+        )
+        .await;
+        // 先解除原扫描并等物理操作结束，再断言；失败也不留下被闸住的线程。
+        let _ = release_tx.send(());
+        scan.await.map_err(FileRuntimeStateStore::to_react_err)??;
+        assert_eq!(
+            result.map_err(FileRuntimeStateStore::to_react_err)??.status,
+            RuntimeCheckpointCasStatus::Applied,
+            "unrelated scan must not delay an ACK receipt"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_fix_real_agent_admission_uses_warm_directory() -> crate::error::Result<()> {
+        use crate::memory::ConversationStore;
+        let temp = tempfile::tempdir()?;
+        let store = FileRuntimeStateStore::new(temp.path())?;
+        let conversations = Arc::new(crate::memory::FileConversationStore::new(temp.path())?);
+        let scope = "review-real-admission";
+        conversations
+            .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+                conversation: crate::memory::NewConversation {
+                    conversation_id: scope.to_string(),
+                    user_id: "default".to_string(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await?;
+        store
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: scope.to_string(),
+                runtime_state_id: scope.to_string(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: 0,
+                expected_state_version: RuntimeStateExpectedVersion::Absent,
+                checkpoint: pending_checkpoint(scope, scope)?,
+            })
+            .await?;
+        let agent = crate::agent::ReactAgentBuilder::new()
+            .conversation_id(scope)
+            .state_store(Arc::new(store.clone()))
+            .conversation_store(conversations)
+            .build()?;
+        std::fs::write(
+            store.runtime_owner_path("corrupt-unrelated-admission")?,
+            b"{ unrelated invalid",
+        )?;
+        let scans_before = store.runtime_scans_for_test();
+        for attempt in 0..2 {
+            let snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+            let result = snapshot.reconcile_pending_transcript_projection().await?;
+            assert_eq!(
+                result.map(|value| value.status),
+                (attempt == 0)
+                    .then_some(crate::memory::TranscriptProjectionSettlementStatus::Settled)
+            );
+        }
+        assert_eq!(
+            store.runtime_scans_for_test(),
+            scans_before,
+            "real admission must not inspect unrelated payloads"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_fix_raw_scope_authority_and_bounded_decoded_scan() -> crate::error::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = FileRuntimeStateStore::new(temp.path())?;
+        let scope = "review-raw-authority";
+        let id = "review-raw-runtime";
+        store
+            .save_checkpoint_for_scope(scope, &checkpoint(id, "raw"))
+            .await?;
+        for _ in 0..2 {
+            let authority = store.load_scope_authority(scope).await?.ok_or_else(|| {
+                FileRuntimeStateStore::invalid_state("raw scope authority missing")
+            })?;
+            assert_eq!(authority.revision, 0);
+            assert_eq!(authority.conversation_epoch, None);
+            assert_eq!(authority.lifecycle, RuntimeScopeLifecycle::Active);
+        }
+        let records = store.runtime_records_with_payload_sync(Some(id))?;
+        assert!(
+            records
+                .iter()
+                .any(|record| record.owner.runtime_state_id == id && record.payload.is_some())
+        );
+        store
+            .save_checkpoint_for_scope(
+                "review-raw-other",
+                &checkpoint("review-raw-other-id", "other"),
+            )
+            .await?;
+        let records = store.runtime_records_with_payload_sync(Some(id))?;
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.payload.is_some())
+                .count(),
+            1
+        );
+        assert!(
+            store
+                .runtime_records_with_payload_sync(None)?
+                .iter()
+                .all(|record| record.payload.is_none()),
+            "ordinary enumeration releases parsed bodies as it scans"
+        );
+        drop(store);
+        let reopened = FileRuntimeStateStore::new(temp.path())?;
+        assert_eq!(
+            reopened
+                .load_scope_authority(scope)
+                .await?
+                .map(|value| value.revision),
+            Some(0)
+        );
         Ok(())
     }
 
@@ -6611,8 +7080,15 @@ mod tests {
         );
         eprintln!("large-context save: create={create_elapsed:?} update={update_elapsed:?}");
 
-        // The projection is rewritten from the same scan the CAS used, and it
-        // still lists exactly the owner that exists.
+        // 正常保存不维护索引；真正枚举时才从原 owner 权威物化相同身份集合。
+        assert!(
+            !store.scope_index_path("scope-a")?.exists(),
+            "prepare/update must not publish a derived index"
+        );
+        assert_eq!(
+            store.runtime_state_ids("scope-a").await?,
+            vec!["runtime-a".to_string()]
+        );
         let index: RuntimeStateScopeIndex = serde_json::from_slice(
             &std::fs::read(store.scope_index_path("scope-a")?)
                 .map_err(FileRuntimeStateStore::to_react_err)?,

@@ -206,16 +206,13 @@ context view保原cursor lineage，不把未交付内容变成transcript事实�
 ACK 是 transcript projection 的提交确认，不是新的授权或第二套事实。2026-11-10
 的实现调整只降低结算成本，不改变合同：
 
-- 同一次 ACK 只解析一次请求 payload，`validate_transcript_ack` 接收调用方已解码
-  的 pending 与 owner payload 做比较；scope reconcile 与 generation 定位复用同
-  一次 `runtime_records_sync` 的扫描结果，扫描命中时不再二次读取目标 owner，未
-  命中仍走权威读取以清除删除墓碑。operation/payload digest、conversation
-  epoch、scope revision、`cursor_after`、messages、active_skills／blocked_reason／
-  working_dir、retirement fence 与 proof 校验均保持不变。
-- ACK 成功只耐久提交 runtime owner 与 scope owner。`_scope_index` 是可重建投影，
-  ACK 不再同步物化该投影（也不再为此全库扫描）；其缺失、损坏或只读都不改变保存
-  确认，也不能据此撤销已提交事实，枚举与恢复入口按需从 owner 权威重建。当前框架
-  内没有该投影的读取点，它只被写入。
+- CAS/ACK 请求解析在原 keyed blocking 操作内执行；同次读取的 owner 返回已校验的
+  payload，供 transition/proof/writer 共用，不重复解析多兆字节正文。冷恢复可复用其实际
+  校验的目标。原 operation/digest、epoch/revision、cursor、messages、active_skills、
+  blocked_reason、working_dir 和退休校验保持。
+- prepare CAS 与 ACK 成功只等待 runtime owner、scope owner 的必要耐久提交。
+  `_scope_index` 仍为可重建投影，两个回执路径均不再物化索引；实际枚举按需重建，
+  其缺失、损坏或不可写不改变权威提交。
 - effect deadline（总预算减 2 秒的 `PERSISTENCE_FAILURE_RECORD_RESERVE`）到期
   时，仅当总 deadline 仍有剩余预算，协调器才在剩余预算内至多再用同一
   `RuntimeTranscriptAckRequest`（同一 operation）调用一次
@@ -231,16 +228,20 @@ ACK 仍返回真实 receipt；超时后的同请求核对只查询同一 operati
 
 ### 同一 authority 内的暖态目录
 
-File 后端在同一个 canonical root 的共享 `FileRuntimeStateAuthority` 内维护内存目录：runtime → scope 的定位，以及每个 scope 的 `scope_revision`/epoch/lifecycle 聚合。它不落盘、不 serde、不从 `_scope_index` 初始化，进程重启即空，第一次操作仍走权威扫描并重建。
+File 后端在同一规范化 root 的共享 `FileRuntimeStateAuthority` 中维护内存目录：runtime →
+scope 定位及每个 scope 的 revision/epoch/lifecycle 聚合。目录不落盘、不保存 checkpoint
+正文、不从 `_scope_index` 初始化。scope owner 和实际 generation 才是权威。
 
-- 命中条件：目录聚合不高于已持久化的 scope owner 记录时，记录即权威，热路径不再扫描。
-- 回退条件：聚合更高（owner 已落盘、scope owner 未落盘的崩溃切点）时必须完整扫描并从 records 修复；目录不保存退休 manifest 的逐条状态，不能推导。
-- 目标 owner 永远逐次真实读取并全量校验；目录只做定位与聚合。
-- 所有写入/删除经统一 writer/remove 点，成功即吸收；错误、未知结果、无法确认的删除使该 scope（无法判定时整个目录）失效，下一次回退扫描。
-- 锁序固定 scope 分片 → runtime 分片 → 目录叶子锁；重建扫描期间持目录锁，避免发布半份目录。
-- `_scope_index` 仍只是可重建投影，框架内没有读取点；索引补全可以从目录取身份集合，但绝不能用索引反向初始化目录。
+- 锁序固定为 recovery 准入 → scope 分片 → runtime 分片 → 目录短临界区。
+- 冷初始化/目录失效后的重建，在取得分片锁之前独占 recovery 准入；完整扫描不持目录锁，
+  扫描和原调用的首个冷操作共同受该准入保护，避免快照过期或锁升级。
+- 暖态 load/CAS/ACK 只读取目标；scope admission 只核对本 scope 的 generation，保留
+  损坏拒绝，不扫描无关会话。多目标退休/枚举继续真实核对所需记录。
+- writer/remove 在原物理操作结束前更新或失效目录；调用方超时不能释放后端责任。
+  缺失 generation 只失效定位，稳定 scope authority 保留，旧 Managed expected version 仍拒绝。
+- 冷扫描、准入等待都计入原绝对 deadline；队列/准入/分片等待后继续检查，不重置预算。
 
-代价：冷启动或失效后的首次操作仍是 O(N) 全库扫描；重建期间其它操作的目录吸收会等待该扫描。
+暖态保存的成功仍来自真实回执。辅助索引和缓存不决定保存成功，不因“可能已落盘”发布确认。
 
 ### 其它同名 checkpoint
 
