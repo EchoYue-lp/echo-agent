@@ -201,6 +201,47 @@ context view保原cursor lineage，不把未交付内容变成transcript事实�
 损坏拒绝、CAS幂等与stale hydrate、context lineage、deadline与资源保有继续由新
 正常managed记录测试覆盖。
 
+### Transcript ACK 的结算成本与投影降级
+
+ACK 是 transcript projection 的提交确认，不是新的授权或第二套事实。2026-11-10
+的实现调整只降低结算成本，不改变合同：
+
+- 同一次 ACK 只解析一次请求 payload，`validate_transcript_ack` 接收调用方已解码
+  的 pending 与 owner payload 做比较；scope reconcile 与 generation 定位复用同
+  一次 `runtime_records_sync` 的扫描结果，扫描命中时不再二次读取目标 owner，未
+  命中仍走权威读取以清除删除墓碑。operation/payload digest、conversation
+  epoch、scope revision、`cursor_after`、messages、active_skills／blocked_reason／
+  working_dir、retirement fence 与 proof 校验均保持不变。
+- ACK 成功只耐久提交 runtime owner 与 scope owner。`_scope_index` 是可重建投影，
+  ACK 不再同步物化该投影（也不再为此全库扫描）；其缺失、损坏或只读都不改变保存
+  确认，也不能据此撤销已提交事实，枚举与恢复入口按需从 owner 权威重建。当前框架
+  内没有该投影的读取点，它只被写入。
+- effect deadline（总预算减 2 秒的 `PERSISTENCE_FAILURE_RECORD_RESERVE`）到期
+  时，仅当总 deadline 仍有剩余预算，协调器才在剩余预算内至多再用同一
+  `RuntimeTranscriptAckRequest`（同一 operation）调用一次
+  `acknowledge_transcript_projection_with_context`，重放预算不超过剩余预算的
+  一半；只有 `Applied`／`AlreadyCurrent` 才按正常成功收敛（只推进一次 revision，
+  不重复 apply、不重放工具），其它结果或预算耗尽仍走原失败分类与
+  `Deferred`／`OutcomeUnknown`。
+
+ACK 仍返回真实 receipt；超时后的同请求核对只查询同一 operation 的提交结果，不
+重新 dispatch transcript batch、不重放工具、不重复 apply，也不因为“可能已落盘”
+把未知改判成功——它不是业务重试。该行为在本分支源码实现，完整门禁、A/B 性能
+矩阵与 App 验收未执行。详见 [ADR 0056](../adr/0056-durable-transcript-projection-settlement.md)。
+
+### 同一 authority 内的暖态目录
+
+File 后端在同一个 canonical root 的共享 `FileRuntimeStateAuthority` 内维护内存目录：runtime → scope 的定位，以及每个 scope 的 `scope_revision`/epoch/lifecycle 聚合。它不落盘、不 serde、不从 `_scope_index` 初始化，进程重启即空，第一次操作仍走权威扫描并重建。
+
+- 命中条件：目录聚合不高于已持久化的 scope owner 记录时，记录即权威，热路径不再扫描。
+- 回退条件：聚合更高（owner 已落盘、scope owner 未落盘的崩溃切点）时必须完整扫描并从 records 修复；目录不保存退休 manifest 的逐条状态，不能推导。
+- 目标 owner 永远逐次真实读取并全量校验；目录只做定位与聚合。
+- 所有写入/删除经统一 writer/remove 点，成功即吸收；错误、未知结果、无法确认的删除使该 scope（无法判定时整个目录）失效，下一次回退扫描。
+- 锁序固定 scope 分片 → runtime 分片 → 目录叶子锁；重建扫描期间持目录锁，避免发布半份目录。
+- `_scope_index` 仍只是可重建投影，框架内没有读取点；索引补全可以从目录取身份集合，但绝不能用索引反向初始化目录。
+
+代价：冷启动或失效后的首次操作仍是 O(N) 全库扫描；重建期间其它操作的目录吸收会等待该扫描。
+
 ### 其它同名 checkpoint
 
 框架还有其它作用域不同的 checkpoint：

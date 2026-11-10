@@ -1269,6 +1269,24 @@ impl PersistenceOperationDeadline {
     }
 }
 
+/// 计算 transcript ACK 重放可用的截止时刻。
+///
+/// effect 预算到期只说明调用方不再等首个响应，不表示后端尚未提交。总预算里剩下的
+/// 那部分原本留给失败分类 CAS，全部让给重放会让失败分类无法落盘；因此只取剩余的
+/// 一半作为重放窗口，另一半保留给既有失败分类路径。没有剩余（或已到期）时不重放，
+/// 直接维持原来的 Deferred 语义。
+fn transcript_ack_replay_deadline(
+    budget: PersistenceOperationDeadline,
+) -> Option<tokio::time::Instant> {
+    let now = tokio::time::Instant::now();
+    let remaining = budget.deadline.checked_duration_since(now)?;
+    let replay_window = remaining / 2;
+    if replay_window.is_zero() {
+        return None;
+    }
+    now.checked_add(replay_window)
+}
+
 async fn await_persistence<T>(
     budget: PersistenceOperationDeadline,
     operation: &str,
@@ -2021,24 +2039,36 @@ async fn dispatch_transcript_projection(
         )
     })?;
     let _ack_stage = PersistenceStage::new(budget.context, "transcript_ack");
-    let ack = tokio::time::timeout_at(
+    // 首调与重放必须共享同一请求身份：同一 batch/operation、同一期望 revision 和
+    // 同一 checkpoint，重放绝不重新 apply、不新建 batch、不重置预算，也不另起
+    // detached writer，只让幂等 ACK 把迟到提交的 AlreadyCurrent 收敛成成功。
+    let ack_request = RuntimeTranscriptAckRequest {
+        scope_id: state.scope.scope_id.clone(),
+        runtime_state_id: state.runtime_state_id.clone(),
+        conversation_epoch,
+        expected_scope_revision: state.scope.revision,
+        expected_state_version: RuntimeStateExpectedVersion::Managed {
+            revision: current_revision,
+        },
+        projection_receipt,
+        checkpoint,
+    };
+    let mut ack = tokio::time::timeout_at(
         budget.effect_deadline,
-        runtime_state_store.acknowledge_transcript_projection_with_context(
-            budget.context,
-            RuntimeTranscriptAckRequest {
-                scope_id: state.scope.scope_id.clone(),
-                runtime_state_id: state.runtime_state_id.clone(),
-                conversation_epoch,
-                expected_scope_revision: state.scope.revision,
-                expected_state_version: RuntimeStateExpectedVersion::Managed {
-                    revision: current_revision,
-                },
-                projection_receipt,
-                checkpoint,
-            },
-        ),
+        runtime_state_store
+            .acknowledge_transcript_projection_with_context(budget.context, ack_request.clone()),
     )
     .await;
+    if ack.is_err()
+        && let Some(replay_deadline) = transcript_ack_replay_deadline(budget)
+    {
+        ack = tokio::time::timeout_at(
+            replay_deadline,
+            runtime_state_store
+                .acknowledge_transcript_projection_with_context(budget.context, ack_request),
+        )
+        .await;
+    }
     let ack = match ack {
         Err(_) => {
             let detail = "checkpoint acknowledgement deadline elapsed with unknown outcome";

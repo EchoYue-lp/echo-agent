@@ -99,6 +99,41 @@ must provide durable indexing rather than an in-memory approximation.
 Scope operations require runtime IDs to be globally unique. This matches UUID
 and stable-hash invocation IDs and avoids ambiguous cross-scope ownership.
 
+## Amendment 2026-11-10: in-process warm directory over the same authority
+
+`FileRuntimeStateStore` now keeps a rebuildable, in-memory directory of
+runtime identity → scope plus one `scope_revision`/epoch/lifecycle aggregate per
+scope. It lives only inside the `FileRuntimeStateAuthority` shared by every
+store of the same canonical root, so all in-process callers observe one copy; a
+restart drops it and the first operation for a scope takes the authoritative
+scan.
+
+Constraints that keep it a cache and never a second authority:
+
+- The directory is never serialized and is never derived from `_scope_index`.
+- Scope reconcile: a stored scope-owner record that is not behind the warm
+  aggregate is authoritative without a scan. A warm aggregate above the record
+  means the owner-first crash cut happened; recovery needs the full owner set
+  and per-item retirement state, so the hot path falls back to one validated
+  scan instead of guessing.
+- The target owner is always re-read and fully validated; the directory only
+  locates it and answers the scope aggregate.
+- Every create, CAS, ACK, raw save, retire, clear and unlink passes through the
+  same writer/removal points; success absorbs into the directory inside the
+  existing locks. An error, an unknown result, or an unconfirmed removal
+  invalidates that scope (the whole directory when the scope cannot be
+  determined), and the next operation rescans.
+- `_scope_index` repair may take identities from the warm directory;
+  `_scope_index` itself remains a rebuildable projection with no read path in
+  the framework.
+- Lock order is fixed at scope shard → runtime shard → directory, so the
+  directory stays a leaf lock. A full rebuild holds it across the scan so no
+  half-rebuilt state is published.
+
+Known cost: while a rebuild scan runs, other operations' directory absorption
+waits for it. That trades warm-path latency right after a cold start or an
+invalidation for a consistent snapshot; durability semantics are unchanged.
+
 ## Verification
 
 Coverage includes multiple senders and incarnations, restart persistence,
