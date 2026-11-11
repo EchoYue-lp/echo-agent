@@ -2138,7 +2138,10 @@ impl ReactAgent {
             )
             .await;
         let result = async {
-            if let Some(settlement) = snapshot.reconcile_pending_transcript_projection().await?
+            let (settlement, recovered) = snapshot
+                .reconcile_pending_transcript_projection_for_recovery()
+                .await?;
+            if let Some(settlement) = settlement
                 && settlement.status != crate::memory::TranscriptProjectionSettlementStatus::Settled
             {
                 return Err(
@@ -2153,9 +2156,19 @@ impl ReactAgent {
                 .begin_runtime_state_hydration(Some(&runtime_state_id))
                 .await;
             self.clear_runtime_snapshots();
-            let checkpoint = self
-                .resume_from_state_store_id(&runtime_state_id, &snapshot)
-                .await?;
+            let checkpoint = if let Some(recovered) = recovered {
+                self.restore_loaded_checkpoint(
+                    &runtime_state_id,
+                    Some(recovered.checkpoint),
+                    Some(recovered.version),
+                    Some(recovered.restored),
+                    Some(&snapshot),
+                )
+                .await?
+            } else {
+                self.resume_from_state_store_id(&runtime_state_id, &snapshot)
+                    .await?
+            };
             if checkpoint.is_some() {
                 self.commit_runtime_state_hydration(Some(&runtime_state_id))
                     .await;
@@ -2228,10 +2241,32 @@ impl ReactAgent {
         } else {
             (store.get_checkpoint(runtime_state_id).await?, None)
         };
+        self.restore_loaded_checkpoint(
+            runtime_state_id,
+            checkpoint,
+            runtime_version,
+            None,
+            trace_snapshot,
+        )
+        .await
+    }
+
+    async fn restore_loaded_checkpoint(
+        &self,
+        runtime_state_id: &str,
+        checkpoint: Option<crate::state::AgentCheckpoint>,
+        runtime_version: Option<crate::state::RuntimeStateVersion>,
+        restored: Option<crate::state::RestoredAgentCheckpoint>,
+        trace_snapshot: Option<&crate::agent::snapshot::AgentRunSnapshot>,
+    ) -> Result<Option<crate::state::AgentCheckpoint>> {
+        let managed = self.memory.conversation_store.is_some();
         if let Some(ref cp) = checkpoint {
-            let restored = cp.restore_runtime_payload()?;
+            let restored = match restored {
+                Some(restored) => restored,
+                None => cp.restore_runtime_payload()?,
+            };
             let messages = restored.messages;
-            let completed_tool_call_ids = cp.completed_tool_call_ids()?;
+            let completed_tool_call_ids = crate::state::completed_tool_ids_in_messages(&messages);
             let mut projection_cursor = self.memory.transcript_projection_cursor.lock().await;
             match restored.transcript_projection {
                 Some(transcript_projection) => projection_cursor.restore(transcript_projection),

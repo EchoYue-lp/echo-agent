@@ -780,6 +780,13 @@ impl GuardRuntime {
     }
 }
 
+// 仅本次恢复 admission 内携带；原 owner 已加载、payload 已验证，无跨调用缓存。
+pub(crate) struct RecoveredCheckpoint {
+    pub checkpoint: crate::state::AgentCheckpoint,
+    pub version: crate::state::RuntimeStateVersion,
+    pub restored: crate::state::RestoredAgentCheckpoint,
+}
+
 // ── AgentRunSnapshot ─────────────────────────────────────────────────
 
 /// Captures everything the streaming loop needs from a [`super::ReactAgent`] without
@@ -1786,9 +1793,12 @@ impl<'a> AgentPersistenceCoordinator<'a> {
 
     async fn reconcile_pending_projection(
         &self,
-    ) -> crate::error::Result<Option<crate::memory::TranscriptProjectionSettlement>> {
+    ) -> crate::error::Result<(
+        Option<crate::memory::TranscriptProjectionSettlement>,
+        Option<RecoveredCheckpoint>,
+    )> {
         let Some((conversation_store, runtime_store)) = self.managed_stores() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let (scope_id, runtime_state_id, _generation_id) = self.identities()?;
         let conversation_authority = tokio::time::timeout_at(
@@ -1797,12 +1807,26 @@ impl<'a> AgentPersistenceCoordinator<'a> {
         )
         .await
         .map_err(|_| persistence_deadline_error("conversation authority admission load"))??;
-        let scope_authority = tokio::time::timeout_at(
+        let mut current = tokio::time::timeout_at(
             self.deadline,
-            runtime_store.load_scope_authority_with_context(self.call_context, scope_id),
+            runtime_store.load_runtime_state_with_context(
+                self.call_context,
+                scope_id,
+                runtime_state_id,
+            ),
         )
         .await
-        .map_err(|_| persistence_deadline_error("runtime scope admission load"))??;
+        .map_err(|_| persistence_deadline_error("runtime generation load"))??;
+        // 与 save 路径一致：Some snapshot 自带已协调的 scope；Absent 仍查权威。
+        let scope_authority = match current.as_ref() {
+            Some(state) => Some(state.scope.clone()),
+            None => tokio::time::timeout_at(
+                self.deadline,
+                runtime_store.load_scope_authority_with_context(self.call_context, scope_id),
+            )
+            .await
+            .map_err(|_| persistence_deadline_error("runtime scope admission load"))??,
+        };
         if conversation_authority.as_ref().is_some_and(|value| {
             value.lifecycle == crate::memory::ConversationProjectionLifecycle::Deleted
         }) {
@@ -1847,18 +1871,39 @@ impl<'a> AgentPersistenceCoordinator<'a> {
                 );
             }
         }
-        let (_, _, current) = self
-            .current_runtime_state(runtime_store.as_ref(), scope_id, runtime_state_id)
-            .await?;
-        let Some(state) = current else {
-            return Ok(None);
+        let Some(mut state) = current.take() else {
+            return Ok((None, None));
         };
+        if matches!(
+            state.version,
+            crate::state::RuntimeStateVersion::Retired { .. }
+        ) {
+            return Err(crate::error::ReactError::RuntimeState(Box::new(
+                echo_core::error::RuntimeStateError::ManagedStateRequiresCas(format!(
+                    "runtime generation {runtime_state_id} is retired"
+                )),
+            )));
+        }
         let Some(checkpoint) = state.checkpoint.as_ref() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let payload = checkpoint.restore_managed_runtime_payload()?;
         if payload.pending_transcript_projection.is_none() {
-            return Ok(None);
+            let checkpoint = state
+                .checkpoint
+                .take()
+                .ok_or_else(|| persistence_configuration_error("loaded checkpoint disappeared"))?;
+            return Ok((
+                None,
+                Some(RecoveredCheckpoint {
+                    checkpoint,
+                    version: state.version,
+                    restored: crate::state::RestoredAgentCheckpoint {
+                        messages: payload.messages,
+                        transcript_projection: payload.transcript_projection,
+                    },
+                }),
+            ));
         }
         *self.snapshot.runtime_state_version.lock().await = None;
         let outcome = crate::state::settle_loaded_pending_transcript_projection(
@@ -1871,7 +1916,7 @@ impl<'a> AgentPersistenceCoordinator<'a> {
             self.call_context,
         )
         .await?;
-        Ok(Some(outcome.settlement))
+        Ok((Some(outcome.settlement), None))
     }
 
     async fn save_legacy_checkpoint(
@@ -2483,7 +2528,18 @@ impl AgentRunSnapshot {
     pub(crate) async fn reconcile_pending_transcript_projection(
         &self,
     ) -> crate::error::Result<Option<crate::memory::TranscriptProjectionSettlement>> {
-        let settlement = AgentPersistenceCoordinator::new(self)?
+        self.reconcile_pending_transcript_projection_for_recovery()
+            .await
+            .map(|(settlement, _)| settlement)
+    }
+
+    pub(crate) async fn reconcile_pending_transcript_projection_for_recovery(
+        &self,
+    ) -> crate::error::Result<(
+        Option<crate::memory::TranscriptProjectionSettlement>,
+        Option<RecoveredCheckpoint>,
+    )> {
+        let (settlement, recovered) = AgentPersistenceCoordinator::new(self)?
             .reconcile_pending_projection()
             .await?;
         if let Some(settlement) = settlement.as_ref() {
@@ -2492,7 +2548,7 @@ impl AgentRunSnapshot {
             })
             .await;
         }
-        Ok(settlement)
+        Ok((settlement, recovered))
     }
 
     pub(crate) async fn observe_persistence_failure(

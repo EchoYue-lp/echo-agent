@@ -555,17 +555,18 @@ impl AgentCheckpoint {
     /// Completed tool call IDs present in this checkpoint, in message order.
     pub fn completed_tool_call_ids(&self) -> crate::error::Result<Vec<String>> {
         let messages = self.restore_messages()?;
-        Ok(messages
-            .into_iter()
-            .filter_map(|message| {
-                if message.role == crate::llm::types::Role::Tool {
-                    message.tool_call_id
-                } else {
-                    None
-                }
-            })
-            .collect())
+        Ok(completed_tool_ids_in_messages(&messages))
     }
+}
+
+pub(crate) fn completed_tool_ids_in_messages(
+    messages: &[crate::llm::types::Message],
+) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| message.role == crate::llm::types::Role::Tool)
+        .filter_map(|message| message.tool_call_id.clone())
+        .collect()
 }
 
 fn validate_tool_message_pairing(

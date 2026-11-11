@@ -1031,6 +1031,7 @@ struct UnknownCurrentStore {
     inner: FileRuntimeStateStore,
     loads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     normal_unknown: bool,
+    scope_loads: Arc<AtomicUsize>,
 }
 impl RuntimeStateStore for UnknownCurrentStore {
     fn runtime_state_capability(&self) -> crate::state::RuntimeStateCapability {
@@ -1069,6 +1070,7 @@ impl RuntimeStateStore for UnknownCurrentStore {
         context: PersistenceCallContext,
         scope: &'a str,
     ) -> BoxFuture<'a, Result<Option<RuntimeScopeAuthority>>> {
+        self.scope_loads.fetch_add(1, Ordering::SeqCst);
         self.inner.load_scope_authority_with_context(context, scope)
     }
     fn get_checkpoint<'a>(
@@ -1136,6 +1138,7 @@ async fn current_normal_load_unknown_keeps_exact_owner_and_resources_without_fal
             inner,
             loads: loads.clone(),
             normal_unknown: true,
+            scope_loads: Arc::new(AtomicUsize::new(0)),
         }))
         .llm_client(model.clone())
         .build()?;
@@ -1637,5 +1640,99 @@ async fn original_critic_failure_keeps_owner_through_metadata_save_and_late_canc
             Some(&metadata)
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_resume_reuses_one_validated_runtime_load() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let conversations = Arc::new(crate::memory::FileConversationStore::new(root.path())?);
+    let epoch = conversations
+        .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+            conversation: crate::memory::NewConversation {
+                conversation_id: id.clone(),
+                user_id: "test".into(),
+                agent_type: None,
+                title: None,
+            },
+            expected_tombstone_epoch: None,
+        })
+        .await?
+        .authority
+        .epoch;
+    let inner = FileRuntimeStateStore::new(root.path())?;
+    let mut checkpoint = AgentCheckpoint::new(&id);
+    checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        vec![
+            Message::user("原现场 🧭".into()),
+            Message::assistant("原回答".into()),
+        ],
+        None,
+    )?;
+    let saved = inner
+        .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+            managed_import: None,
+            scope_id: id.clone(),
+            runtime_state_id: id.clone(),
+            conversation_epoch: Some(epoch),
+            expected_scope_revision: 0,
+            expected_state_version: RuntimeStateExpectedVersion::Absent,
+            checkpoint,
+        })
+        .await?;
+    assert_eq!(saved.status, RuntimeCheckpointCasStatus::Applied);
+    // 预热真实 File owner 验证；观察窗口只包括公开 resume。
+    inner.load_runtime_state(&id, &id).await?;
+    let loads = Arc::new(AtomicUsize::new(0));
+    let scope_loads = Arc::new(AtomicUsize::new(0));
+    let agent = ReactAgentBuilder::new()
+        .conversation_id(&id)
+        .conversation_store(conversations)
+        .state_store(Arc::new(UnknownCurrentStore {
+            inner,
+            loads: loads.clone(),
+            scope_loads: scope_loads.clone(),
+            normal_unknown: false,
+        }))
+        .llm_client(Arc::new(crate::testing::MockLlmClient::new()))
+        .auto_project_rules(false)
+        .build()?;
+    let before =
+        managed_payload_restore_counts_for_test(|counts| counts.get(&id).copied().unwrap_or(0));
+    let restored = agent.resume_from_state_store().await?;
+    let parses =
+        managed_payload_restore_counts_for_test(|counts| counts.get(&id).copied().unwrap_or(0))
+            - before;
+    assert!(restored.is_some());
+    assert_eq!(
+        agent
+            .get_messages()
+            .await
+            .into_iter()
+            .filter(|message| message.role != crate::llm::types::Role::System)
+            .count(),
+        2
+    );
+    eprintln!(
+        "RECOVERY_COUNTS loads={} scope_loads={} parses={}",
+        loads.load(Ordering::SeqCst),
+        scope_loads.load(Ordering::SeqCst),
+        parses
+    );
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "一次公开恢复不应重复加载 owner"
+    );
+    assert_eq!(
+        scope_loads.load(Ordering::SeqCst),
+        0,
+        "已加载 snapshot 携带原 scope authority"
+    );
+    assert!(
+        parses <= 2,
+        "File owner 验证与恢复各解析一次，实际 {parses}"
+    );
     Ok(())
 }
