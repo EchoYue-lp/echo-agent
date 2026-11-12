@@ -227,6 +227,7 @@ impl SendDiagnostic {
 
     pub(super) fn error_view(&self, outcome: &WeixinSendOutcome) -> Option<Value> {
         let kind = match outcome {
+            WeixinSendOutcome::NotSent { .. } => "not_sent",
             WeixinSendOutcome::Accepted { .. } => return None,
             WeixinSendOutcome::Rejected { .. } => "rejected",
             WeixinSendOutcome::Unknown { .. } => "unknown",

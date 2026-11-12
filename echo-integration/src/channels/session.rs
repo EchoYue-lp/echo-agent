@@ -938,6 +938,7 @@ impl SessionHandler {
         &'a self,
         msg: InboundMessage,
         caller: CancellationToken,
+        mut admitted: Option<tokio::sync::oneshot::Sender<echo_core::error::Result<()>>>,
     ) -> echo_core::error::Result<
         futures::stream::BoxStream<'a, echo_core::error::Result<OutboundMessage>>,
     > {
@@ -946,11 +947,25 @@ impl SessionHandler {
             guard,
             reset,
             ended,
-        } = self.prepare_session(&msg, &caller).await?;
+        } = match self.prepare_session(&msg, &caller).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(admitted) = admitted.take() {
+                    if let Err(result) = admitted.send(Err(error)) {
+                        result?;
+                    }
+                    return Ok(futures::stream::empty().boxed());
+                }
+                return Err(error);
+            }
+        };
         if reset {
             let reply = self.reset_message(&msg, &guard);
             drop(guard);
             self.settle_prepared_end(ended);
+            if let Some(admitted) = admitted.take() {
+                let _ = admitted.send(Ok(()));
+            }
             return Ok(futures::stream::once(async move { Ok(reply) }).boxed());
         }
         let handler = guard.handler.clone();
@@ -961,9 +976,14 @@ impl SessionHandler {
         let Some(stream_receipt) = generation.begin() else {
             drop(guard);
             self.settle_prepared_end(ended);
-            return Err(ReactError::Other(
-                "session active stream capacity exhausted".into(),
-            ));
+            let error = ReactError::Other("session active stream capacity exhausted".into());
+            if let Some(admitted) = admitted.take() {
+                if let Err(result) = admitted.send(Err(error)) {
+                    result?;
+                }
+                return Ok(futures::stream::empty().boxed());
+            }
+            return Err(error);
         };
         drop(guard);
         self.settle_prepared_end(ended);
@@ -971,6 +991,8 @@ impl SessionHandler {
             let mut stream_receipt = Some(stream_receipt);
             if settles_on_cancel && !stream_receipt.as_mut().is_some_and(SessionStreamReceipt::begin_driving) {
                 drop(stream_receipt.take());
+                if let Some(admitted) = admitted.take()
+                    && let Err(Err(error)) = admitted.send(Err(ReactError::Other("session stream retired before setup".into()))) { yield Err(error); }
                 return;
             }
             let setup = super::manager::drive_call(
@@ -978,9 +1000,16 @@ impl SessionHandler {
                 &cancellation, &caller, settles_on_cancel,
             ).await;
             let mut inner = match setup {
-                Ok(stream) => stream,
+                Ok(stream) => {
+                    if let Some(admitted) = admitted.take() { let _ = admitted.send(Ok(())); }
+                    stream
+                },
                 Err(error) => {
                     drop(stream_receipt.take());
+                    if let Some(admitted) = admitted.take() {
+                        if let Err(Err(error)) = admitted.send(Err(error)) { yield Err(error); }
+                        return;
+                    }
                     if cancellation.is_cancelled() { return; }
                     yield Err(error);
                     return;
@@ -1080,7 +1109,18 @@ impl MessageHandler for SessionHandler {
     ) -> echo_core::error::Result<
         futures::stream::BoxStream<'a, echo_core::error::Result<OutboundMessage>>,
     > {
-        self.stream_invocation(msg, caller).await
+        self.stream_invocation(msg, caller, None).await
+    }
+
+    async fn handle_stream_with_admission<'a>(
+        &'a self,
+        msg: InboundMessage,
+        caller: CancellationToken,
+        admitted: tokio::sync::oneshot::Sender<echo_core::error::Result<()>>,
+    ) -> echo_core::error::Result<
+        futures::stream::BoxStream<'a, echo_core::error::Result<OutboundMessage>>,
+    > {
+        self.stream_invocation(msg, caller, Some(admitted)).await
     }
 
     fn bind_durable_ingress(

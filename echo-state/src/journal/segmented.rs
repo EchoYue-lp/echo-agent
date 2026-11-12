@@ -1748,7 +1748,7 @@ impl<E: JournalEvent> SegmentedFileEventJournal<E> {
                 error.to_string(),
             ));
         }
-        let Some(active) = state.segments.last().cloned() else {
+        let Some(active) = state.segments.last() else {
             return Err(JournalBatchAppendError::not_committed(
                 batch,
                 "segmented journal has no active segment",
@@ -1761,10 +1761,10 @@ impl<E: JournalEvent> SegmentedFileEventJournal<E> {
             ));
         };
         let context = format!("segmented journal append {}", active.path.display());
-        let durability_status = match self.append_line(&active, &prepared.line, durability) {
+        let durability_status = match self.append_line(active, &prepared.line, durability) {
             Ok(()) => JournalDurabilityStatus::Confirmed,
             Err(error) => match self.reconcile_failed_append(
-                &active,
+                active,
                 &prepared.line,
                 &context,
                 &error,

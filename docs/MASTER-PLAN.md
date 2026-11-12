@@ -1,5 +1,11 @@
 # Framework delivery checkpoints
 
+## 2026-11-13 IM send ownership: local task-branch checkpoint
+
+QQ, Feishu and Weixin retain admitted output under the original channel service, observe the original HTTP receipt, and join active sends on shutdown. Setup admission is separate from output completion; known unsent shutdown results remain distinct from uncertain network effects. The journal append path borrows its active segment without cloning the retained record set.
+
+Local qualification: 182 channel tests and strict channel-library Clippy passed; supported application consumers passed 243 focused tests. This checkpoint does not include the separate SQLite work, new dependency-risk acceptance, live platform acceptance, push/merge, or exact main CI. Full merge gates and standalone-feature qualification remain separate. See [IM channel contract](zh/15-im-channels.md).
+
 These checkpoints track ACP Run isolation and bounded Workflow test evidence. The accepted cancellation and
 physical-settlement authority remains [ADR0088](adr/0088-subagent-settlement-observation.md)
 and its linked design; this file records delivery progress only.
