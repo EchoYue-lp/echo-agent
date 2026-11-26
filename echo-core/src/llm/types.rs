@@ -98,7 +98,16 @@ impl LinkedResource {
     /// framework message stored in Session history.
     #[doc(hidden)]
     pub fn model_text(&self) -> String {
-        let encoded = serde_json::to_string(self)
+        // Match the logical JSON stored in history even when another crate
+        // enables serde_json's insertion-ordered maps.
+        let mut resource = self.clone();
+        for value in [&mut resource.annotations, &mut resource.meta]
+            .into_iter()
+            .flatten()
+        {
+            value.sort_all_objects();
+        }
+        let encoded = serde_json::to_string(&resource)
             .unwrap_or_else(|_| "{\"resource_link\":\"serialization_failed\"}".to_string());
         format!("[Linked resource]\n{encoded}")
     }
@@ -1762,7 +1771,10 @@ mod tests {
             size: Some(42),
             title: Some("Library".to_string()),
             uri: "file:///workspace/src/lib.rs".to_string(),
-            meta: Some(serde_json::json!({"trace": "abc"})),
+            meta: Some(serde_json::json!({
+                "trace": "abc",
+                "extra": [{"z": u64::MAX, "a": "opaque:原值"}],
+            })),
         };
         let content = MessageContent::Parts(vec![ContentPart::ResourceLink {
             resource: Box::new(resource.clone()),
@@ -1771,6 +1783,9 @@ mod tests {
         assert!(text.starts_with("[Linked resource]\n"));
         assert!(text.contains("file:///workspace/src/lib.rs"));
         assert!(text.contains("source context"));
+        assert!(text.contains(
+            r#""meta":{"extra":[{"a":"opaque:原值","z":18446744073709551615}],"trace":"abc"}"#
+        ));
 
         let encoded = serde_json::to_string(&content).unwrap_or_default();
         let decoded = serde_json::from_str::<MessageContent>(&encoded).ok();
