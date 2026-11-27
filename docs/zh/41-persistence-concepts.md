@@ -37,6 +37,8 @@
 
 长期记忆 `Store` 提供 namespace 隔离、KV 读写、搜索和删除。它只是框架中的一种 Store，不是 `ConversationStore`、`RuntimeStateStore` 或 `RunStore` 的父接口。
 
+在 Unix 上，`SqliteDatabase::backup_to` 在仅所有者可访问的目录中生成快照，并以 `0600` 权限发布文件。macOS 在创建暂存目录时阻止继承父目录的 ACL。
+
 ## Journal：有序事实历史
 
 `EventJournal<E>` 保存有序事件，而不是反复覆盖当前状态。核心约束是：
