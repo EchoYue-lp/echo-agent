@@ -30,14 +30,24 @@ pub mod typed_store;
 // Re-export traits and data types from echo-core (backward compatibility)
 pub use echo_core::memory::MemoryScope;
 pub use echo_core::memory::conversation::{
-    Conversation, ConversationFilter, ConversationMeta, ConversationProjectionAuthority,
-    ConversationProjectionCapability, ConversationProjectionEpochReceipt,
-    ConversationProjectionEpochStatus, ConversationProjectionLifecycle, ConversationStore,
-    EnsureConversationProjectionRequest, ManagedConversationDelete,
-    ManagedConversationDeleteReceipt, ManagedConversationDeleteStatus, ManagedConversationImport,
-    ManagedConversationImportLocator, ManagedConversationMetadataUpdate,
+    CanonicalBlockPublicationDigest, Conversation, ConversationFilter, ConversationMeta,
+    ConversationProjectionAuthority, ConversationProjectionCapability,
+    ConversationProjectionEpochReceipt, ConversationProjectionEpochStatus,
+    ConversationProjectionLifecycle, ConversationStore, EnsureConversationProjectionRequest,
+    ManagedConversationDelete, ManagedConversationDeleteReceipt, ManagedConversationDeleteStatus,
+    ManagedConversationImport, ManagedConversationImportLocator, ManagedConversationMetadataUpdate,
     ManagedConversationMetadataUpdateReceipt, ManagedConversationMetadataUpdateStatus,
-    NewConversation, PersistenceCallCapability, PersistenceCallContext, StoredMessage,
+    NewConversation, PersistenceCallCapability, PersistenceCallContext, StoreHistoryContentChunk,
+    StoreHistoryContentRef, StoreHistoryContentRequest, StoreHistoryExecutionCoordinates,
+    StoreHistoryField, StoreHistoryMessageInfo, StoreHistoryMetadataKind,
+    StoreHistoryMetadataLookup, StoreHistoryMetadataNode, StoreHistoryMetadataNodes,
+    StoreHistoryMetadataNodesRequest, StoreHistoryMetadataPage, StoreHistoryMetadataPageRequest,
+    StoreHistoryMetadataRoot, StoreHistoryMetadataSelector, StoreHistoryNativeManifest,
+    StoreHistoryNativeSource, StoreHistoryNativeView, StoreHistoryPage, StoreHistoryPageRequest,
+    StoreHistoryPartHeader, StoreHistoryPartPage, StoreHistoryPartPageRequest,
+    StoreHistoryProviderResponseCoordinates, StoreHistoryProviderSourceCoordinates,
+    StoreHistorySnapshot, StoreHistoryToolCallHeader, StoreHistoryToolCallManifest,
+    StoreHistoryToolCallPage, StoreHistoryToolCallPageRequest, StoredMessage, StoredMessagePage,
     TranscriptProjectionApplyReceipt, TranscriptProjectionApplyStatus, TranscriptProjectionBatch,
     TranscriptProjectionConflictKind, TranscriptProjectionErrorClass, TranscriptProjectionItem,
     TranscriptProjectionSettlement, TranscriptProjectionSettlementStatus,
@@ -63,7 +73,10 @@ pub use snapshot::{SnapshotManager, SnapshotPolicy, StateSnapshot};
 #[cfg(feature = "sqlite")]
 pub use sqlite_conversation::SqliteConversationStore;
 #[cfg(feature = "sqlite")]
-pub use sqlite_store::SqliteStore;
+pub use sqlite_store::{
+    MEMORY_KV_DDL, MEMORY_KV_FTS_DDL, SqliteMemoryKeySnapshot, SqliteMemoryKeyWitness,
+    SqliteMemoryKv, SqliteStore,
+};
 pub use store::{FileStore, InMemoryStore};
 pub use typed_store::{MemoryFilter, TypedMemoryEntry, TypedMemoryStore};
 

@@ -61,6 +61,11 @@ pub struct SnapshotManager {
 }
 
 impl SnapshotManager {
+    /// 同一策略的新执行窗口，不继承其它窗口的回滚历史。
+    pub fn fork_empty(&self) -> Self {
+        Self::new(self.policy.clone(), self.max_snapshots)
+    }
+
     /// 创建快照管理器
     ///
     /// - `policy`：自动快照策略

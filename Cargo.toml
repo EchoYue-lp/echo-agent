@@ -145,7 +145,7 @@ opentelemetry = { version = "0.27", features = ["trace", "metrics"], optional = 
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio", "metrics"], optional = true }
 opentelemetry-otlp = { version = "0.27", features = ["tonic", "metrics"], optional = true }
 tracing-opentelemetry = { version = "0.28", optional = true }
-rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+rusqlite = { version = "0.42.0", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 # 根集成测试复用原回环客户端能力；resolver 3 将 dev 特性与生产构建隔离。

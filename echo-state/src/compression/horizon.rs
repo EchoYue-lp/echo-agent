@@ -123,6 +123,7 @@ struct ToolGroup {
 ///
 /// Implements [`ContextCompressor`] for composability with other strategies
 /// (e.g. composed with other compressors in a pipeline).
+#[derive(Clone)]
 pub struct VisibilityHorizonCompressor {
     config: VisibilityHorizonConfig,
 }

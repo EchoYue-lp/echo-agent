@@ -27,4 +27,7 @@ pub mod journal;
 pub mod memory;
 pub mod profiles;
 pub mod skill_telemetry;
+/// Shared SQLite persistence foundation (schema, content dedup, message versions).
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 mod util;

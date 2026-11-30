@@ -43,6 +43,7 @@
 //! ```
 
 use super::store::{namespace_key, parse_namespace_key};
+use crate::sqlite::SqliteDatabase;
 use crate::util::{expand_tilde, memory_io_error};
 use echo_core::error::{MemoryError, Result};
 pub use echo_core::memory::embedder::Embedder;
@@ -1729,6 +1730,2566 @@ mod tests {
             store.get(namespace, "key").await?.map(|item| item.value),
             Some(json!("first"))
         );
+        Ok(())
+    }
+}
+
+// ── SqliteMemoryKv ───────────────────────────────────────────────────────────
+//
+// The target Echo format stores long-term memory in the shared workspace/user
+// `SqliteDatabase`, not in a private `memory.db`. `SqliteStore` above cannot be
+// reused for that: it opens its own file/connection and creates `store_items` /
+// `store_fts` / `store_vectors`, whose names lack the mandatory
+// `echo_agent_` prefix and are therefore rejected by
+// `echo_agent::sqlite::ensure_schema` when the same database is reopened by the
+// shared owner.
+//
+// `SqliteMemoryKv` implements the same `Store` contract on the shared owner:
+//
+// | table | purpose |
+// | --- | --- |
+// | `echo_agent_memory_kv` | current value reference per (scope, key) |
+// | `echo_agent_memory_kv_fts` | keyword index for `Store::search` relevance |
+//
+// Encoding (lossless, documented so no reader has to guess):
+// - the KV row `key` is the canonical JSON tuple `[namespace, item_key]`, e.g.
+//   `[["alice","memories"],"pref-001"]`. JSON string escaping keeps arbitrary
+//   namespace segments and item keys unambiguous, including separators, quotes,
+//   Unicode and embedded newlines. Namespace listing decodes the tuple instead
+//   of splitting on a heuristic separator.
+// - the KV row `revision` is the 8-byte big-endian monotone sequence of writes
+//   for that row (`encode_sequence`).
+// - the content payload is the original `StoreItem` value together with the
+//   original timestamps and the Store metadata that has no column of its own
+//   (`importance`, `last_accessed`, `expires_at`). `Store` values stay
+//   JSON-encoded exactly as given; extraction, retrieval and promotion policies
+//   are unchanged.
+
+/// DDL for the memory KV current-state table, transcribed from
+/// `chapters/01-数据库表设计.md` § 记忆、技能与 review.
+pub const MEMORY_KV_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS echo_agent_memory_kv (
+    scope_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    revision BLOB NOT NULL CHECK (typeof(revision) = 'blob' AND length(revision) = 8),
+    value_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope_id, key),
+    FOREIGN KEY (scope_id, key) REFERENCES echo_agent_memory_kv_head(scope_id, key)
+);
+"#;
+
+/// Auxiliary FTS5 index for keyword relevance.
+///
+/// It is not part of the design chapter's business-table list, but it is a
+/// rebuildable query index for the same current rows (no independent authority,
+/// no separate writer), and it keeps `Store::search` relevance-based instead of
+/// pretending a `LIKE` scan is ranked.
+pub const MEMORY_KV_FTS_DDL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS echo_agent_memory_kv_fts USING fts5(
+    scope_id UNINDEXED,
+    namespace UNINDEXED,
+    storage_key UNINDEXED,
+    value_content_id UNINDEXED,
+    content,
+    tokenize='unicode61'
+);
+"#;
+
+const MEMORY_KV_DEFAULT_IMPORTANCE: f32 = 5.0;
+
+fn default_memory_kv_importance() -> f32 {
+    MEMORY_KV_DEFAULT_IMPORTANCE
+}
+
+/// Original `Store` payload plus the metadata that the target table has no
+/// column for.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoredMemoryEntry {
+    value: Value,
+    created_at: u64,
+    updated_at: u64,
+    #[serde(default = "default_memory_kv_importance")]
+    importance: f32,
+    #[serde(default)]
+    last_accessed: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
+}
+
+impl StoredMemoryEntry {
+    fn new(value: Value, created_at: u64, updated_at: u64) -> Self {
+        let mut entry = Self {
+            value,
+            created_at,
+            updated_at,
+            importance: MEMORY_KV_DEFAULT_IMPORTANCE,
+            last_accessed: None,
+            expires_at: None,
+        };
+        entry.refresh_metadata();
+        entry
+    }
+
+    /// Values written through the old SQL/File stores carried these fields
+    /// inside the JSON value; keep that read behavior identical.
+    fn refresh_metadata(&mut self) {
+        if let Some(importance) = self.value.get("importance").and_then(Value::as_f64) {
+            self.importance = importance as f32;
+        }
+        if let Some(expires_at) = self.value.get("expires_at").and_then(Value::as_u64) {
+            self.expires_at = Some(expires_at);
+        }
+        if let Some(last_accessed) = self.value.get("last_accessed").and_then(Value::as_u64) {
+            self.last_accessed = Some(last_accessed);
+        }
+    }
+
+    fn to_store_item(&self, namespace: &[String], key: &str, score: Option<f32>) -> StoreItem {
+        StoreItem {
+            namespace: namespace.to_vec(),
+            key: key.to_string(),
+            value: self.value.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            score,
+            importance: self.importance,
+            last_accessed: self.last_accessed,
+            expires_at: self.expires_at,
+        }
+    }
+
+    fn is_expired(&self, now: u64) -> bool {
+        if self.expires_at.is_some_and(|expires_at| expires_at <= now) {
+            return true;
+        }
+        self.value
+            .get("expires_at")
+            .and_then(Value::as_u64)
+            .is_some_and(|expires_at| expires_at <= now)
+    }
+}
+
+fn memory_kv_storage_key(namespace: &[&str], key: &str) -> Result<String> {
+    serde_json::to_string(&(namespace, key))
+        .map_err(|error| MemoryError::SerializationError(error.to_string()).into())
+}
+
+fn memory_kv_parse_storage_key(raw: &str) -> Result<(Vec<String>, String)> {
+    serde_json::from_str::<(Vec<String>, String)>(raw).map_err(|error| {
+        MemoryError::SerializationError(format!("parse memory KV key: {error}")).into()
+    })
+}
+
+fn memory_kv_namespace_prefix(namespace: &[&str]) -> String {
+    // Storage key is `[<namespace JSON>,<key JSON>]`; the namespace part is an
+    // exact prefix because JSON escaping is deterministic for the same array.
+    format!("[{},", namespace_key(namespace))
+}
+
+fn memory_kv_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn memory_kv_sql_error(context: &str, error: rusqlite::Error) -> echo_core::error::ReactError {
+    memory_io_error(context, error).into()
+}
+
+fn memory_kv_search_cache_is_corrupt(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(code, message) => {
+            code.code == rusqlite::ErrorCode::DatabaseCorrupt
+                || message.as_deref().is_some_and(|message| {
+                    message.contains("no such table:")
+                        && message.contains("echo_agent_memory_kv_fts")
+                })
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MemoryKvSearchCacheRepair {
+    ScopeRows,
+    RecreateIndex,
+}
+
+/// Current semantic lifetime of one key, retained after deletion as a tombstone.
+/// Revision zero means the key has never been written in this database scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteMemoryKeyWitness {
+    pub semantic_revision: u64,
+    pub present: bool,
+    pub tip_operation_id: Option<String>,
+}
+
+/// One affected key's value and witness read under the same original owner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqliteMemoryKeySnapshot {
+    pub value: Option<Value>,
+    pub witness: SqliteMemoryKeyWitness,
+}
+
+fn memory_kv_is_recall_telemetry(before: &Value, after: &Value) -> bool {
+    let (Ok(before_typed), Ok(after_typed)) = (
+        echo_core::memory::types::TypedMemoryValue::from_value(before),
+        echo_core::memory::types::TypedMemoryValue::from_value(after),
+    ) else {
+        return false;
+    };
+    if after_typed.meta.recall_count != before_typed.meta.recall_count.saturating_add(1)
+        || after_typed.meta.last_recalled_at.is_none()
+    {
+        return false;
+    }
+    // Recall's real CAS producer assigns the observed clock, which may move
+    // backwards. Preserve all other raw fields, including unknown extensions;
+    // parsing and reserializing TypedMemoryValue here would lose such facts.
+    let mut before = before.clone();
+    let mut after = after.clone();
+    for value in [&mut before, &mut after] {
+        let Some(meta) = value.get_mut("meta").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        meta.remove("recall_count");
+        meta.remove("last_recalled_at");
+    }
+    before == after
+}
+
+/// Long-term-memory `Store` on the shared [`SqliteDatabase`] owner.
+pub struct SqliteMemoryKv {
+    database: SqliteDatabase,
+    scope_id: String,
+}
+
+impl SqliteMemoryKv {
+    /// Create current-state storage and the rebuildable FTS cache shape.
+    pub fn ensure_schema(database: &SqliteDatabase) -> Result<()> {
+        database.transaction_blocking(None, |transaction| {
+            Self::require_head_table(transaction)?;
+            transaction
+                .execute_batch(MEMORY_KV_DDL)
+                .map_err(|error| memory_kv_sql_error("create echo_agent_memory_kv", error))?;
+            Self::ensure_search_cache_shape(transaction)
+        })
+    }
+
+    fn require_head_table(connection: &Connection) -> Result<()> {
+        // This is current authority, unlike FTS. Never recreate a missing head
+        // table or seed it from KV/history: that would erase deletion lifetimes.
+        connection.prepare("SELECT scope_id,key,semantic_revision,present,tip_operation_id FROM echo_agent_memory_kv_head LIMIT 0")
+            .map_err(|error| memory_kv_sql_error("verify required memory KV head", error))?;
+        Ok(())
+    }
+
+    fn search_cache_shape_is_valid(connection: &Connection) -> rusqlite::Result<bool> {
+        let columns: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('echo_agent_memory_kv_fts')
+             WHERE name IN ('scope_id','namespace','storage_key','value_content_id','content')",
+            [],
+            |row| row.get(0),
+        )?;
+        let definition: Option<String> = connection.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='echo_agent_memory_kv_fts'",
+            [], |row| row.get(0),
+        ).optional()?;
+        let is_fts = definition.as_deref().is_some_and(|definition| {
+            let normalized = definition
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            normalized.starts_with("create virtual table ") && normalized.contains("using fts5")
+        });
+        Ok(columns == 5 && is_fts)
+    }
+
+    fn ensure_search_cache_shape(connection: &Connection) -> Result<()> {
+        if !Self::search_cache_shape_is_valid(connection)
+            .map_err(|error| memory_kv_sql_error("inspect memory KV keyword cache shape", error))?
+        {
+            // FTS is disposable: a missing or damaged cache shape is rebuilt
+            // from this format's current KV, never from operation history.
+            connection
+                .execute_batch("DROP TABLE IF EXISTS echo_agent_memory_kv_fts")
+                .map_err(|error| {
+                    memory_kv_sql_error("discard invalid memory KV keyword cache", error)
+                })?;
+        }
+        connection
+            .execute_batch(MEMORY_KV_FTS_DDL)
+            .map_err(|error| memory_kv_sql_error("create echo_agent_memory_kv_fts", error))?;
+        Ok(())
+    }
+
+    /// Validate current keys/content references before open and search. A peer
+    /// can recreate this shared cache while another scope's handle stays live.
+    /// The closure scans scope metadata, never decodes canonical value bodies.
+    fn search_cache_out_of_sync(connection: &Connection, scope_id: &str) -> rusqlite::Result<bool> {
+        let stale: i64 = connection.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM echo_agent_memory_kv k
+                LEFT JOIN echo_agent_memory_kv_fts f ON f.rowid=k.rowid
+                WHERE k.scope_id=?1 AND (f.rowid IS NULL OR f.scope_id IS NOT k.scope_id
+                  OR f.storage_key IS NOT k.key OR f.value_content_id IS NOT k.value_content_id
+                  OR f.namespace IS NOT json_extract(k.key,'$[0]'))
+             ) OR EXISTS (
+                SELECT 1 FROM echo_agent_memory_kv_fts f
+                LEFT JOIN echo_agent_memory_kv k ON k.rowid=f.rowid
+                WHERE f.scope_id=?1 AND (k.rowid IS NULL OR k.scope_id IS NOT f.scope_id)
+             )",
+            [scope_id],
+            |row| row.get(0),
+        )?;
+        Ok(stale != 0)
+    }
+
+    fn rebuild_search_cache(connection: &Connection, scope_id: &str) -> Result<()> {
+        connection
+            .execute(
+                "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id=?1
+                 OR rowid IN (SELECT rowid FROM echo_agent_memory_kv WHERE scope_id=?1)",
+                [scope_id],
+            )
+            .map_err(|error| {
+                memory_kv_sql_error("clear memory KV keyword cache for repair", error)
+            })?;
+        let mut statement = connection
+            .prepare(
+                "SELECT rowid,scope_id,key,value_content_id FROM echo_agent_memory_kv
+             WHERE scope_id=?1 ORDER BY rowid",
+            )
+            .map_err(|error| {
+                memory_kv_sql_error("prepare current memory KV cache repair", error)
+            })?;
+        let mut rows = statement
+            .query([scope_id])
+            .map_err(|error| memory_kv_sql_error("query current memory KV cache repair", error))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| memory_kv_sql_error("read current memory KV cache repair", error))?
+        {
+            let row_id: i64 = row
+                .get(0)
+                .map_err(|error| memory_kv_sql_error("read current memory row id", error))?;
+            let scope: String = row
+                .get(1)
+                .map_err(|error| memory_kv_sql_error("read current memory scope", error))?;
+            let storage_key: String = row
+                .get(2)
+                .map_err(|error| memory_kv_sql_error("read current memory key", error))?;
+            let content_id: String = row.get(3).map_err(|error| {
+                memory_kv_sql_error("read current memory content reference", error)
+            })?;
+            let (namespace, _) = memory_kv_parse_storage_key(&storage_key)?;
+            let namespace_refs = namespace.iter().map(String::as_str).collect::<Vec<_>>();
+            if !Self::read_key_witness(connection, &scope, &storage_key)?.present {
+                return Err(MemoryError::SerializationError(
+                    "cached memory value has an absent semantic head".into(),
+                )
+                .into());
+            }
+            let entry = Self::read_entry(connection, &content_id)?;
+            Self::write_search_cache_row(
+                connection,
+                row_id,
+                &scope,
+                &namespace_refs,
+                &storage_key,
+                &content_id,
+                &entry,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_search_cache_row(
+        connection: &Connection,
+        row_id: i64,
+        scope_id: &str,
+        namespace: &[&str],
+        storage_key: &str,
+        content_id: &str,
+        entry: &StoredMemoryEntry,
+    ) -> Result<()> {
+        connection.execute(
+            "INSERT INTO echo_agent_memory_kv_fts (rowid,scope_id,namespace,storage_key,value_content_id,content)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![row_id,scope_id,namespace_key(namespace),storage_key,content_id,SqliteStore::extract_searchable_text(&entry.value)],
+        ).map_err(|error| memory_kv_sql_error("write memory KV keyword cache row", error))?;
+        Ok(())
+    }
+
+    fn repair_search_cache(&self, repair: MemoryKvSearchCacheRepair) -> Result<()> {
+        self.database.transaction_blocking(None, |transaction| {
+            if matches!(repair, MemoryKvSearchCacheRepair::RecreateIndex) {
+                // A corrupt inverted index can reject DELETE itself. Shape or
+                // index replacement invalidates every scope's derived cache;
+                // each live handle detects its own missing rows on next search.
+                transaction
+                    .execute_batch("DROP TABLE IF EXISTS echo_agent_memory_kv_fts")
+                    .map_err(|error| {
+                        memory_kv_sql_error("discard damaged memory KV keyword cache", error)
+                    })?;
+            }
+            Self::ensure_search_cache_shape(transaction)?;
+            if Self::search_cache_out_of_sync(transaction, &self.scope_id).map_err(|error| {
+                memory_kv_sql_error("validate memory KV keyword cache before repair", error)
+            })? {
+                // Do not decode or discard other scopes. A foreign bad current
+                // value cannot block this scope's repair, and a failed repair
+                // rolls back without erasing a healthy peer's cache rows.
+                Self::rebuild_search_cache(transaction, &self.scope_id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Bind the KV store to one database and business scope.
+    ///
+    /// Echo passes its workspace/user database and the scope key from
+    /// `state::business_schema::business_scope_id`; the store never opens a
+    /// second connection or file.
+    pub fn new(database: SqliteDatabase, scope_id: impl Into<String>) -> Result<Self> {
+        let scope_id = scope_id.into();
+        if scope_id.is_empty() {
+            return Err(MemoryError::SerializationError(
+                "SQLite memory KV scope must not be empty".to_string(),
+            )
+            .into());
+        }
+        Self::ensure_schema(&database)?;
+        database.transaction_blocking(None, |transaction| {
+            if Self::search_cache_out_of_sync(transaction, &scope_id).map_err(|error| {
+                memory_kv_sql_error("validate memory KV keyword cache references", error)
+            })? {
+                Self::rebuild_search_cache(transaction, &scope_id)?;
+            }
+            Ok(())
+        })?;
+        Ok(Self { database, scope_id })
+    }
+
+    pub fn scope_id(&self) -> &str {
+        &self.scope_id
+    }
+
+    /// Shared owner used for same-transaction business writes.
+    pub fn database(&self) -> &SqliteDatabase {
+        &self.database
+    }
+
+    fn require_transaction_owner(&self, transaction: &Transaction<'_>) -> Result<()> {
+        if !self.database.owns_transaction(transaction) {
+            return Err(MemoryError::SerializationError(
+                "memory KV transaction belongs to another physical database owner".to_string(),
+            )
+            .into());
+        }
+        Self::require_head_table(transaction)
+    }
+
+    fn read_key_witness(
+        connection: &Connection,
+        scope_id: &str,
+        storage_key: &str,
+    ) -> Result<SqliteMemoryKeyWitness> {
+        let head: Option<(Vec<u8>, i64, Option<String>)> = connection.query_row(
+            "SELECT semantic_revision,present,tip_operation_id FROM echo_agent_memory_kv_head WHERE scope_id=?1 AND key=?2",
+            params![scope_id, storage_key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(|error| memory_kv_sql_error("read current memory key head", error))?;
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM echo_agent_memory_kv WHERE scope_id=?1 AND key=?2)",
+                params![scope_id, storage_key],
+                |row| row.get(0),
+            )
+            .map_err(|error| memory_kv_sql_error("verify current memory key presence", error))?;
+        let Some((revision, present, tip_operation_id)) = head else {
+            if exists {
+                return Err(MemoryError::SerializationError(
+                    "current memory KV has no semantic head".into(),
+                )
+                .into());
+            }
+            return Ok(SqliteMemoryKeyWitness {
+                semantic_revision: 0,
+                present: false,
+                tip_operation_id: None,
+            });
+        };
+        let semantic_revision = crate::sqlite::decode_sequence(&revision)?;
+        if semantic_revision == 0
+            || !matches!(present, 0 | 1)
+            || (present == 1) != exists
+            || tip_operation_id.as_ref().is_some_and(|tip| tip.is_empty())
+        {
+            return Err(MemoryError::SerializationError(
+                "memory key head revision/presence is inconsistent with current KV".into(),
+            )
+            .into());
+        }
+        Ok(SqliteMemoryKeyWitness {
+            semantic_revision,
+            present: present == 1,
+            tip_operation_id,
+        })
+    }
+
+    fn advance_key_head(
+        connection: &Connection,
+        scope_id: &str,
+        storage_key: &str,
+        current: &SqliteMemoryKeyWitness,
+        present: bool,
+    ) -> Result<SqliteMemoryKeyWitness> {
+        let semantic_revision = current.semantic_revision.checked_add(1).ok_or_else(|| {
+            MemoryError::SerializationError("memory key semantic revision overflow".into())
+        })?;
+        let changed = if current.semantic_revision == 0 {
+            connection.execute(
+                "INSERT INTO echo_agent_memory_kv_head(scope_id,key,semantic_revision,present,tip_operation_id) VALUES(?1,?2,?3,?4,NULL)",
+                params![scope_id, storage_key, &crate::sqlite::encode_sequence(semantic_revision)[..], i64::from(present)],
+            )
+        } else {
+            connection.execute(
+                "UPDATE echo_agent_memory_kv_head SET semantic_revision=?3,present=?4,tip_operation_id=NULL WHERE scope_id=?1 AND key=?2 AND semantic_revision=?5 AND present=?6 AND tip_operation_id IS ?7",
+                params![scope_id, storage_key, &crate::sqlite::encode_sequence(semantic_revision)[..], i64::from(present), &crate::sqlite::encode_sequence(current.semantic_revision)[..], i64::from(current.present), current.tip_operation_id],
+            )
+        }.map_err(|error| memory_kv_sql_error("advance current memory key head", error))?;
+        if changed != 1 {
+            return Err(MemoryError::SerializationError(
+                "memory key semantic head changed before its write".into(),
+            )
+            .into());
+        }
+        Ok(SqliteMemoryKeyWitness {
+            semantic_revision,
+            present,
+            tip_operation_id: None,
+        })
+    }
+
+    /// Read only the affected key's current value and semantic lifetime.
+    pub fn key_snapshot(&self, namespace: &[&str], key: &str) -> Result<SqliteMemoryKeySnapshot> {
+        let storage_key = memory_kv_storage_key(namespace, key)?;
+        self.database.read_blocking(None, |connection| {
+            let snapshot = connection
+                .unchecked_transaction()
+                .map_err(|error| memory_kv_sql_error("begin memory key read snapshot", error))?;
+            let value = self.key_snapshot_on(&snapshot, &storage_key)?;
+            snapshot
+                .commit()
+                .map_err(|error| memory_kv_sql_error("end memory key read snapshot", error))?;
+            Ok(value)
+        })
+    }
+
+    fn key_snapshot_on(
+        &self,
+        connection: &Connection,
+        storage_key: &str,
+    ) -> Result<SqliteMemoryKeySnapshot> {
+        let witness = Self::read_key_witness(connection, &self.scope_id, storage_key)?;
+        let value = Self::read_existing(connection, &self.scope_id, storage_key)?
+            .map(|(_, entry)| entry.value);
+        Ok(SqliteMemoryKeySnapshot { value, witness })
+    }
+
+    /// Original-transaction variant of [`Self::key_snapshot`].
+    pub fn key_snapshot_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: &[&str],
+        key: &str,
+    ) -> Result<SqliteMemoryKeySnapshot> {
+        self.require_transaction_owner(transaction)?;
+        self.key_snapshot_on(transaction, &memory_kv_storage_key(namespace, key)?)
+    }
+
+    /// Point-read the current head without decoding the canonical value.
+    pub fn key_witness_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: &[&str],
+        key: &str,
+    ) -> Result<SqliteMemoryKeyWitness> {
+        self.require_transaction_owner(transaction)?;
+        Self::read_key_witness(
+            transaction,
+            &self.scope_id,
+            &memory_kv_storage_key(namespace, key)?,
+        )
+    }
+
+    /// Mark one already-verified business operation as the current key tip.
+    /// The caller owns that operation's receipt in this same transaction.
+    pub fn set_key_tip_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: &[&str],
+        key: &str,
+        expected: &SqliteMemoryKeyWitness,
+        operation_id: &str,
+    ) -> Result<bool> {
+        self.require_transaction_owner(transaction)?;
+        if operation_id.is_empty() {
+            return Err(MemoryError::SerializationError(
+                "memory operation tip must not be empty".into(),
+            )
+            .into());
+        }
+        let storage_key = memory_kv_storage_key(namespace, key)?;
+        if Self::read_key_witness(transaction, &self.scope_id, &storage_key)? != *expected {
+            return Ok(false);
+        }
+        if expected.semantic_revision == 0 {
+            return Ok(false);
+        }
+        let changed = transaction.execute(
+            "UPDATE echo_agent_memory_kv_head SET tip_operation_id=?3 WHERE scope_id=?1 AND key=?2 AND semantic_revision=?4 AND present=?5 AND tip_operation_id IS ?6",
+            params![self.scope_id, storage_key, operation_id, &crate::sqlite::encode_sequence(expected.semantic_revision)[..], i64::from(expected.present), expected.tip_operation_id],
+        ).map_err(|error| memory_kv_sql_error("set current memory operation tip", error))?;
+        Ok(changed == 1)
+    }
+
+    /// Advance a key after the caller verified a real external source effect.
+    /// No KV body changes here; this does not make that file effect SQL-atomic.
+    pub fn advance_key_witness_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: &[&str],
+        key: &str,
+        expected: &SqliteMemoryKeyWitness,
+    ) -> Result<Option<SqliteMemoryKeyWitness>> {
+        self.require_transaction_owner(transaction)?;
+        let storage_key = memory_kv_storage_key(namespace, key)?;
+        let current = Self::read_key_witness(transaction, &self.scope_id, &storage_key)?;
+        if current != *expected {
+            return Ok(None);
+        }
+        Self::advance_key_head(
+            transaction,
+            &self.scope_id,
+            &storage_key,
+            &current,
+            current.present,
+        )
+        .map(Some)
+    }
+
+    /// Read without acquiring a second connection or starting a transaction.
+    /// The caller owns the transaction and its database identity.
+    pub fn read_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: &[&str],
+        key: &str,
+    ) -> Result<Option<StoreItem>> {
+        self.require_transaction_owner(transaction)?;
+        let storage_key = memory_kv_storage_key(namespace, key)?;
+        let namespace = namespace
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<_>>();
+        Ok(
+            Self::read_existing(transaction, &self.scope_id, &storage_key)?
+                .map(|(_, entry)| entry.to_store_item(&namespace, key, None)),
+        )
+    }
+
+    /// Upsert a value and its search index in the caller's original transaction.
+    pub fn put_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: &[&str],
+        key: &str,
+        value: Value,
+    ) -> Result<()> {
+        self.require_transaction_owner(transaction)?;
+        let storage_key = memory_kv_storage_key(namespace, key)?;
+        Self::put_value(transaction, &self.scope_id, namespace, &storage_key, value)
+    }
+
+    fn put_value(
+        transaction: &Transaction<'_>,
+        scope_id: &str,
+        namespace: &[&str],
+        storage_key: &str,
+        value: Value,
+    ) -> Result<()> {
+        let previous = Self::read_existing(transaction, scope_id, storage_key)?;
+        let now = now_secs();
+        let created_at = previous
+            .as_ref()
+            .map(|(_, entry)| entry.created_at)
+            .unwrap_or(now);
+        let entry = StoredMemoryEntry::new(value, created_at, now);
+        Self::write_entry(
+            transaction,
+            scope_id,
+            namespace,
+            storage_key,
+            &entry,
+            previous.map(|(revision, _)| revision),
+            false,
+        )
+    }
+
+    /// Delete a current value and its search index in the original transaction.
+    pub fn delete_in_transaction(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: &[&str],
+        key: &str,
+    ) -> Result<bool> {
+        self.require_transaction_owner(transaction)?;
+        Self::delete_row(
+            transaction,
+            &self.scope_id,
+            &memory_kv_storage_key(namespace, key)?,
+        )
+    }
+
+    async fn run_read<T, F>(&self, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            database.read_blocking(None, |connection| {
+                let snapshot = connection
+                    .unchecked_transaction()
+                    .map_err(|error| memory_kv_sql_error("begin memory KV read snapshot", error))?;
+                Self::require_head_table(&snapshot)?;
+                let value = operation(&snapshot)?;
+                snapshot
+                    .commit()
+                    .map_err(|error| memory_kv_sql_error("end memory KV read snapshot", error))?;
+                Ok(value)
+            })
+        })
+        .await
+        .map_err(|error| {
+            MemoryError::IoError(format!("SQLite memory KV read task failed: {error}"))
+        })?
+    }
+
+    async fn run_write<T, F>(&self, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            database.transaction_blocking(None, |transaction| {
+                Self::require_head_table(transaction)?;
+                operation(transaction)
+            })
+        })
+        .await
+        .map_err(|error| {
+            MemoryError::IoError(format!("SQLite memory KV write task failed: {error}"))
+        })?
+    }
+
+    fn read_existing(
+        connection: &Connection,
+        scope_id: &str,
+        storage_key: &str,
+    ) -> Result<Option<(u64, StoredMemoryEntry)>> {
+        if !Self::read_key_witness(connection, scope_id, storage_key)?.present {
+            return Ok(None);
+        }
+        let row = connection
+            .query_row(
+                "SELECT revision, value_content_id FROM echo_agent_memory_kv
+                  WHERE scope_id = ?1 AND key = ?2",
+                params![scope_id, storage_key],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|error| memory_kv_sql_error("read memory KV row", error))?;
+        let (revision, content_id) = row.ok_or_else(|| {
+            MemoryError::SerializationError("present memory head has no current value".into())
+        })?;
+        let revision = crate::sqlite::decode_sequence(&revision)?;
+        let entry = Self::read_entry(connection, &content_id)?;
+        Ok(Some((revision, entry)))
+    }
+
+    fn read_entry(connection: &Connection, content_id: &str) -> Result<StoredMemoryEntry> {
+        let (codec, payload) =
+            crate::sqlite::get_content(connection, content_id)?.ok_or_else(|| {
+                MemoryError::SerializationError(format!(
+                    "memory KV row references missing content {content_id}"
+                ))
+            })?;
+        if codec != crate::sqlite::CODEC_JSON {
+            return Err(MemoryError::SerializationError(format!(
+                "memory KV content {content_id} has unexpected codec {codec}"
+            ))
+            .into());
+        }
+        serde_json::from_slice(&payload).map_err(|error| {
+            MemoryError::SerializationError(format!("decode memory KV content: {error}")).into()
+        })
+    }
+
+    fn write_entry(
+        transaction: &Transaction<'_>,
+        scope_id: &str,
+        namespace: &[&str],
+        storage_key: &str,
+        entry: &StoredMemoryEntry,
+        previous_revision: Option<u64>,
+        recall_telemetry_only: bool,
+    ) -> Result<()> {
+        let current_head = Self::read_key_witness(transaction, scope_id, storage_key)?;
+        let revision = previous_revision
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                MemoryError::SerializationError("memory KV revision overflow".to_string())
+            })?;
+        let content_id = crate::sqlite::put_json(transaction, crate::sqlite::CODEC_JSON, entry)?;
+        if !recall_telemetry_only {
+            Self::advance_key_head(transaction, scope_id, storage_key, &current_head, true)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO echo_agent_memory_kv
+                    (scope_id, key, revision, value_content_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(scope_id, key) DO UPDATE SET
+                    revision = excluded.revision,
+                    value_content_id = excluded.value_content_id,
+                    updated_at = excluded.updated_at",
+                params![
+                    scope_id,
+                    storage_key,
+                    &crate::sqlite::encode_sequence(revision)[..],
+                    content_id,
+                    memory_kv_timestamp()
+                ],
+            )
+            .map_err(|error| memory_kv_sql_error("write memory KV row", error))?;
+        transaction
+            .execute(
+                "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id = ?1 AND storage_key = ?2",
+                params![scope_id, storage_key],
+            )
+            .map_err(|error| memory_kv_sql_error("clear memory KV keyword index", error))?;
+        let row_id: i64 = transaction
+            .query_row(
+                "SELECT rowid FROM echo_agent_memory_kv WHERE scope_id=?1 AND key=?2",
+                params![scope_id, storage_key],
+                |row| row.get(0),
+            )
+            .map_err(|error| memory_kv_sql_error("read written memory KV row id", error))?;
+        Self::write_search_cache_row(
+            transaction,
+            row_id,
+            scope_id,
+            namespace,
+            storage_key,
+            &content_id,
+            entry,
+        )?;
+        Ok(())
+    }
+
+    fn delete_row(
+        transaction: &Transaction<'_>,
+        scope_id: &str,
+        storage_key: &str,
+    ) -> Result<bool> {
+        let current_head = Self::read_key_witness(transaction, scope_id, storage_key)?;
+        if current_head.present {
+            Self::advance_key_head(transaction, scope_id, storage_key, &current_head, false)?;
+        }
+        let removed = transaction
+            .execute(
+                "DELETE FROM echo_agent_memory_kv WHERE scope_id = ?1 AND key = ?2",
+                params![scope_id, storage_key],
+            )
+            .map_err(|error| memory_kv_sql_error("delete memory KV row", error))?;
+        transaction
+            .execute(
+                "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id = ?1 AND storage_key = ?2",
+                params![scope_id, storage_key],
+            )
+            .map_err(|error| memory_kv_sql_error("delete memory KV keyword index", error))?;
+        Ok(removed > 0)
+    }
+
+    fn search_current(
+        connection: &Connection,
+        scope_id: &str,
+        namespace: &[String],
+        namespace_text: &str,
+        query: &str,
+        limit: usize,
+        cache_repair: &mut Option<MemoryKvSearchCacheRepair>,
+    ) -> Result<Vec<StoreItem>> {
+        let keywords = query
+            .split(|c: char| c.is_whitespace() || "，。！？、；：,.!?;:".contains(c))
+            .filter(|keyword| !keyword.is_empty())
+            .collect::<Vec<_>>();
+        if keywords.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stale = match Self::search_cache_shape_is_valid(connection).and_then(|valid| {
+            if valid {
+                Self::search_cache_out_of_sync(connection, scope_id)
+            } else {
+                Ok(true)
+            }
+        }) {
+            Ok(stale) => stale,
+            Err(error) => {
+                if memory_kv_search_cache_is_corrupt(&error) {
+                    *cache_repair = Some(MemoryKvSearchCacheRepair::RecreateIndex);
+                }
+                return Err(memory_kv_sql_error(
+                    "validate live memory KV keyword cache references",
+                    error,
+                ));
+            }
+        };
+        if stale {
+            *cache_repair = Some(MemoryKvSearchCacheRepair::ScopeRows);
+            return Err(MemoryError::SerializationError(
+                "memory KV keyword cache needs current scope rows".into(),
+            )
+            .into());
+        }
+        let mut search_error = |context, error| {
+            if memory_kv_search_cache_is_corrupt(&error) {
+                *cache_repair = Some(MemoryKvSearchCacheRepair::RecreateIndex);
+            }
+            memory_kv_sql_error(context, error)
+        };
+        let fts_query = keywords
+            .iter()
+            .map(|keyword| format!("\"{}\"", keyword.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql_limit = i64::try_from(limit).map_err(|_| {
+            MemoryError::SerializationError("search limit exceeds SQLite range".to_string())
+        })?;
+        let mut matched = Vec::<(String, f64)>::new();
+        {
+            let mut statement = connection
+                .prepare(
+                    "SELECT storage_key, bm25(echo_agent_memory_kv_fts) AS score
+                           FROM echo_agent_memory_kv_fts
+                          WHERE echo_agent_memory_kv_fts MATCH ?1
+                            AND scope_id = ?2 AND namespace = ?3
+                          ORDER BY score ASC
+                          LIMIT ?4",
+                )
+                .map_err(|error| search_error("prepare memory KV search", error))?;
+            let mut rows = statement
+                .query(params![fts_query, scope_id, namespace_text, sql_limit])
+                .map_err(|error| search_error("query memory KV search", error))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| search_error("read memory KV search row", error))?
+            {
+                let storage_key: String = row
+                    .get(0)
+                    .map_err(|error| search_error("read memory KV search key", error))?;
+                let score: f64 = row
+                    .get(1)
+                    .map_err(|error| search_error("read memory KV search score", error))?;
+                matched.push((storage_key, score));
+            }
+        }
+        if matched.is_empty() {
+            // CJK text without a tokenizable separation still needs to
+            // be findable; the fallback is ordered by keyword coverage
+            // because FTS cannot rank an unindexed substring.
+            for (position, keyword) in keywords.iter().enumerate() {
+                let pattern = format!("%{keyword}%");
+                let mut statement = connection
+                    .prepare(
+                        "SELECT storage_key FROM echo_agent_memory_kv_fts
+                              WHERE scope_id = ?1 AND namespace = ?2 AND content LIKE ?3
+                              ORDER BY storage_key ASC
+                              LIMIT ?4",
+                    )
+                    .map_err(|error| search_error("prepare memory KV fallback search", error))?;
+                let remaining =
+                    i64::try_from(limit.saturating_sub(matched.len())).map_err(|_| {
+                        MemoryError::SerializationError(
+                            "search limit exceeds SQLite range".to_string(),
+                        )
+                    })?;
+                let mut rows = statement
+                    .query(params![scope_id, namespace_text, pattern, remaining])
+                    .map_err(|error| search_error("query memory KV fallback search", error))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|error| search_error("read memory KV fallback row", error))?
+                {
+                    let storage_key: String = row
+                        .get(0)
+                        .map_err(|error| search_error("read memory KV fallback key", error))?;
+                    if matched.iter().all(|(existing, _)| existing != &storage_key) {
+                        matched.push((storage_key, -(position as f64) - 1.0));
+                        if matched.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                if matched.len() >= limit {
+                    break;
+                }
+            }
+        }
+        let mut items = Vec::with_capacity(matched.len());
+        for (storage_key, score) in matched {
+            let (stored_namespace, item_key) = memory_kv_parse_storage_key(&storage_key)?;
+            if stored_namespace != namespace {
+                continue;
+            }
+            if let Some((_, entry)) =
+                SqliteMemoryKv::read_existing(connection, scope_id, &storage_key)?
+            {
+                items.push(entry.to_store_item(namespace, &item_key, Some(-score as f32)));
+            }
+        }
+        Ok(items)
+    }
+
+    async fn search_once(
+        &self,
+        namespace: Vec<String>,
+        query: String,
+        limit: usize,
+    ) -> Result<(Result<Vec<StoreItem>>, Option<MemoryKvSearchCacheRepair>)> {
+        let namespace_refs = namespace.iter().map(String::as_str).collect::<Vec<_>>();
+        let namespace_text = namespace_key(&namespace_refs);
+        let scope_id = self.scope_id.clone();
+        self.run_read(move |connection| {
+            let mut cache_repair = None;
+            let result = Self::search_current(
+                connection,
+                &scope_id,
+                &namespace,
+                &namespace_text,
+                &query,
+                limit,
+                &mut cache_repair,
+            );
+            Ok((result, cache_repair))
+        })
+        .await
+    }
+
+    fn namespace_rows(
+        connection: &Connection,
+        scope_id: &str,
+        namespace: &[&str],
+    ) -> Result<Vec<(String, StoredMemoryEntry)>> {
+        let prefix = memory_kv_namespace_prefix(namespace);
+        let prefix_len = i64::try_from(prefix.chars().count()).map_err(|_| {
+            MemoryError::SerializationError("memory KV namespace prefix is too long".to_string())
+        })?;
+        let mut statement = connection
+            .prepare(
+                "SELECT key, value_content_id FROM echo_agent_memory_kv
+                  WHERE scope_id = ?1 AND substr(key, 1, ?2) = ?3
+                  ORDER BY key ASC",
+            )
+            .map_err(|error| memory_kv_sql_error("prepare memory KV namespace query", error))?;
+        let mut rows = statement
+            .query(params![scope_id, prefix_len, prefix])
+            .map_err(|error| memory_kv_sql_error("query memory KV namespace", error))?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| memory_kv_sql_error("read memory KV namespace row", error))?
+        {
+            let storage_key: String = row
+                .get(0)
+                .map_err(|error| memory_kv_sql_error("read memory KV key", error))?;
+            let content_id: String = row
+                .get(1)
+                .map_err(|error| memory_kv_sql_error("read memory KV content", error))?;
+            if !Self::read_key_witness(connection, scope_id, &storage_key)?.present {
+                return Err(MemoryError::SerializationError(
+                    "listed memory value has an absent semantic head".into(),
+                )
+                .into());
+            }
+            entries.push((storage_key, Self::read_entry(connection, &content_id)?));
+        }
+        Ok(entries)
+    }
+}
+
+impl Store for SqliteMemoryKv {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn put<'a>(
+        &'a self,
+        namespace: &'a [&'a str],
+        key: &'a str,
+        value: Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let namespace: Vec<String> = namespace.iter().map(|part| (*part).to_string()).collect();
+            let storage_key = memory_kv_storage_key(
+                &namespace.iter().map(String::as_str).collect::<Vec<_>>(),
+                key,
+            )?;
+            let scope_id = self.scope_id.clone();
+            self.run_write(move |transaction| {
+                let namespace_refs = namespace.iter().map(String::as_str).collect::<Vec<_>>();
+                SqliteMemoryKv::put_value(
+                    transaction,
+                    &scope_id,
+                    &namespace_refs,
+                    &storage_key,
+                    value,
+                )
+            })
+            .await
+        })
+    }
+
+    fn compare_and_put<'a>(
+        &'a self,
+        namespace: &'a [&'a str],
+        key: &'a str,
+        expected: Option<Value>,
+        value: Value,
+    ) -> BoxFuture<'a, Result<StoreCompareAndPutOutcome>> {
+        Box::pin(async move {
+            let namespace: Vec<String> = namespace.iter().map(|part| (*part).to_string()).collect();
+            let storage_key = memory_kv_storage_key(
+                &namespace.iter().map(String::as_str).collect::<Vec<_>>(),
+                key,
+            )?;
+            let scope_id = self.scope_id.clone();
+            self.run_write(move |transaction| {
+                let previous = SqliteMemoryKv::read_existing(transaction, &scope_id, &storage_key)?;
+                let current = previous.as_ref().map(|(_, entry)| entry.value.clone());
+                if current != expected {
+                    return Ok(StoreCompareAndPutOutcome::Mismatch);
+                }
+                let recall_telemetry_only = current
+                    .as_ref()
+                    .is_some_and(|before| memory_kv_is_recall_telemetry(before, &value));
+                let now = now_secs();
+                let created_at = previous
+                    .as_ref()
+                    .map(|(_, entry)| entry.created_at)
+                    .unwrap_or(now);
+                let entry = StoredMemoryEntry::new(value, created_at, now);
+                let namespace_refs = namespace.iter().map(String::as_str).collect::<Vec<_>>();
+                SqliteMemoryKv::write_entry(
+                    transaction,
+                    &scope_id,
+                    &namespace_refs,
+                    &storage_key,
+                    &entry,
+                    previous.map(|(revision, _)| revision),
+                    recall_telemetry_only,
+                )?;
+                Ok(StoreCompareAndPutOutcome::Applied)
+            })
+            .await
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        namespace: &'a [&'a str],
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<StoreItem>>> {
+        Box::pin(async move {
+            let namespace: Vec<String> = namespace.iter().map(|part| (*part).to_string()).collect();
+            let storage_key = memory_kv_storage_key(
+                &namespace.iter().map(String::as_str).collect::<Vec<_>>(),
+                key,
+            )?;
+            let scope_id = self.scope_id.clone();
+            let item_key = key.to_string();
+            self.run_read(move |connection| {
+                Ok(
+                    SqliteMemoryKv::read_existing(connection, &scope_id, &storage_key)?
+                        .map(|(_, entry)| entry.to_store_item(&namespace, &item_key, None)),
+                )
+            })
+            .await
+        })
+    }
+
+    fn search<'a>(
+        &'a self,
+        namespace: &'a [&'a str],
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoreItem>>> {
+        Box::pin(async move {
+            let namespace = namespace
+                .iter()
+                .map(|part| (*part).to_string())
+                .collect::<Vec<_>>();
+            let query = query.to_string();
+            let (result, cache_repair) = self
+                .search_once(namespace.clone(), query.clone(), limit)
+                .await?;
+            let Some(cache_repair) = cache_repair else {
+                return result;
+            };
+            let owner = Self {
+                database: self.database.clone(),
+                scope_id: self.scope_id.clone(),
+            };
+            tokio::task::spawn_blocking(move || owner.repair_search_cache(cache_repair))
+                .await
+                .map_err(|error| {
+                    MemoryError::IoError(format!(
+                        "SQLite memory search repair task failed: {error}"
+                    ))
+                })??;
+            // One read-only retry after confirmed cache loss or damage. Authority
+            // decoding/integrity errors never enter this repair path.
+            let (retried, _) = self.search_once(namespace, query, limit).await?;
+            retried
+        })
+    }
+
+    fn delete<'a>(&'a self, namespace: &'a [&'a str], key: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let namespace: Vec<String> = namespace.iter().map(|part| (*part).to_string()).collect();
+            let storage_key = memory_kv_storage_key(
+                &namespace.iter().map(String::as_str).collect::<Vec<_>>(),
+                key,
+            )?;
+            let scope_id = self.scope_id.clone();
+            self.run_write(move |transaction| {
+                SqliteMemoryKv::delete_row(transaction, &scope_id, &storage_key)
+            })
+            .await
+        })
+    }
+
+    fn list_namespaces<'a>(
+        &'a self,
+        prefix: Option<&'a [&'a str]>,
+    ) -> BoxFuture<'a, Result<Vec<Vec<String>>>> {
+        Box::pin(async move {
+            let prefix: Option<Vec<String>> = prefix.map(|parts| {
+                parts
+                    .iter()
+                    .map(|part| (*part).to_string())
+                    .collect::<Vec<_>>()
+            });
+            let scope_id = self.scope_id.clone();
+            self.run_read(move |connection| {
+                let mut statement = connection
+                    .prepare(
+                        "SELECT key FROM echo_agent_memory_kv WHERE scope_id = ?1 ORDER BY key ASC",
+                    )
+                    .map_err(|error| {
+                        memory_kv_sql_error("prepare memory KV namespace list", error)
+                    })?;
+                let mut rows = statement
+                    .query(params![scope_id])
+                    .map_err(|error| memory_kv_sql_error("query memory KV namespaces", error))?;
+                let mut namespaces = Vec::<Vec<String>>::new();
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|error| memory_kv_sql_error("read memory KV namespace", error))?
+                {
+                    let storage_key: String = row
+                        .get(0)
+                        .map_err(|error| memory_kv_sql_error("read memory KV key", error))?;
+                    let (namespace, _) = memory_kv_parse_storage_key(&storage_key)?;
+                    let matches_prefix = prefix.as_ref().is_none_or(|parts| {
+                        namespace.len() >= parts.len()
+                            && namespace
+                                .iter()
+                                .map(String::as_str)
+                                .zip(parts.iter().map(String::as_str))
+                                .all(|(actual, expected)| actual == expected)
+                    });
+                    if matches_prefix && !namespaces.contains(&namespace) {
+                        namespaces.push(namespace);
+                    }
+                }
+                Ok(namespaces)
+            })
+            .await
+        })
+    }
+
+    fn list<'a>(&'a self, namespace: &'a [&'a str]) -> BoxFuture<'a, Result<Vec<StoreItem>>> {
+        Box::pin(async move {
+            let namespace: Vec<String> = namespace.iter().map(|part| (*part).to_string()).collect();
+            let scope_id = self.scope_id.clone();
+            self.run_read(move |connection| {
+                let namespace_refs = namespace.iter().map(String::as_str).collect::<Vec<_>>();
+                let mut items = Vec::new();
+                for (storage_key, entry) in
+                    SqliteMemoryKv::namespace_rows(connection, &scope_id, &namespace_refs)?
+                {
+                    let (_, item_key) = memory_kv_parse_storage_key(&storage_key)?;
+                    items.push(entry.to_store_item(&namespace, &item_key, None));
+                }
+                Ok(items)
+            })
+            .await
+        })
+    }
+
+    fn prune_expired<'a>(&'a self, namespace: &'a [&'a str]) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let namespace_refs: Vec<String> =
+                namespace.iter().map(|part| (*part).to_string()).collect();
+            let scope_id = self.scope_id.clone();
+            self.run_write(move |transaction| {
+                let refs = namespace_refs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                let entries = SqliteMemoryKv::namespace_rows(transaction, &scope_id, &refs)?;
+                let now = now_secs();
+                let mut removed = 0_u64;
+                for (storage_key, entry) in entries {
+                    if entry.is_expired(now)
+                        && SqliteMemoryKv::delete_row(transaction, &scope_id, &storage_key)?
+                    {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+                Ok(removed)
+            })
+            .await
+        })
+    }
+
+    fn dedup_by_content<'a>(&'a self, namespace: &'a [&'a str]) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let namespace_refs: Vec<String> =
+                namespace.iter().map(|part| (*part).to_string()).collect();
+            let scope_id = self.scope_id.clone();
+            self.run_write(move |transaction| {
+                let refs = namespace_refs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                let entries = SqliteMemoryKv::namespace_rows(transaction, &scope_id, &refs)?;
+                let mut newest: HashMap<u64, (String, u64)> = HashMap::new();
+                let mut removals = Vec::new();
+                for (storage_key, entry) in &entries {
+                    let hash = echo_core::utils::hash::fnv1a_64(entry.value.to_string().as_bytes());
+                    match newest.get(&hash) {
+                        Some((existing_key, existing_updated_at))
+                            if entry.updated_at >= *existing_updated_at =>
+                        {
+                            removals.push(existing_key.clone());
+                            newest.insert(hash, (storage_key.clone(), entry.updated_at));
+                        }
+                        Some(_) => removals.push(storage_key.clone()),
+                        None => {
+                            newest.insert(hash, (storage_key.clone(), entry.updated_at));
+                        }
+                    }
+                }
+                let mut removed = 0_u64;
+                for storage_key in removals {
+                    if SqliteMemoryKv::delete_row(transaction, &scope_id, &storage_key)? {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+                Ok(removed)
+            })
+            .await
+        })
+    }
+}
+
+#[cfg(test)]
+mod memory_kv_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_root() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("echo-memory-kv-{}", uuid::Uuid::new_v4()));
+        if let Err(error) = std::fs::create_dir_all(&root) {
+            panic!("create temp memory kv dir: {error}");
+        }
+        root
+    }
+
+    fn memory_database() -> SqliteDatabase {
+        match SqliteDatabase::open_in_memory(
+            crate::sqlite::DatabaseKind::Workspace,
+            "test-generation",
+            Some("workspace-test"),
+        ) {
+            Ok(database) => database,
+            Err(error) => panic!("open in-memory database: {error}"),
+        }
+    }
+
+    fn file_database(root: &std::path::Path) -> SqliteDatabase {
+        match SqliteDatabase::open_workspace(
+            root.join("workspace.db"),
+            "test-generation",
+            "workspace-test",
+        ) {
+            Ok(database) => database,
+            Err(error) => panic!("open workspace database: {error}"),
+        }
+    }
+
+    fn kv(database: SqliteDatabase) -> SqliteMemoryKv {
+        match SqliteMemoryKv::new(database, "workspace-test") {
+            Ok(store) => store,
+            Err(error) => panic!("bind memory kv: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_get_list_delete_round_trips_with_metadata() {
+        let store = kv(memory_database());
+        let namespace = &["user", "memories"];
+        store
+            .put(
+                namespace,
+                "pref-1",
+                json!({"content": "dark theme", "importance": 8.0, "expires_at": 4_000_000_000u64}),
+            )
+            .await
+            .map_err(|error| panic!("put failed: {error}"))
+            .ok();
+        let item = store
+            .get(namespace, "pref-1")
+            .await
+            .map_err(|error| panic!("get failed: {error}"))
+            .ok()
+            .flatten();
+        let item = match item {
+            Some(item) => item,
+            None => panic!("stored item disappeared"),
+        };
+        assert_eq!(item.value["content"], json!("dark theme"));
+        assert_eq!(item.importance, 8.0);
+        assert_eq!(item.expires_at, Some(4_000_000_000));
+        assert_eq!(item.created_at, item.updated_at);
+
+        // Update keeps created_at but advances updated_at/revision.
+        store
+            .put(namespace, "pref-1", json!({"content": "light theme"}))
+            .await
+            .map_err(|error| panic!("second put failed: {error}"))
+            .ok();
+        let updated = store
+            .get(namespace, "pref-1")
+            .await
+            .map_err(|error| panic!("get failed: {error}"))
+            .ok()
+            .flatten();
+        let updated = match updated {
+            Some(item) => item,
+            None => panic!("updated item disappeared"),
+        };
+        assert_eq!(updated.value["content"], json!("light theme"));
+        assert_eq!(updated.created_at, item.created_at);
+
+        let listed = store
+            .list(namespace)
+            .await
+            .map_err(|error| panic!("list failed: {error}"))
+            .ok()
+            .unwrap_or_default();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed.first().map(|item| item.key.as_str()), Some("pref-1"));
+
+        assert_eq!(
+            store
+                .delete(namespace, "pref-1")
+                .await
+                .map_err(|error| panic!("delete failed: {error}"))
+                .ok(),
+            Some(true)
+        );
+        assert!(
+            store
+                .get(namespace, "pref-1")
+                .await
+                .map_err(|error| panic!("get failed: {error}"))
+                .ok()
+                .flatten()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .delete(namespace, "pref-1")
+                .await
+                .map_err(|error| panic!("second delete failed: {error}"))
+                .ok(),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_and_key_encoding_is_lossless() {
+        let store = kv(memory_database());
+        let awkward_namespace = &["team/a,b", "记忆", "\"quoted\""];
+        let awkward_key = "key,with[\"json\"]and记忆";
+        store
+            .put(awkward_namespace, awkward_key, json!({"content": "value"}))
+            .await
+            .map_err(|error| panic!("put failed: {error}"))
+            .ok();
+        let item = store
+            .get(awkward_namespace, awkward_key)
+            .await
+            .map_err(|error| panic!("get failed: {error}"))
+            .ok()
+            .flatten();
+        assert_eq!(
+            item.map(|item| item.namespace),
+            Some(
+                awkward_namespace
+                    .iter()
+                    .map(|part| (*part).to_string())
+                    .collect::<Vec<_>>()
+            )
+        );
+        let namespaces = store
+            .list_namespaces(Some(&["team/a,b", "记忆"]))
+            .await
+            .map_err(|error| panic!("list namespaces failed: {error}"))
+            .ok()
+            .unwrap_or_default();
+        assert_eq!(namespaces.len(), 1);
+        assert_eq!(
+            namespaces
+                .first()
+                .map(|namespace| namespace.get(2).cloned()),
+            Some(Some("\"quoted\"".to_string()))
+        );
+        assert!(
+            store
+                .list_namespaces(Some(&["team/a"]))
+                .await
+                .map_err(|error| panic!("prefix list failed: {error}"))
+                .ok()
+                .unwrap_or_default()
+                .is_empty(),
+            "namespace prefix must match segments, not raw characters"
+        );
+    }
+
+    #[tokio::test]
+    async fn compare_and_put_is_atomic_and_reports_mismatch() {
+        let store = kv(memory_database());
+        let namespace = &["cas"];
+        assert_eq!(
+            store
+                .compare_and_put(namespace, "k", None, json!({"v": 1}))
+                .await
+                .map_err(|error| panic!("compare_and_put failed: {error}"))
+                .ok(),
+            Some(StoreCompareAndPutOutcome::Applied)
+        );
+        assert_eq!(
+            store
+                .compare_and_put(namespace, "k", None, json!({"v": 2}))
+                .await
+                .map_err(|error| panic!("compare_and_put failed: {error}"))
+                .ok(),
+            Some(StoreCompareAndPutOutcome::Mismatch)
+        );
+        assert_eq!(
+            store
+                .compare_and_put(namespace, "k", Some(json!({"v": 1})), json!({"v": 3}))
+                .await
+                .map_err(|error| panic!("compare_and_put failed: {error}"))
+                .ok(),
+            Some(StoreCompareAndPutOutcome::Applied)
+        );
+        let item = store
+            .get(namespace, "k")
+            .await
+            .map_err(|error| panic!("get failed: {error}"))
+            .ok()
+            .flatten();
+        assert_eq!(item.map(|item| item.value), Some(json!({"v": 3})));
+    }
+
+    #[tokio::test]
+    async fn keyword_search_returns_relevance_ordered_matches() {
+        let store = kv(memory_database());
+        let namespace = &["user", "memory"];
+        for (key, content) in [
+            ("a", "the build uses cargo and rust"),
+            ("b", "unrelated note about coffee"),
+            ("c", "cargo cargo cargo build"),
+        ] {
+            store
+                .put(namespace, key, json!({"content": content}))
+                .await
+                .map_err(|error| panic!("put failed: {error}"))
+                .ok();
+        }
+        let results = store
+            .search(namespace, "cargo build", 10)
+            .await
+            .map_err(|error| panic!("search failed: {error}"))
+            .ok()
+            .unwrap_or_default();
+        assert!(!results.is_empty(), "keyword search returned no matches");
+        assert!(
+            results.iter().all(|item| item.key != "b"
+                || item.value["content"] == json!("unrelated note about coffee")),
+            "search must not invent matches for unrelated content"
+        );
+        assert!(
+            results.iter().any(|item| item.key == "c"),
+            "the strongest match must be returned"
+        );
+        assert!(results.iter().all(|item| item.score.is_some()));
+        // Searching another namespace must not leak rows.
+        assert!(
+            store
+                .search(&["other"], "cargo", 10)
+                .await
+                .map_err(|error| panic!("search failed: {error}"))
+                .ok()
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn semantic_and_hybrid_search_fail_closed() {
+        let store = kv(memory_database());
+        let namespace = &["user"];
+        let semantic = store
+            .search_with(namespace, SearchQuery::semantic("anything", 5))
+            .await;
+        assert!(
+            semantic.is_err(),
+            "semantic search must not silently degrade"
+        );
+        let hybrid = store
+            .search_with(namespace, SearchQuery::hybrid("anything", 5))
+            .await;
+        assert!(hybrid.is_err(), "hybrid search must not silently degrade");
+    }
+
+    #[tokio::test]
+    async fn prune_and_dedup_operate_on_current_rows() {
+        let store = kv(memory_database());
+        let namespace = &["maintenance"];
+        store
+            .put(
+                namespace,
+                "expired",
+                json!({"content": "old", "expires_at": 1u64}),
+            )
+            .await
+            .map_err(|error| panic!("put failed: {error}"))
+            .ok();
+        store
+            .put(namespace, "live", json!({"content": "new"}))
+            .await
+            .map_err(|error| panic!("put failed: {error}"))
+            .ok();
+        assert_eq!(
+            store
+                .prune_expired(namespace)
+                .await
+                .map_err(|error| panic!("prune failed: {error}"))
+                .ok(),
+            Some(1)
+        );
+        store
+            .put(namespace, "dup-a", json!({"content": "same"}))
+            .await
+            .map_err(|error| panic!("put failed: {error}"))
+            .ok();
+        store
+            .put(namespace, "dup-b", json!({"content": "same"}))
+            .await
+            .map_err(|error| panic!("put failed: {error}"))
+            .ok();
+        assert_eq!(
+            store
+                .dedup_by_content(namespace)
+                .await
+                .map_err(|error| panic!("dedup failed: {error}"))
+                .ok(),
+            Some(1)
+        );
+        assert_eq!(
+            store
+                .list(namespace)
+                .await
+                .map_err(|error| panic!("list failed: {error}"))
+                .ok()
+                .unwrap_or_default()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn values_persist_across_database_reopen() {
+        let root = temp_root();
+        {
+            let store = kv(file_database(&root));
+            store
+                .put(&["user", "memories"], "durable", json!({"content": "kept"}))
+                .await
+                .map_err(|error| panic!("put failed: {error}"))
+                .ok();
+        }
+        let reopened = kv(file_database(&root));
+        let item = reopened
+            .get(&["user", "memories"], "durable")
+            .await
+            .map_err(|error| panic!("get after reopen failed: {error}"))
+            .ok()
+            .flatten();
+        assert_eq!(
+            item.map(|item| item.value),
+            Some(json!({"content": "kept"}))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schema_is_idempotent_and_prefixed() {
+        let root = temp_root();
+        let database = file_database(&root);
+        SqliteMemoryKv::ensure_schema(&database)
+            .map_err(|error| panic!("first ensure failed: {error}"))
+            .ok();
+        SqliteMemoryKv::ensure_schema(&database)
+            .map_err(|error| panic!("second ensure failed: {error}"))
+            .ok();
+        let tables = database
+            .read_blocking(None, |connection| {
+                let mut statement = connection
+                    .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+                    .map_err(|error| memory_io_error("prepare table list", error))?;
+                let names = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| memory_io_error("query table list", error))?;
+                let mut collected = Vec::new();
+                for name in names {
+                    collected.push(name.map_err(|error| memory_io_error("read table", error))?);
+                }
+                Ok(collected)
+            })
+            .map_err(|error| panic!("list tables failed: {error}"))
+            .ok()
+            .unwrap_or_default();
+        assert!(tables.iter().any(|name| name == "echo_agent_memory_kv"));
+        assert!(
+            tables.iter().any(|name| name == "echo_agent_memory_kv_fts"),
+            "keyword index must exist with the echo_agent_ prefix"
+        );
+        assert!(
+            tables
+                .iter()
+                .all(|name| name.starts_with("echo_agent_") || name.starts_with("sqlite_")),
+            "database must contain only echo_agent_ prefixed tables"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn integrity_database() -> Result<SqliteDatabase> {
+        SqliteDatabase::open_in_memory_core(
+            crate::sqlite::DatabaseKind::Workspace,
+            "memory-integrity-test",
+            Some("integrity-workspace"),
+        )
+    }
+
+    fn damage_memory_payload(
+        database: &SqliteDatabase,
+        scope: &str,
+        namespace: &[&str],
+        key: &str,
+    ) -> Result<()> {
+        let storage_key = memory_kv_storage_key(namespace, key)?;
+        database.transaction_blocking(None, |connection| {
+            let content_id: String = connection.query_row(
+                "SELECT value_content_id FROM echo_agent_memory_kv WHERE scope_id=?1 AND key=?2",
+                params![scope,storage_key], |row| row.get(0),
+            ).map_err(|error| memory_kv_sql_error("read corruption fixture content reference",error))?;
+            let payload:Vec<u8> = connection.query_row("SELECT payload FROM echo_agent_content_blob WHERE content_id=?1",[&content_id],|row|row.get(0))
+                .map_err(|error|memory_kv_sql_error("read corruption fixture payload",error))?;
+            let before=String::from_utf8(payload).map_err(|error|MemoryError::SerializationError(error.to_string()))?;
+            let after=before.replace("cargo one","cargo two");
+            assert_ne!(before,after,"fixture must change the actual stored value");
+            assert_eq!(before.len(),after.len(),"damage must retain valid length and JSON");
+            let _:Value=serde_json::from_str(&after).map_err(|error|MemoryError::SerializationError(error.to_string()))?;
+            connection.execute("UPDATE echo_agent_content_blob SET payload=?1 WHERE content_id=?2",params![after.as_bytes(),content_id])
+                .map_err(|error|memory_kv_sql_error("damage a valid JSON authority row",error))?;
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn ordinary_memory_reads_reject_same_length_valid_json_damage() -> Result<()> {
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        store
+            .put(&["notes"], "one", json!({"content":"cargo one"}))
+            .await?;
+        damage_memory_payload(&database, "scope-a", &["notes"], "one")?;
+        assert!(store.get(&["notes"], "one").await.is_err());
+        assert!(store.list(&["notes"]).await.is_err());
+        assert!(store.search(&["notes"], "cargo", 10).await.is_err());
+        // The cache key/ref closure is healthy: normal open must not parse all
+        // values or rebuild FTS. An actual authority read still fails loudly.
+        let reopened = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        assert!(reopened.get(&["notes"], "one").await.is_err());
+        assert!(reopened.search(&["notes"], "absent", 10).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_or_stale_search_cache_rebuilds_from_current_values_on_reopen() -> Result<()> {
+        for damage in ["drop", "clear", "partial", "reference", "shape", "orphan"] {
+            let database = integrity_database()?;
+            let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            store
+                .put(&["notes"], "one", json!({"content":"cargo one"}))
+                .await?;
+            store
+                .put(&["notes"], "two", json!({"content":"cargo second"}))
+                .await?;
+            let authority:Vec<(String,Vec<u8>,String)>=database.read_blocking(None,|connection| {
+                let mut statement=connection.prepare("SELECT key,revision,value_content_id FROM echo_agent_memory_kv ORDER BY key")
+                    .map_err(|error|memory_kv_sql_error("prepare current authority fingerprint",error))?;
+                let rows=statement.query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
+                    .map_err(|error|memory_kv_sql_error("query current authority fingerprint",error))?;
+                rows.collect::<std::result::Result<Vec<_>,_>>().map_err(|error|memory_kv_sql_error("read current authority fingerprint",error))
+            })?;
+            database.transaction_blocking(None,|connection| {
+                let sql=match damage {
+                    "drop"=>"DROP TABLE echo_agent_memory_kv_fts",
+                    "clear"=>"DELETE FROM echo_agent_memory_kv_fts",
+                    "partial"=>"DELETE FROM echo_agent_memory_kv_fts WHERE rowid=(SELECT min(rowid) FROM echo_agent_memory_kv_fts)",
+                    "shape"=>"DROP TABLE echo_agent_memory_kv_fts; CREATE TABLE echo_agent_memory_kv_fts(scope_id TEXT,namespace TEXT,storage_key TEXT,value_content_id TEXT,content TEXT)",
+                    "orphan"=>r#"INSERT INTO echo_agent_memory_kv_fts(rowid,scope_id,namespace,storage_key,value_content_id,content) VALUES(900000,'scope-a','["notes"]','[["notes"],"ghost"]','missing','cargo phantom')"#,
+                    _=>"UPDATE echo_agent_memory_kv_fts SET value_content_id='missing-cache-reference'",
+                };
+                connection.execute_batch(sql).map_err(|error|memory_kv_sql_error("damage disposable search cache",error))
+            })?;
+            let reopened = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            assert_eq!(
+                reopened.search(&["notes"], "cargo", 10).await?.len(),
+                2,
+                "case={damage}"
+            );
+            assert_eq!(
+                reopened
+                    .get(&["notes"], "one")
+                    .await?
+                    .map(|entry| entry.value),
+                Some(json!({"content":"cargo one"}))
+            );
+            let after:Vec<(String,Vec<u8>,String)>=database.read_blocking(None,|connection| {
+                let mut statement=connection.prepare("SELECT key,revision,value_content_id FROM echo_agent_memory_kv ORDER BY key")
+                    .map_err(|error|memory_kv_sql_error("prepare repaired authority fingerprint",error))?;
+                let rows=statement.query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
+                    .map_err(|error|memory_kv_sql_error("query repaired authority fingerprint",error))?;
+                rows.collect::<std::result::Result<Vec<_>,_>>().map_err(|error|memory_kv_sql_error("read repaired authority fingerprint",error))
+            })?;
+            assert_eq!(
+                authority, after,
+                "repair must not rewrite current KV/revision/content; case={damage}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_search_table_is_repaired_once_for_an_existing_store() -> Result<()> {
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+        store
+            .put(&["notes"], "one", json!({"content":"cargo one"}))
+            .await?;
+        peer.put(&["notes"], "peer", json!({"content":"scope-b private"}))
+            .await?;
+        database.transaction_blocking(None, |connection| {
+            connection
+                .execute_batch("DROP TABLE echo_agent_memory_kv_fts")
+                .map_err(|error| memory_kv_sql_error("remove active FTS cache", error))
+        })?;
+        assert_eq!(store.search(&["notes"], "cargo", 5).await?.len(), 1);
+        assert_eq!(peer.search(&["notes"], "private", 5).await?.len(), 1);
+        assert!(store.search(&["notes"], "private", 5).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_repair_does_not_replace_bad_authority_or_decode_other_scopes() -> Result<()> {
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+        store
+            .put(&["notes"], "one", json!({"content":"cargo one"}))
+            .await?;
+        peer.put(&["notes"], "bad", json!({"content":"cargo one private"}))
+            .await?;
+        damage_memory_payload(&database, "scope-b", &["notes"], "bad")?;
+        database.transaction_blocking(None, |connection| {
+            connection
+                .execute_batch("DELETE FROM echo_agent_memory_kv_fts")
+                .map_err(|error| {
+                    memory_kv_sql_error("clear cache before scope-local repair", error)
+                })
+        })?;
+        let reopened = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        assert_eq!(reopened.search(&["notes"], "cargo", 5).await?.len(), 1);
+        assert!(SqliteMemoryKv::new(database.clone(), "scope-b").is_err());
+        assert!(peer.get(&["notes"], "bad").await.is_err());
+        Ok(())
+    }
+
+    type LiveScopeAuthorityRef = (String, String, Vec<u8>, String);
+
+    fn live_scope_authority_refs(database: &SqliteDatabase) -> Result<Vec<LiveScopeAuthorityRef>> {
+        database.read_blocking(None, |connection| {
+            let mut statement = connection.prepare(
+                "SELECT scope_id,key,revision,value_content_id FROM echo_agent_memory_kv ORDER BY scope_id,key",
+            ).map_err(|error| memory_kv_sql_error("prepare live-scope authority references", error))?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            }).map_err(|error| memory_kv_sql_error("read live-scope authority references", error))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| memory_kv_sql_error("decode live-scope authority references", error))
+        })
+    }
+
+    fn damage_live_scope_cache(database: &SqliteDatabase, damage: &str) -> Result<()> {
+        database.transaction_blocking(None, |connection| {
+            let sql = match damage {
+                "drop" => "DROP TABLE echo_agent_memory_kv_fts",
+                "shape" => "DROP TABLE echo_agent_memory_kv_fts; CREATE TABLE echo_agent_memory_kv_fts(scope_id TEXT,namespace TEXT,storage_key TEXT,value_content_id TEXT,content TEXT)",
+                "partial" => "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id='scope-b' AND storage_key='[[\"notes\"],\"two\"]'",
+                "clear" => "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id='scope-b'",
+                _ => return Err(MemoryError::SerializationError("unknown live-scope cache fixture".into()).into()),
+            };
+            connection.execute_batch(sql)
+                .map_err(|error| memory_kv_sql_error("damage a live-scope disposable cache", error))
+        })
+    }
+
+    #[tokio::test]
+    async fn live_scope_search_recovers_after_another_scope_recreates_the_global_cache()
+    -> Result<()> {
+        for damage in ["drop", "shape"] {
+            let database = integrity_database()?;
+            let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+            for (key, content) in [("one", "cargo one scopea"), ("two", "cargo two scopea")] {
+                store
+                    .put(&["notes"], key, json!({"content": content}))
+                    .await?;
+            }
+            for (key, content) in [("one", "cargo one scopeb"), ("two", "cargo two scopeb")] {
+                peer.put(&["notes"], key, json!({"content": content}))
+                    .await?;
+            }
+            assert_eq!(store.search(&["notes"], "cargo", 10).await?.len(), 2);
+            assert_eq!(peer.search(&["notes"], "cargo", 10).await?.len(), 2);
+            let authority = live_scope_authority_refs(&database)?;
+            damage_live_scope_cache(&database, damage)?;
+            let reopened = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            assert_eq!(reopened.search(&["notes"], "scopea", 10).await?.len(), 2);
+            assert_eq!(
+                peer.list(&["notes"]).await?.len(),
+                2,
+                "the old scope-b handle still has its current authority; case={damage}"
+            );
+            let mut restored = peer.search(&["notes"], "scopeb", 10).await?;
+            restored.sort_by(|left, right| left.key.cmp(&right.key));
+            assert_eq!(
+                restored
+                    .iter()
+                    .map(|item| (item.key.as_str(), item.value.clone()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    ("one", json!({"content": "cargo one scopeb"})),
+                    ("two", json!({"content": "cargo two scopeb"}))
+                ],
+                "recreating the global cache for scope-a must not silently hide a live scope-b; case={damage}"
+            );
+            // Alternate both original handles and the new scope-a handle. A
+            // local repair must preserve the peer's already restored cache.
+            for (reader, own, foreign) in [
+                (&store, "scopea", "scopeb"),
+                (&peer, "scopeb", "scopea"),
+                (&reopened, "scopea", "scopeb"),
+                (&peer, "scopeb", "scopea"),
+            ] {
+                assert_eq!(
+                    reader.search(&["notes"], own, 10).await?.len(),
+                    2,
+                    "case={damage}"
+                );
+                assert!(
+                    reader.search(&["notes"], foreign, 10).await?.is_empty(),
+                    "scope leak; case={damage}"
+                );
+                let counts: (i64, i64) = database.read_blocking(None, |connection| {
+                    connection.query_row("SELECT (SELECT count(*) FROM echo_agent_memory_kv_fts WHERE scope_id='scope-a'),(SELECT count(*) FROM echo_agent_memory_kv_fts WHERE scope_id='scope-b')", [], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .map_err(|error| memory_kv_sql_error("read alternating live-scope cache counts", error))
+                })?;
+                assert_eq!(
+                    counts,
+                    (2, 2),
+                    "repair must not keep discarding the other live scope; case={damage}"
+                );
+            }
+            assert_eq!(
+                live_scope_authority_refs(&database)?,
+                authority,
+                "cache recovery must not rewrite current authority; case={damage}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_scope_search_repairs_partial_and_empty_cache_without_reopening() -> Result<()> {
+        for damage in ["partial", "clear"] {
+            let database = integrity_database()?;
+            let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+            store
+                .put(&["notes"], "foreign", json!({"content": "cargo scopea"}))
+                .await?;
+            peer.put(&["notes"], "one", json!({"content": "cargo one scopeb"}))
+                .await?;
+            peer.put(&["notes"], "two", json!({"content": "cargo two scopeb"}))
+                .await?;
+            let authority = live_scope_authority_refs(&database)?;
+            damage_live_scope_cache(&database, damage)?;
+            let mut keys = peer
+                .search(&["notes"], "cargo", 10)
+                .await?
+                .into_iter()
+                .map(|item| item.key)
+                .collect::<Vec<_>>();
+            keys.sort();
+            assert_eq!(
+                keys,
+                vec!["one", "two"],
+                "even a nonempty partial result must detect missing current cache rows; case={damage}"
+            );
+            assert_eq!(store.search(&["notes"], "scopea", 10).await?.len(), 1);
+            assert!(peer.search(&["notes"], "scopea", 10).await?.is_empty());
+            assert_eq!(
+                live_scope_authority_refs(&database)?,
+                authority,
+                "case={damage}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_scope_cache_repair_isolates_a_damaged_foreign_authority_and_fails_its_owner()
+    -> Result<()> {
+        for damage in ["drop", "shape", "clear"] {
+            let database = integrity_database()?;
+            let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+            store
+                .put(&["notes"], "one", json!({"content": "cargo one scopea"}))
+                .await?;
+            peer.put(
+                &["notes"],
+                "one",
+                json!({"content": "cargo one damagedforeign"}),
+            )
+            .await?;
+            damage_memory_payload(&database, "scope-b", &["notes"], "one")?;
+            let authority = live_scope_authority_refs(&database)?;
+            damage_live_scope_cache(&database, damage)?;
+            let reopened = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            assert_eq!(
+                reopened.search(&["notes"], "scopea", 10).await?.len(),
+                1,
+                "scope-a repair must not parse the damaged scope-b value; case={damage}"
+            );
+            assert!(
+                peer.search(&["notes"], "cargo", 10).await.is_err(),
+                "a missing peer cache must expose the actual authority failure, not return a false empty result; case={damage}"
+            );
+            assert!(peer.get(&["notes"], "one").await.is_err());
+            assert_eq!(
+                store.search(&["notes"], "scopea", 10).await?.len(),
+                1,
+                "failed peer repair must not discard the healthy scope cache; case={damage}"
+            );
+            assert_eq!(
+                live_scope_authority_refs(&database)?,
+                authority,
+                "bad authority must remain untouched; case={damage}"
+            );
+        }
+        Ok(())
+    }
+
+    fn mark_key_tip(
+        store: &SqliteMemoryKv,
+        key: &str,
+        operation: &str,
+    ) -> Result<SqliteMemoryKeyWitness> {
+        store.database().transaction_blocking(None, |transaction| {
+            let current = store.key_witness_in_transaction(transaction, &["notes"], key)?;
+            assert!(store.set_key_tip_in_transaction(
+                transaction,
+                &["notes"],
+                key,
+                &current,
+                operation
+            )?);
+            store.key_witness_in_transaction(transaction, &["notes"], key)
+        })
+    }
+
+    #[tokio::test]
+    async fn key_head_raw_writes_same_value_aba_delete_recreate_and_clear_keep_lifetimes()
+    -> Result<()> {
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        let never = store.key_snapshot(&["notes"], "key")?;
+        assert_eq!(
+            never.witness,
+            SqliteMemoryKeyWitness {
+                semantic_revision: 0,
+                present: false,
+                tip_operation_id: None
+            }
+        );
+        store
+            .put(&["notes"], "key", json!({"content": "cargo A"}))
+            .await?;
+        let first = mark_key_tip(&store, "key", "original-operation")?;
+        assert_eq!(first.semantic_revision, 1);
+        store
+            .put(&["notes"], "key", json!({"content": "cargo A"}))
+            .await?;
+        let same = store.key_snapshot(&["notes"], "key")?;
+        assert_eq!(
+            same.witness.semantic_revision, 2,
+            "ordinary same-value put starts another semantic lifetime"
+        );
+        assert_eq!(same.witness.tip_operation_id, None);
+        store
+            .put(&["notes"], "key", json!({"content": "cargo B"}))
+            .await?;
+        store
+            .put(&["notes"], "key", json!({"content": "cargo A"}))
+            .await?;
+        let aba = store.key_snapshot(&["notes"], "key")?;
+        assert_eq!(aba.value, same.value);
+        assert_eq!(aba.witness.semantic_revision, 4);
+        assert_ne!(aba.witness, first);
+        assert!(store.delete(&["notes"], "key").await?);
+        let absent = store.key_snapshot(&["notes"], "key")?;
+        assert_eq!(absent.value, None);
+        assert!(!absent.witness.present);
+        assert_eq!(absent.witness.semantic_revision, 5);
+        assert_ne!(
+            absent.witness, never.witness,
+            "a tombstone must not become never-seen absence"
+        );
+        assert!(!store.delete(&["notes"], "key").await?);
+        assert_eq!(store.key_snapshot(&["notes"], "key")?, absent);
+        store
+            .put(&["notes"], "key", json!({"content": "cargo A"}))
+            .await?;
+        assert_eq!(
+            store
+                .key_snapshot(&["notes"], "key")?
+                .witness
+                .semantic_revision,
+            6
+        );
+        // Store has no separate clear API: clearing a namespace uses its real
+        // delete path and must retain the same per-key tombstones.
+        for item in store.list(&["notes"]).await? {
+            assert!(store.delete(&["notes"], &item.key).await?);
+        }
+        assert_eq!(
+            store
+                .key_snapshot(&["notes"], "key")?
+                .witness
+                .semantic_revision,
+            7
+        );
+        assert!(store.list(&["notes"]).await?.is_empty());
+        assert!(!database.transaction_blocking(None, |transaction| {
+            store.set_key_tip_in_transaction(transaction, &["notes"], "key", &first, "stale-tip")
+        })?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn key_head_recall_cas_preserves_tip_but_other_raw_or_unknown_changes_do_not()
+    -> Result<()> {
+        use echo_core::memory::types::{MemoryMeta, TypedMemoryValue};
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database, "scope-a")?;
+        let mut value = TypedMemoryValue::new("cargo fact", MemoryMeta::default()).to_value()?;
+        value["meta"]["last_recalled_at"] = json!(9_000_000_000_u64);
+        value["unknown_fact"] = json!({"integer": u64::MAX, "review": true});
+        store.put(&["notes"], "key", value.clone()).await?;
+        let reviewed = mark_key_tip(&store, "key", "reviewed-tip")?;
+        let mut recalled = value.clone();
+        recalled["meta"]["recall_count"] = json!(1);
+        recalled["meta"]["last_recalled_at"] = json!(1);
+        assert_eq!(
+            store
+                .compare_and_put(&["notes"], "key", Some(value), recalled.clone())
+                .await?,
+            StoreCompareAndPutOutcome::Applied
+        );
+        assert_eq!(
+            store.key_snapshot(&["notes"], "key")?.witness,
+            reviewed,
+            "real recall CAS may observe a backwards clock without replacing the fact"
+        );
+        let mut changed_unknown = recalled.clone();
+        changed_unknown["meta"]["recall_count"] = json!(2);
+        changed_unknown["unknown_fact"]["review"] = json!(false);
+        assert_eq!(
+            store
+                .compare_and_put(&["notes"], "key", Some(recalled), changed_unknown.clone())
+                .await?,
+            StoreCompareAndPutOutcome::Applied
+        );
+        let changed = store.key_snapshot(&["notes"], "key")?;
+        assert_eq!(
+            changed.witness.semantic_revision,
+            reviewed.semantic_revision + 1
+        );
+        assert_eq!(
+            changed.witness.tip_operation_id, None,
+            "unknown original facts cannot disappear in typed projection"
+        );
+        let marked = mark_key_tip(&store, "key", "new-tip")?;
+        let mut raw_telemetry = changed_unknown;
+        raw_telemetry["meta"]["recall_count"] = json!(3);
+        raw_telemetry["meta"]["last_recalled_at"] = json!(2);
+        store.put(&["notes"], "key", raw_telemetry.clone()).await?;
+        let raw = store.key_snapshot(&["notes"], "key")?;
+        assert_eq!(raw.witness.semantic_revision, marked.semantic_revision + 1);
+        assert_eq!(
+            raw.witness.tip_operation_id, None,
+            "ordinary put is not the real recall CAS path"
+        );
+        let mut jumped = raw_telemetry.clone();
+        jumped["meta"]["recall_count"] = json!(9);
+        assert_eq!(
+            store
+                .compare_and_put(&["notes"], "key", Some(raw_telemetry), jumped)
+                .await?,
+            StoreCompareAndPutOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .key_snapshot(&["notes"], "key")?
+                .witness
+                .semantic_revision,
+            raw.witness.semantic_revision + 1
+        );
+        let mut saturated = store
+            .key_snapshot(&["notes"], "key")?
+            .value
+            .ok_or_else(|| MemoryError::NotFound("recall saturation value".into()))?;
+        saturated["meta"]["recall_count"] = json!(u32::MAX);
+        saturated["meta"]["last_recalled_at"] = json!(99);
+        store.put(&["notes"], "key", saturated.clone()).await?;
+        let saturated_tip = mark_key_tip(&store, "key", "saturated-recall")?;
+        let mut observed = saturated.clone();
+        observed["meta"]["last_recalled_at"] = json!(2);
+        assert_eq!(
+            store
+                .compare_and_put(&["notes"], "key", Some(saturated), observed)
+                .await?,
+            StoreCompareAndPutOutcome::Applied
+        );
+        assert_eq!(
+            store.key_snapshot(&["notes"], "key")?.witness,
+            saturated_tip
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn key_head_tombstone_and_operation_tip_survive_user_database_reopen() -> Result<()> {
+        let root = temp_root();
+        let path = root.join("user.sqlite");
+        let tombstone = {
+            let database = SqliteDatabase::open_user_core(&path, "key-head-reopen")?;
+            let store = SqliteMemoryKv::new(database, "scope-a")?;
+            store
+                .put(&["notes"], "key", json!({"content": "original"}))
+                .await?;
+            assert!(store.delete(&["notes"], "key").await?);
+            mark_key_tip(
+                &store,
+                "key",
+                "deleted-operation-with-independent-retention",
+            )?
+        };
+        let database = SqliteDatabase::open_user_core(&path, "key-head-reopen")?;
+        let store = SqliteMemoryKv::new(database, "scope-a")?;
+        let after = store.key_snapshot(&["notes"], "key")?;
+        assert_eq!(after.value, None);
+        assert_eq!(after.witness, tombstone);
+        assert_eq!(tombstone.semantic_revision, 2);
+        store
+            .put(&["notes"], "key", json!({"content": "original"}))
+            .await?;
+        assert_eq!(
+            store.key_snapshot(&["notes"], "key")?.witness,
+            SqliteMemoryKeyWitness {
+                semantic_revision: 3,
+                present: true,
+                tip_operation_id: None,
+            }
+        );
+        drop(store);
+        std::fs::remove_dir_all(&root).map_err(|error| {
+            MemoryError::IoError(format!("remove user memory witness root: {error}"))
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn key_head_ttl_and_dedup_removal_preserve_tombstones() -> Result<()> {
+        let store = SqliteMemoryKv::new(integrity_database()?, "scope-a")?;
+        store
+            .put(
+                &["notes"],
+                "expired",
+                json!({"content": "old", "expires_at": 1_u64}),
+            )
+            .await?;
+        let expired = store.key_snapshot(&["notes"], "expired")?;
+        assert_eq!(store.prune_expired(&["notes"]).await?, 1);
+        let removed = store.key_snapshot(&["notes"], "expired")?;
+        assert!(!removed.witness.present);
+        assert_eq!(
+            removed.witness.semantic_revision,
+            expired.witness.semantic_revision + 1
+        );
+        for key in ["duplicate-a", "duplicate-b"] {
+            store
+                .put(&["notes"], key, json!({"content": "same"}))
+                .await?;
+        }
+        assert_eq!(store.dedup_by_content(&["notes"]).await?, 1);
+        let heads = [
+            store.key_snapshot(&["notes"], "duplicate-a")?,
+            store.key_snapshot(&["notes"], "duplicate-b")?,
+        ];
+        assert_eq!(heads.iter().filter(|head| head.witness.present).count(), 1);
+        assert!(
+            heads
+                .iter()
+                .any(|head| !head.witness.present && head.witness.semantic_revision == 2)
+        );
+        let gone = if heads[0].witness.present {
+            "duplicate-b"
+        } else {
+            "duplicate-a"
+        };
+        store
+            .put(&["notes"], gone, json!({"content": "same"}))
+            .await?;
+        assert_eq!(
+            store
+                .key_snapshot(&["notes"], gone)?
+                .witness
+                .semantic_revision,
+            3
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn key_head_hot_advance_foreign_owner_overflow_and_outer_rollback_are_atomic()
+    -> Result<()> {
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        let absent = store.key_snapshot(&["notes"], "hot-only")?;
+        database.transaction_blocking(None, |transaction| {
+            let current = store
+                .advance_key_witness_in_transaction(
+                    transaction,
+                    &["notes"],
+                    "hot-only",
+                    &absent.witness,
+                )?
+                .ok_or_else(|| {
+                    MemoryError::SerializationError("hot source witness was stale".into())
+                })?;
+            assert!(!current.present);
+            assert_eq!(current.semantic_revision, 1);
+            assert!(store.set_key_tip_in_transaction(
+                transaction,
+                &["notes"],
+                "hot-only",
+                &current,
+                "hot-source-tip"
+            )?);
+            assert!(
+                store
+                    .advance_key_witness_in_transaction(
+                        transaction,
+                        &["notes"],
+                        "hot-only",
+                        &absent.witness
+                    )?
+                    .is_none()
+            );
+            Ok(())
+        })?;
+        assert_eq!(
+            store
+                .get(&["notes"], "hot-only")
+                .await?
+                .map(|item| item.value),
+            None
+        );
+        store
+            .put(&["notes"], "key", json!({"content": "cargo A"}))
+            .await?;
+        mark_key_tip(&store, "key", "original")?;
+        let before = store.key_snapshot(&["notes"], "key")?;
+        let failed: Result<()> = database.transaction_blocking(None, |transaction| {
+            store.put_in_transaction(
+                transaction,
+                &["notes"],
+                "key",
+                json!({"content": "cargo B"}),
+            )?;
+            let current = store.key_witness_in_transaction(transaction, &["notes"], "key")?;
+            assert!(store.set_key_tip_in_transaction(
+                transaction,
+                &["notes"],
+                "key",
+                &current,
+                "rolled-back"
+            )?);
+            Err(MemoryError::SerializationError("injected outer business failure".into()).into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(store.key_snapshot(&["notes"], "key")?, before);
+        assert_eq!(
+            store
+                .search(&["notes"], "cargo", 10)
+                .await?
+                .first()
+                .map(|item| item.value.clone()),
+            before.value
+        );
+        let foreign = integrity_database()?;
+        assert!(
+            foreign
+                .transaction_blocking(None, |transaction| store.key_witness_in_transaction(
+                    transaction,
+                    &["notes"],
+                    "key"
+                ))
+                .is_err()
+        );
+        let storage_key = memory_kv_storage_key(&["notes"], "key")?;
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute("UPDATE echo_agent_memory_kv_head SET semantic_revision=?3 WHERE scope_id=?1 AND key=?2", params!["scope-a", storage_key, &crate::sqlite::encode_sequence(u64::MAX)[..]])
+                .map_err(|error| memory_kv_sql_error("set checked semantic overflow fixture", error))?;
+            Ok(())
+        })?;
+        let maximum = store.key_snapshot(&["notes"], "key")?;
+        assert!(
+            store
+                .put(&["notes"], "key", json!({"content": "overflow"}))
+                .await
+                .is_err()
+        );
+        assert!(store.delete(&["notes"], "key").await.is_err());
+        assert_eq!(store.key_snapshot(&["notes"], "key")?, maximum);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn key_head_missing_table_presence_damage_and_metadata_only_reads_fail_closed()
+    -> Result<()> {
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        store
+            .put(&["notes"], "one", json!({"content": "cargo one"}))
+            .await?;
+        let before = store.key_snapshot(&["notes"], "one")?;
+        damage_memory_payload(&database, "scope-a", &["notes"], "one")?;
+        assert_eq!(
+            database.transaction_blocking(None, |transaction| store.key_witness_in_transaction(
+                transaction,
+                &["notes"],
+                "one"
+            ))?,
+            before.witness,
+            "head/tip inspection must not parse current or historical payloads"
+        );
+        assert!(store.key_snapshot(&["notes"], "one").is_err());
+        database.transaction_blocking(None, |transaction| {
+            transaction
+                .execute(
+                    "UPDATE echo_agent_memory_kv_head SET present=0 WHERE scope_id='scope-a'",
+                    [],
+                )
+                .map_err(|error| memory_kv_sql_error("damage current head presence", error))?;
+            Ok(())
+        })?;
+        let error = store
+            .key_snapshot(&["notes"], "one")
+            .err()
+            .ok_or_else(|| MemoryError::SerializationError("bad presence was accepted".into()))?;
+        assert!(
+            error.to_string().contains("presence"),
+            "presence must fail before unrelated payload damage: {error}"
+        );
+        let empty_database = integrity_database()?;
+        let empty = SqliteMemoryKv::new(empty_database.clone(), "scope-a")?;
+        empty_database.transaction_blocking(None, |transaction| {
+            transaction
+                .execute_batch("DROP TABLE echo_agent_memory_kv_head")
+                .map_err(|error| memory_kv_sql_error("remove empty required head table", error))
+        })?;
+        assert!(SqliteMemoryKv::ensure_schema(&empty_database).is_err());
+        assert!(empty.get(&["notes"], "absent").await.is_err());
+        assert!(empty.list(&["notes"]).await.is_err());
+        assert!(empty.search(&["notes"], "cargo", 10).await.is_err());
+        assert!(SqliteMemoryKv::new(empty_database, "scope-a").is_err());
         Ok(())
     }
 }

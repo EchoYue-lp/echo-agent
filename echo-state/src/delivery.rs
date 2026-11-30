@@ -1706,6 +1706,1570 @@ where
     }
 }
 
+// ───────────────────────────────────────────────────────────────────────────
+// Business delivery contract: current state plus conditional attempt lifecycle
+// ───────────────────────────────────────────────────────────────────────────
+//
+// This is the product-neutral business contract the application injects. It is
+// deliberately *not* the journal/replay projection: it exposes the current
+// delivery row, the current attempt identity and a conditional attempt claim, so
+// file, in-memory, SQL or remote implementations can satisfy it without knowing
+// about paths, journals, retained floors or SQL transactions.
+//
+// `DeliveryLedger` (above) stays the journal-backed adapter for consumers that
+// deliberately choose a replayable segmented-file history. Application hosts
+// with a current-state authority (for example the Echo workspace database)
+// inject a `DeliveryStore` instead and never construct a file ledger.
+
+/// Result of admitting one envelope into a [`DeliveryStore`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeliveryAdmission<Route = String, Payload = Value> {
+    /// Current durable record for the envelope identity.
+    pub record: DeliveryRecord<Route, Payload>,
+    /// True when the identity was already admitted; the caller decides whether
+    /// the retained content still matches its own idempotency rules.
+    pub duplicate: bool,
+}
+
+/// Business-level failure of a [`DeliveryStore`].
+///
+/// The variants describe delivery facts only. Backend details (SQL errors,
+/// transport failures, file errors) are preserved as text so the contract never
+/// leaks a concrete database or file-system type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryStoreError {
+    /// The supplied claim no longer owns the next fact of that delivery.
+    ///
+    /// A claim is stale when its attempt was superseded, when the exact attempt
+    /// was already settled, or when the supplied turn identity is not the turn
+    /// that attempt recorded. In all three cases the late fact must be dropped
+    /// instead of rewritten into the current state.
+    StaleClaim {
+        message_id: String,
+        attempt_id: String,
+    },
+    /// The identity exists with different content; the caller must not overwrite it.
+    IdentityConflict { message_id: String, detail: String },
+    /// The identity is not retained by this store.
+    UnknownDelivery { message_id: String },
+    /// The requested transition is not legal from the current state.
+    Invalid(String),
+    /// The implementation could not reach or commit its authority.
+    Backend(String),
+}
+
+impl DeliveryStoreError {
+    /// Build an invalid-transition error with a human-readable reason.
+    pub fn invalid(reason: impl Into<String>) -> Self {
+        Self::Invalid(reason.into())
+    }
+
+    /// Build a backend error while preserving the original message.
+    pub fn backend(error: impl fmt::Display) -> Self {
+        Self::Backend(error.to_string())
+    }
+}
+
+impl fmt::Display for DeliveryStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleClaim {
+                message_id,
+                attempt_id,
+            } => write!(
+                formatter,
+                "delivery claim {attempt_id} is stale for message {message_id}"
+            ),
+            Self::IdentityConflict { message_id, detail } => write!(
+                formatter,
+                "delivery identity {message_id} conflicts with retained content: {detail}"
+            ),
+            Self::UnknownDelivery { message_id } => {
+                write!(formatter, "delivery message {message_id} is unknown")
+            }
+            Self::Invalid(reason) => write!(formatter, "invalid delivery state change: {reason}"),
+            Self::Backend(error) => write!(formatter, "delivery store backend failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DeliveryStoreError {}
+
+/// Business contract for one durable delivery target.
+///
+/// A store is scoped to exactly one route (application target). All reads and
+/// claims therefore describe that target only, and the host can inject one
+/// store per inbox without teaching the framework about application addressing.
+///
+/// Contract guarantees every implementation must preserve:
+///
+/// - `enqueue` admits one identity once; a retained identity is reported as a
+///   duplicate instead of being overwritten;
+/// - `claim_next` assigns a fresh attempt identity with a conditional update, so
+///   two concurrent claims cannot both succeed;
+/// - `transition` only applies to the exact current attempt/claim, so a late
+///   result cannot overwrite a later attempt;
+/// - recovery reads current rows; nothing is replayed, and a started effect
+///   whose external result is unknown stays unconfirmed and unretried.
+pub trait DeliveryStore<Route = String, Payload = Value>: Send + Sync
+where
+    Route: DeliveryRoute,
+    Payload: DeliveryPayload,
+{
+    /// Route this store is the authority for.
+    fn route(&self) -> &Route;
+
+    /// Admit one envelope identity at the given time.
+    fn enqueue(
+        &self,
+        envelope: DeliveryEnvelope<Route, Payload>,
+        at: DateTime<Utc>,
+    ) -> std::result::Result<DeliveryAdmission<Route, Payload>, DeliveryStoreError>;
+
+    /// Current record for one identity, if it is still retained.
+    fn record(
+        &self,
+        message_id: &str,
+    ) -> std::result::Result<Option<DeliveryRecord<Route, Payload>>, DeliveryStoreError>;
+
+    /// Retained records for this target in admission (FIFO) order, oldest first.
+    ///
+    /// Retaining admission order keeps the delivery frontier stable across
+    /// transitions: a later fact about an older delivery never reorders it
+    /// behind one that was admitted afterwards.
+    fn records(
+        &self,
+    ) -> std::result::Result<Vec<DeliveryRecord<Route, Payload>>, DeliveryStoreError>;
+
+    /// Records that still own a pending (non-terminal) delivery, in claim order.
+    ///
+    /// A record stays here while its delivery is unsettled, including an
+    /// attempt whose effect already started: that is the fact a recovering host
+    /// must reconcile before claiming anything newer.
+    fn pending(
+        &self,
+    ) -> std::result::Result<Vec<DeliveryRecord<Route, Payload>>, DeliveryStoreError>;
+
+    /// Claim the next eligible delivery, or `None` while the head is in flight,
+    /// terminal or not yet due.
+    fn claim_next(
+        &self,
+        at: DateTime<Utc>,
+    ) -> std::result::Result<Option<DeliveryClaim<Route, Payload>>, DeliveryStoreError>;
+
+    /// Apply one lifecycle transition to an exact claim.
+    fn transition(
+        &self,
+        claim: &DeliveryClaim<Route, Payload>,
+        transition: DeliveryTransition,
+        at: DateTime<Utc>,
+    ) -> std::result::Result<DeliveryRecord<Route, Payload>, DeliveryStoreError>;
+
+    /// Exact non-terminal attempt whose effect already started, if any.
+    fn in_flight(
+        &self,
+    ) -> std::result::Result<Option<DeliveryInFlight<Route, Payload>>, DeliveryStoreError>;
+
+    /// Earliest retry deadline owned by the shipment at the head of the queue.
+    fn next_attempt_at(&self) -> std::result::Result<Option<DateTime<Utc>>, DeliveryStoreError>;
+
+    /// Monotonic per-target commit cursor used by bounded waits.
+    fn cursor(&self) -> std::result::Result<u64, DeliveryStoreError>;
+
+    /// Remove every retained record of this target (target retirement).
+    fn purge(&self) -> std::result::Result<(), DeliveryStoreError>;
+}
+
+#[cfg(feature = "sqlite")]
+/// Decode the stable phase spelling used by stores and receipts.
+fn delivery_phase_from_str(value: &str) -> std::result::Result<DeliveryPhase, String> {
+    match value {
+        "persisted" => Ok(DeliveryPhase::Persisted),
+        "claimed" => Ok(DeliveryPhase::Claimed),
+        "effect_started" => Ok(DeliveryPhase::EffectStarted),
+        "mailbox_accepted" => Ok(DeliveryPhase::MailboxAccepted),
+        "drained" => Ok(DeliveryPhase::Drained),
+        "deferred" => Ok(DeliveryPhase::Deferred),
+        "turn_settled" => Ok(DeliveryPhase::TurnSettled),
+        other => Err(format!("unknown delivery phase '{other}'")),
+    }
+}
+
+#[cfg(feature = "sqlite")]
+/// Phase order used to pick the head of a target queue.
+///
+/// `claimed` sorts first because an attempt whose effect never started may be
+/// re-claimed with a newer attempt (the original ledger behaved the same way);
+/// started or drained attempts sort before new work so one target never starts a
+/// second external effect while an earlier one is unconfirmed.
+fn delivery_phase_rank(phase: &str) -> u8 {
+    match phase {
+        "claimed" => 0,
+        "deferred" => 1,
+        "drained" => 2,
+        "effect_started" => 3,
+        "mailbox_accepted" => 4,
+        "persisted" => 5,
+        "turn_settled" => 6,
+        _ => 7,
+    }
+}
+
+#[cfg(feature = "sqlite")]
+/// Attempt-scoped lifecycle facts that stay next to the attempt identity.
+#[derive(Debug, Clone, PartialEq)]
+struct DeliveryAttemptState {
+    turn_id: Option<String>,
+    effect_started_at: Option<DateTime<Utc>>,
+    mailbox_accepted_at: Option<DateTime<Utc>>,
+    drained_at: Option<DateTime<Utc>>,
+    deferred_at: Option<DateTime<Utc>>,
+    settled_at: Option<DateTime<Utc>>,
+    next_attempt_at: Option<DateTime<Utc>>,
+    outcome: Option<DeliveryOutcome>,
+    drained: bool,
+    retryable: bool,
+    reason: Option<String>,
+    reply_message_id: Option<String>,
+    /// Furthest phase this attempt reached; also the stored attempt status.
+    status: DeliveryPhase,
+}
+
+#[cfg(feature = "sqlite")]
+/// Apply one lifecycle transition to a current record.
+///
+/// The rules mirror [`DeliveryLedgerProjection`]'s checked reducer so a
+/// current-state authority keeps the original lifecycle ordering, turn binding
+/// and terminal facts. The caller has already verified that `claim` identifies
+/// the record's current attempt, which is the only attempt this may mutate.
+fn apply_store_transition<Route, Payload>(
+    record: &DeliveryRecord<Route, Payload>,
+    transition: &DeliveryTransition,
+    attempt: &mut DeliveryAttemptState,
+    at: DateTime<Utc>,
+) -> std::result::Result<(), String>
+where
+    Route: DeliveryRoute,
+    Payload: DeliveryPayload,
+{
+    let message_id = record.message_id.as_str();
+    attempt.status = match transition {
+        DeliveryTransition::EffectStarted { turn_id } => {
+            if turn_id.trim().is_empty() {
+                return Err(format!(
+                    "effect for message {message_id} has no turn identity"
+                ));
+            }
+            if record.phase != DeliveryPhase::Claimed || attempt.effect_started_at.is_some() {
+                return Err(format!(
+                    "message {message_id} cannot start an effect from {}",
+                    record.phase.as_str()
+                ));
+            }
+            attempt.turn_id = Some(turn_id.clone());
+            attempt.effect_started_at = Some(at);
+            DeliveryPhase::EffectStarted
+        }
+        DeliveryTransition::MailboxAccepted { turn_id } => {
+            if record.phase != DeliveryPhase::EffectStarted
+                || attempt.turn_id.as_deref() != Some(turn_id.as_str())
+            {
+                return Err(format!(
+                    "message {message_id} mailbox acceptance is out of order"
+                ));
+            }
+            attempt.mailbox_accepted_at = Some(at);
+            DeliveryPhase::MailboxAccepted
+        }
+        DeliveryTransition::Drained { turn_id } => {
+            if record.phase != DeliveryPhase::MailboxAccepted
+                || attempt.turn_id.as_deref() != Some(turn_id.as_str())
+            {
+                return Err(format!("message {message_id} drain is out of order"));
+            }
+            attempt.drained_at = Some(at);
+            attempt.drained = true;
+            DeliveryPhase::Drained
+        }
+        DeliveryTransition::Deferred {
+            reason,
+            next_attempt_at,
+        } => {
+            if !matches!(
+                record.phase,
+                DeliveryPhase::Claimed | DeliveryPhase::EffectStarted
+            ) || attempt.mailbox_accepted_at.is_some()
+                || attempt.drained
+            {
+                return Err(format!(
+                    "message {message_id} cannot defer from {}",
+                    record.phase.as_str()
+                ));
+            }
+            attempt.reason = Some(reason.clone());
+            attempt.deferred_at = Some(at);
+            attempt.effect_started_at = None;
+            attempt.mailbox_accepted_at = None;
+            attempt.drained_at = None;
+            attempt.turn_id = None;
+            attempt.next_attempt_at = Some(*next_attempt_at);
+            attempt.retryable = true;
+            DeliveryPhase::Deferred
+        }
+        DeliveryTransition::Settled { settlement } => {
+            if record.terminal
+                || !matches!(
+                    record.phase,
+                    DeliveryPhase::Claimed
+                        | DeliveryPhase::EffectStarted
+                        | DeliveryPhase::MailboxAccepted
+                        | DeliveryPhase::Drained
+                )
+            {
+                return Err(format!(
+                    "message {message_id} cannot settle from {}",
+                    record.phase.as_str()
+                ));
+            }
+            if let Some(turn_id) = settlement.turn_id.as_deref()
+                && attempt.turn_id.as_deref() != Some(turn_id)
+            {
+                return Err(format!(
+                    "message {message_id} settlement turn identity is stale"
+                ));
+            }
+            if settlement.retryable && settlement.next_attempt_at.is_none() {
+                return Err(format!(
+                    "retryable delivery {message_id} has no next attempt time"
+                ));
+            }
+            attempt.outcome = Some(settlement.outcome);
+            attempt.drained = settlement.drained.unwrap_or(attempt.drained);
+            attempt.reason = settlement.reason.clone();
+            attempt.reply_message_id = settlement.reply_message_id.clone();
+            attempt.settled_at = Some(at);
+            attempt.next_attempt_at = settlement.next_attempt_at;
+            attempt.retryable = settlement.retryable;
+            if settlement.retryable {
+                attempt.effect_started_at = None;
+                attempt.mailbox_accepted_at = None;
+                attempt.drained_at = None;
+                attempt.turn_id = None;
+                DeliveryPhase::Deferred
+            } else {
+                DeliveryPhase::TurnSettled
+            }
+        }
+    };
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+pub use sqlite_delivery::{
+    DELIVERY_DDL, SqliteDeliveryStore, delivery_target_keys, ensure_delivery_schema,
+    purge_delivery_target,
+};
+
+/// SQLite current-state backend for [`DeliveryStore`].
+///
+/// One store owns one route of one business scope: the application injects its
+/// database owner, its business scope id and the route key, and every statement
+/// stays inside `(scope_id, target_key)`. The contract therefore never exposes
+/// SQL, transactions or paths to the delivery lifecycle, and a host can swap in
+/// another implementation without touching the application driver.
+#[cfg(feature = "sqlite")]
+mod sqlite_delivery {
+    use super::*;
+    use crate::sqlite::{CODEC_JSON, SqliteDatabase, encode_sequence, get_content, put_json};
+    use chrono::SecondsFormat;
+    use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+    /// Target DDL, copied column for column from the authoritative table design
+    /// (`chapters/01-数据库表设计.md` → `### 投递与定时触发`).
+    pub const DELIVERY_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS echo_agent_delivery (
+    scope_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revision BLOB NOT NULL CHECK (typeof(revision) = 'blob' AND length(revision) = 8),
+    current_attempt_id TEXT,
+    next_attempt_at TEXT,
+    envelope_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope_id, delivery_id)
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_pending ON echo_agent_delivery(scope_id, status, next_attempt_at, delivery_id);
+CREATE INDEX IF NOT EXISTS idx_delivery_target ON echo_agent_delivery(scope_id, target_key, status, delivery_id);
+
+CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
+    scope_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    status TEXT NOT NULL,
+    payload_content_id TEXT NOT NULL REFERENCES echo_agent_content_blob(content_id),
+    PRIMARY KEY (scope_id, delivery_id, attempt_id),
+    UNIQUE (scope_id, delivery_id, attempt),
+    FOREIGN KEY (scope_id, delivery_id) REFERENCES echo_agent_delivery(scope_id, delivery_id) ON DELETE CASCADE
+);
+"#;
+
+    const DELIVERY_COLUMNS: &str = "delivery_id, status, revision, current_attempt_id, \
+                                     next_attempt_at, envelope_content_id, updated_at";
+
+    /// Immutable admission fact referenced by `envelope_content_id`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoredEnvelope<Route, Payload> {
+        envelope: DeliveryEnvelope<Route, Payload>,
+        persisted_at: DateTime<Utc>,
+        /// Serialized envelope size, retained for the terminal retention bound.
+        retained_bytes: u64,
+    }
+
+    /// Non-relational attempt detail referenced by `payload_content_id`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoredAttempt {
+        attempt: u32,
+        claimed_at: DateTime<Utc>,
+        status: DeliveryPhase,
+        #[serde(default)]
+        turn_id: Option<String>,
+        #[serde(default)]
+        effect_started_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        mailbox_accepted_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        drained_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        deferred_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        settled_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        next_attempt_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        outcome: Option<DeliveryOutcome>,
+        #[serde(default)]
+        drained: bool,
+        #[serde(default)]
+        retryable: bool,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        reply_message_id: Option<String>,
+    }
+
+    impl StoredAttempt {
+        fn state(&self) -> DeliveryAttemptState {
+            DeliveryAttemptState {
+                turn_id: self.turn_id.clone(),
+                effect_started_at: self.effect_started_at,
+                mailbox_accepted_at: self.mailbox_accepted_at,
+                drained_at: self.drained_at,
+                deferred_at: self.deferred_at,
+                settled_at: self.settled_at,
+                next_attempt_at: self.next_attempt_at,
+                outcome: self.outcome,
+                drained: self.drained,
+                retryable: self.retryable,
+                reason: self.reason.clone(),
+                reply_message_id: self.reply_message_id.clone(),
+                status: self.status,
+            }
+        }
+
+        fn with_state(&self, state: DeliveryAttemptState) -> Self {
+            Self {
+                attempt: self.attempt,
+                claimed_at: self.claimed_at,
+                status: state.status,
+                turn_id: state.turn_id,
+                effect_started_at: state.effect_started_at,
+                mailbox_accepted_at: state.mailbox_accepted_at,
+                drained_at: state.drained_at,
+                deferred_at: state.deferred_at,
+                settled_at: state.settled_at,
+                next_attempt_at: state.next_attempt_at,
+                outcome: state.outcome,
+                drained: state.drained,
+                retryable: state.retryable,
+                reason: state.reason,
+                reply_message_id: state.reply_message_id,
+            }
+        }
+    }
+
+    struct DeliveryRow {
+        delivery_id: String,
+        status: String,
+        revision: [u8; 8],
+        current_attempt_id: Option<String>,
+        next_attempt_at: Option<String>,
+        envelope_content_id: String,
+    }
+
+    /// SQLite-backed [`DeliveryStore`] for one `(scope_id, target_key)` inbox.
+    pub struct SqliteDeliveryStore<Route = String, Payload = Value> {
+        database: SqliteDatabase,
+        scope_id: String,
+        target_key: String,
+        route: Route,
+        retention: DeliveryLedgerConfig,
+        _payload: std::marker::PhantomData<fn() -> Payload>,
+    }
+
+    impl<Route, Payload> SqliteDeliveryStore<Route, Payload>
+    where
+        Route: DeliveryRoute,
+        Payload: DeliveryPayload,
+    {
+        /// Bind one injected database/scope to one delivery target.
+        ///
+        /// The caller supplies the business scope (`crate::state::
+        /// business_schema::business_scope_id` in the application) and the stable
+        /// route key used by the `target_key` index.
+        pub fn new(
+            database: SqliteDatabase,
+            scope_id: impl Into<String>,
+            route: Route,
+            target_key: impl Into<String>,
+        ) -> Self {
+            Self {
+                database,
+                scope_id: scope_id.into(),
+                target_key: target_key.into(),
+                route,
+                retention: DeliveryLedgerConfig::default(),
+                _payload: std::marker::PhantomData,
+            }
+        }
+
+        /// Override the retained terminal window.
+        pub fn with_retention(mut self, retention: DeliveryLedgerConfig) -> Self {
+            self.retention = retention;
+            self
+        }
+
+        /// Business scope this store writes into.
+        pub fn scope_id(&self) -> &str {
+            &self.scope_id
+        }
+
+        /// Route key this store writes into.
+        pub fn target_key(&self) -> &str {
+            &self.target_key
+        }
+
+        fn validate_transaction_owner(
+            &self,
+            transaction: &Transaction<'_>,
+        ) -> std::result::Result<(), DeliveryStoreError> {
+            if !self.database.owns_transaction(transaction) {
+                return Err(DeliveryStoreError::Invalid(
+                    "delivery transaction belongs to another physical owner".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        /// Apply the existing delivery rules inside the caller's transaction.
+        /// The caller must pass a transaction from this store's shared database owner.
+        pub fn enqueue_in_transaction(
+            &self,
+            connection: &Transaction<'_>,
+            envelope: DeliveryEnvelope<Route, Payload>,
+            at: DateTime<Utc>,
+        ) -> std::result::Result<DeliveryAdmission<Route, Payload>, DeliveryStoreError> {
+            self.validate_transaction_owner(connection)?;
+            envelope
+                .validate()
+                .map_err(|error| DeliveryStoreError::Invalid(error.to_string()))?;
+            if envelope.route != self.route {
+                return Err(DeliveryStoreError::IdentityConflict {
+                    message_id: envelope.message_id,
+                    detail: "envelope targets another route".to_string(),
+                });
+            }
+            let message_id = envelope.message_id.clone();
+            if let Some(row) = self.load_row(connection, &message_id)? {
+                let record = self.build_record(connection, &row)?;
+                return Ok(DeliveryAdmission {
+                    record,
+                    duplicate: true,
+                });
+            }
+            let retained_bytes = u64::try_from(
+                serde_json::to_vec(&envelope)
+                    .map_err(|error| {
+                        DeliveryStoreError::Invalid(format!(
+                            "delivery envelope serialization failed: {error}"
+                        ))
+                    })?
+                    .len(),
+            )
+            .unwrap_or(u64::MAX);
+            let stored = StoredEnvelope {
+                envelope,
+                persisted_at: at,
+                retained_bytes,
+            };
+            let content_id = put_json(connection, CODEC_JSON, &stored)
+                .map_err(|error| store_error("store delivery envelope", error))?;
+            let (stamp, revision) = next_cursor(connection, &self.scope_id, &self.target_key, at)?;
+            connection
+                .execute(
+                    "INSERT INTO echo_agent_delivery
+                        (scope_id, delivery_id, target_key, status, revision,
+                         current_attempt_id, next_attempt_at, envelope_content_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
+                    params![
+                        self.scope_id,
+                        message_id,
+                        self.target_key,
+                        DeliveryPhase::Persisted.as_str(),
+                        revision.as_slice(),
+                        content_id,
+                        stamp
+                    ],
+                )
+                .map_err(|error| store_error("insert delivery", error))?;
+            self.enforce_retention(connection)?;
+            let row = self.load_row(connection, &message_id)?.ok_or_else(|| {
+                DeliveryStoreError::Backend(format!(
+                    "delivery {message_id} disappeared after admission"
+                ))
+            })?;
+            let record = self.build_record(connection, &row)?;
+            Ok(DeliveryAdmission {
+                record,
+                duplicate: false,
+            })
+        }
+
+        /// Apply the existing delivery rules inside the caller's transaction.
+        /// The caller must pass a transaction from this store's shared database owner.
+        pub fn record_in_transaction(
+            &self,
+            transaction: &Transaction<'_>,
+            message_id: &str,
+        ) -> std::result::Result<Option<DeliveryRecord<Route, Payload>>, DeliveryStoreError>
+        {
+            self.validate_transaction_owner(transaction)?;
+            self.load_row(transaction, message_id)?
+                .map(|row| self.build_record(transaction, &row))
+                .transpose()
+        }
+
+        pub fn claim_next_in_transaction(
+            &self,
+            connection: &Transaction<'_>,
+            at: DateTime<Utc>,
+        ) -> std::result::Result<Option<DeliveryClaim<Route, Payload>>, DeliveryStoreError>
+        {
+            self.validate_transaction_owner(connection)?;
+            let Some(head) = self.head_row(connection)? else {
+                return Ok(None);
+            };
+            let head_record = self.build_record(connection, &head)?;
+            if !matches!(
+                head_record.phase,
+                DeliveryPhase::Persisted | DeliveryPhase::Deferred | DeliveryPhase::Claimed
+            ) {
+                return Ok(None);
+            }
+            if let Some(deadline) = head_record.next_attempt_at
+                && deadline > at
+            {
+                return Ok(None);
+            }
+            let attempt = self.attempt_count(connection, &head.delivery_id)?;
+            let attempt_id = uuid::Uuid::new_v4().to_string();
+            let drafted = StoredAttempt {
+                attempt,
+                claimed_at: at,
+                status: DeliveryPhase::Claimed,
+                turn_id: None,
+                effect_started_at: None,
+                mailbox_accepted_at: None,
+                drained_at: None,
+                deferred_at: None,
+                settled_at: None,
+                next_attempt_at: None,
+                outcome: None,
+                drained: false,
+                retryable: false,
+                reason: None,
+                reply_message_id: None,
+            };
+            let claimed = self.cas_update(
+                connection,
+                &head,
+                DeliveryPhase::Claimed,
+                Some(&attempt_id),
+                None,
+                at,
+            )?;
+            if !claimed {
+                // Another writer owns the row now. No attempt row was
+                // written, so the conditional update is the entire claim.
+                return Ok(None);
+            }
+            self.write_attempt(connection, &head.delivery_id, &attempt_id, &drafted)?;
+            Ok(Some(DeliveryClaim {
+                payload: head_record.payload,
+                message_id: head_record.message_id,
+                route: head_record.route,
+                attempt_id,
+                attempt,
+                claimed_at: at,
+            }))
+        }
+
+        /// Apply the existing delivery rules inside the caller's transaction.
+        /// The caller must pass a transaction from this store's shared database owner.
+        pub fn transition_in_transaction(
+            &self,
+            connection: &Transaction<'_>,
+            claim: &DeliveryClaim<Route, Payload>,
+            transition: DeliveryTransition,
+            at: DateTime<Utc>,
+        ) -> std::result::Result<DeliveryRecord<Route, Payload>, DeliveryStoreError> {
+            self.validate_transaction_owner(connection)?;
+            let row = self
+                .load_row(connection, &claim.message_id)?
+                .ok_or_else(|| DeliveryStoreError::UnknownDelivery {
+                    message_id: claim.message_id.clone(),
+                })?;
+            if row.current_attempt_id.as_deref() != Some(claim.attempt_id.as_str()) {
+                return Err(self.stale_claim(claim));
+            }
+            let attempt = self
+                .load_attempt(connection, &row.delivery_id, &claim.attempt_id)?
+                .ok_or_else(|| self.stale_claim(claim))?;
+            if attempt.attempt != claim.attempt {
+                return Err(self.stale_claim(claim));
+            }
+            // Ownership is decided before the lifecycle rules run: a claim
+            // whose attempt was already settled, or that carries another
+            // turn identity than the one this attempt recorded, is a late
+            // fact and must stay stale instead of mutating the current row.
+            if attempt.status == DeliveryPhase::TurnSettled {
+                return Err(self.stale_claim(claim));
+            }
+            if let (Some(recorded), Some(supplied)) =
+                (attempt.turn_id.as_deref(), transition_turn_id(&transition))
+                && recorded != supplied
+            {
+                return Err(self.stale_claim(claim));
+            }
+            let mut record = self.build_record(connection, &row)?;
+            let mut state = attempt.state();
+            apply_store_transition(&record, &transition, &mut state, at)
+                .map_err(DeliveryStoreError::Invalid)?;
+            let next_attempt_at = state.next_attempt_at;
+            let updated = self.cas_update(
+                connection,
+                &row,
+                state.status,
+                row.current_attempt_id.as_deref(),
+                next_attempt_at,
+                at,
+            )?;
+            if !updated {
+                return Err(self.stale_claim(claim));
+            }
+            let revised = attempt.with_state(state);
+            self.update_attempt(connection, &row.delivery_id, &claim.attempt_id, &revised)?;
+            self.enforce_retention(connection)?;
+            record.phase = revised.status;
+            record.terminal = revised.status == DeliveryPhase::TurnSettled;
+            record.next_attempt_at = next_attempt_at;
+            record.turn_id = revised.turn_id;
+            record.effect_started_at = revised.effect_started_at;
+            record.mailbox_accepted_at = revised.mailbox_accepted_at;
+            record.drained_at = revised.drained_at;
+            record.turn_settled_at = revised.settled_at;
+            record.outcome = revised.outcome;
+            record.drained = revised.drained;
+            record.reason = revised.reason;
+            record.reply_message_id = revised.reply_message_id;
+            Ok(record)
+        }
+
+        fn with_transaction<T>(
+            &self,
+            operation: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, DeliveryStoreError>,
+        ) -> std::result::Result<T, DeliveryStoreError> {
+            let mut failure = None;
+            let result = self.database.transaction_blocking(None, |connection| {
+                match operation(connection) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        failure = Some(error);
+                        Err(ReactError::Other(
+                            "delivery store transaction aborted".to_string(),
+                        ))
+                    }
+                }
+            });
+            match result {
+                Ok(value) => Ok(value),
+                Err(error) => match failure {
+                    Some(failure) => Err(failure),
+                    None => Err(DeliveryStoreError::backend(error)),
+                },
+            }
+        }
+
+        fn with_read<T>(
+            &self,
+            operation: impl FnOnce(&Connection) -> std::result::Result<T, DeliveryStoreError>,
+        ) -> std::result::Result<T, DeliveryStoreError> {
+            self.database
+                .read_blocking(None, |connection| {
+                    operation(connection).map_err(|error| ReactError::Other(error.to_string()))
+                })
+                .map_err(|error| match error {
+                    ReactError::Other(message) => DeliveryStoreError::Backend(message),
+                    other => DeliveryStoreError::backend(other),
+                })
+        }
+
+        fn decode_row(
+            row: &rusqlite::Row<'_>,
+        ) -> std::result::Result<DeliveryRow, DeliveryStoreError> {
+            let revision: Vec<u8> = row
+                .get(2)
+                .map_err(|error| store_error("read delivery revision", error))?;
+            let revision: [u8; 8] = revision.as_slice().try_into().map_err(|_| {
+                DeliveryStoreError::Backend(
+                    "delivery revision is not an eight byte sequence".to_string(),
+                )
+            })?;
+            Ok(DeliveryRow {
+                delivery_id: row
+                    .get(0)
+                    .map_err(|error| store_error("read delivery id", error))?,
+                status: row
+                    .get(1)
+                    .map_err(|error| store_error("read delivery status", error))?,
+                revision,
+                current_attempt_id: row
+                    .get(3)
+                    .map_err(|error| store_error("read delivery attempt", error))?,
+                next_attempt_at: row
+                    .get(4)
+                    .map_err(|error| store_error("read delivery deadline", error))?,
+                envelope_content_id: row
+                    .get(5)
+                    .map_err(|error| store_error("read delivery content", error))?,
+            })
+        }
+
+        fn load_rows(
+            &self,
+            connection: &Connection,
+            filter: &str,
+        ) -> std::result::Result<Vec<DeliveryRow>, DeliveryStoreError> {
+            // `rowid` is this table's admission order, so every caller that does
+            // not re-sort gets the FIFO order the delivery frontier promises.
+            // `updated_at` cannot express it: a transition rewrites it, which
+            // would move an older delivery behind a newer one.
+            let sql = format!(
+                "SELECT {DELIVERY_COLUMNS} FROM echo_agent_delivery
+                 WHERE scope_id = ?1 AND target_key = ?2 {filter}
+                 ORDER BY rowid ASC"
+            );
+            let mut statement = connection
+                .prepare(&sql)
+                .map_err(|error| store_error("prepare delivery read", error))?;
+            let mut rows = statement
+                .query(params![self.scope_id, self.target_key])
+                .map_err(|error| store_error("query delivery rows", error))?;
+            let mut collected = Vec::new();
+            loop {
+                let row = rows
+                    .next()
+                    .map_err(|error| store_error("read delivery row", error))?;
+                let Some(row) = row else { break };
+                collected.push(Self::decode_row(row)?);
+            }
+            Ok(collected)
+        }
+
+        fn load_row(
+            &self,
+            connection: &Connection,
+            delivery_id: &str,
+        ) -> std::result::Result<Option<DeliveryRow>, DeliveryStoreError> {
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT {DELIVERY_COLUMNS} FROM echo_agent_delivery
+                     WHERE scope_id = ?1 AND delivery_id = ?2"
+                ))
+                .map_err(|error| store_error("prepare delivery identity read", error))?;
+            let mut queried = statement
+                .query(params![self.scope_id, delivery_id])
+                .map_err(|error| store_error("query delivery identity", error))?;
+            let row = queried
+                .next()
+                .map_err(|error| store_error("read delivery identity", error))?;
+            match row {
+                Some(row) => Ok(Some(Self::decode_row(row)?)),
+                None => Ok(None),
+            }
+        }
+
+        fn load_envelope(
+            &self,
+            connection: &Connection,
+            content_id: &str,
+        ) -> std::result::Result<StoredEnvelope<Route, Payload>, DeliveryStoreError> {
+            let (codec, payload) = get_content(connection, content_id)
+                .map_err(|error| store_error("read delivery envelope", error))?
+                .ok_or_else(|| {
+                    DeliveryStoreError::Backend(format!(
+                        "delivery envelope content {content_id} is missing"
+                    ))
+                })?;
+            if codec != CODEC_JSON {
+                return Err(DeliveryStoreError::Backend(format!(
+                    "delivery envelope content {content_id} uses unexpected codec {codec}"
+                )));
+            }
+            serde_json::from_slice(&payload).map_err(|error| {
+                DeliveryStoreError::Backend(format!(
+                    "delivery envelope content {content_id} is invalid: {error}"
+                ))
+            })
+        }
+
+        fn load_attempt(
+            &self,
+            connection: &Connection,
+            delivery_id: &str,
+            attempt_id: &str,
+        ) -> std::result::Result<Option<StoredAttempt>, DeliveryStoreError> {
+            let content_id: Option<String> = connection
+                .query_row(
+                    "SELECT payload_content_id FROM echo_agent_delivery_attempt
+                     WHERE scope_id = ?1 AND delivery_id = ?2 AND attempt_id = ?3",
+                    params![self.scope_id, delivery_id, attempt_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| store_error("read delivery attempt", error))?;
+            let Some(content_id) = content_id else {
+                return Ok(None);
+            };
+            let (codec, payload) = get_content(connection, &content_id)
+                .map_err(|error| store_error("read delivery attempt detail", error))?
+                .ok_or_else(|| {
+                    DeliveryStoreError::Backend(format!(
+                        "delivery attempt content {content_id} is missing"
+                    ))
+                })?;
+            if codec != CODEC_JSON {
+                return Err(DeliveryStoreError::Backend(format!(
+                    "delivery attempt content {content_id} uses unexpected codec {codec}"
+                )));
+            }
+            serde_json::from_slice(&payload).map(Some).map_err(|error| {
+                DeliveryStoreError::Backend(format!(
+                    "delivery attempt content {content_id} is invalid: {error}"
+                ))
+            })
+        }
+
+        fn build_record(
+            &self,
+            connection: &Connection,
+            row: &DeliveryRow,
+        ) -> std::result::Result<DeliveryRecord<Route, Payload>, DeliveryStoreError> {
+            let stored = self.load_envelope(connection, &row.envelope_content_id)?;
+            stored
+                .envelope
+                .validate()
+                .map_err(|error| DeliveryStoreError::Invalid(error.to_string()))?;
+            if stored.envelope.route != self.route {
+                return Err(DeliveryStoreError::IdentityConflict {
+                    message_id: stored.envelope.message_id.clone(),
+                    detail: "retained envelope targets another route".to_string(),
+                });
+            }
+            let mut record = DeliveryRecord::new(stored.envelope, stored.persisted_at)
+                .map_err(DeliveryStoreError::Invalid)?;
+            record.phase =
+                delivery_phase_from_str(&row.status).map_err(DeliveryStoreError::Invalid)?;
+            record.terminal = record.phase == DeliveryPhase::TurnSettled;
+            record.next_attempt_at = match row.next_attempt_at.as_deref() {
+                Some(text) => Some(parse_instant(text)?),
+                None => None,
+            };
+            if let Some(attempt_id) = row.current_attempt_id.as_deref() {
+                let attempt = self
+                    .load_attempt(connection, &row.delivery_id, attempt_id)?
+                    .ok_or_else(|| {
+                        DeliveryStoreError::Backend(format!(
+                            "delivery {} references missing attempt {attempt_id}",
+                            row.delivery_id
+                        ))
+                    })?;
+                record.attempt_id = Some(attempt_id.to_string());
+                record.attempt = attempt.attempt;
+                record.claimed_at = Some(attempt.claimed_at);
+                record.turn_id = attempt.turn_id;
+                record.effect_started_at = attempt.effect_started_at;
+                record.mailbox_accepted_at = attempt.mailbox_accepted_at;
+                record.drained_at = attempt.drained_at;
+                record.turn_settled_at = attempt.settled_at;
+                record.outcome = attempt.outcome;
+                record.drained = attempt.drained;
+                record.reason = attempt.reason;
+                record.reply_message_id = attempt.reply_message_id;
+            }
+            Ok(record)
+        }
+
+        fn head_row(
+            &self,
+            connection: &Connection,
+        ) -> std::result::Result<Option<DeliveryRow>, DeliveryStoreError> {
+            let mut rows = self.load_rows(connection, "")?;
+            // Phases that owe a fact come first, then the earlier retry
+            // deadline. The sort is stable, so equal ranks keep the FIFO
+            // admission order instead of inventing an id-based one.
+            rows.sort_by(|left, right| {
+                delivery_phase_rank(&left.status)
+                    .cmp(&delivery_phase_rank(&right.status))
+                    .then_with(|| compare_deadline(&left.next_attempt_at, &right.next_attempt_at))
+            });
+            Ok(rows.into_iter().next())
+        }
+
+        fn enforce_retention(
+            &self,
+            connection: &Connection,
+        ) -> std::result::Result<(), DeliveryStoreError> {
+            let rows = self.load_rows(connection, "")?;
+            let mut terminal = Vec::new();
+            for row in &rows {
+                if row.status != DeliveryPhase::TurnSettled.as_str() {
+                    continue;
+                }
+                let stored = self.load_envelope(connection, &row.envelope_content_id)?;
+                terminal.push((row.delivery_id.clone(), stored.retained_bytes));
+            }
+            let mut count = terminal.len();
+            let mut bytes = terminal
+                .iter()
+                .fold(0_u64, |total, (_, size)| total.saturating_add(*size));
+            let byte_bound =
+                u64::try_from(self.retention.terminal_retention_bytes).unwrap_or(u64::MAX);
+            let mut evicted = 0_usize;
+            while count > self.retention.terminal_retention || bytes > byte_bound {
+                let Some((delivery_id, size)) = terminal.get(evicted) else {
+                    break;
+                };
+                connection
+                    .execute(
+                        "DELETE FROM echo_agent_delivery WHERE scope_id = ?1 AND delivery_id = ?2",
+                        params![self.scope_id, delivery_id],
+                    )
+                    .map_err(|error| store_error("evict retained delivery", error))?;
+                count = count.saturating_sub(1);
+                bytes = bytes.saturating_sub(*size);
+                evicted = evicted.saturating_add(1);
+            }
+            Ok(())
+        }
+
+        fn attempt_count(
+            &self,
+            connection: &Connection,
+            delivery_id: &str,
+        ) -> std::result::Result<u32, DeliveryStoreError> {
+            let maximum: Option<i64> = connection
+                .query_row(
+                    "SELECT MAX(attempt) FROM echo_agent_delivery_attempt
+                     WHERE scope_id = ?1 AND delivery_id = ?2",
+                    params![self.scope_id, delivery_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| store_error("read delivery attempt count", error))?
+                .flatten();
+            let maximum = maximum.unwrap_or(0);
+            u32::try_from(maximum.saturating_add(1))
+                .map_err(|error| DeliveryStoreError::Backend(format!("attempt overflow: {error}")))
+        }
+
+        fn write_attempt(
+            &self,
+            connection: &Connection,
+            delivery_id: &str,
+            attempt_id: &str,
+            attempt: &StoredAttempt,
+        ) -> std::result::Result<(), DeliveryStoreError> {
+            let content_id = put_json(connection, CODEC_JSON, attempt)
+                .map_err(|error| store_error("store delivery attempt detail", error))?;
+            connection
+                .execute(
+                    "INSERT INTO echo_agent_delivery_attempt
+                        (scope_id, delivery_id, attempt_id, attempt, status, payload_content_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        self.scope_id,
+                        delivery_id,
+                        attempt_id,
+                        i64::from(attempt.attempt),
+                        attempt.status.as_str(),
+                        content_id
+                    ],
+                )
+                .map_err(|error| store_error("insert delivery attempt", error))?;
+            Ok(())
+        }
+
+        fn update_attempt(
+            &self,
+            connection: &Connection,
+            delivery_id: &str,
+            attempt_id: &str,
+            attempt: &StoredAttempt,
+        ) -> std::result::Result<(), DeliveryStoreError> {
+            let content_id = put_json(connection, CODEC_JSON, attempt)
+                .map_err(|error| store_error("store delivery attempt detail", error))?;
+            let updated = connection
+                .execute(
+                    "UPDATE echo_agent_delivery_attempt
+                     SET status = ?1, payload_content_id = ?2
+                     WHERE scope_id = ?3 AND delivery_id = ?4 AND attempt_id = ?5",
+                    params![
+                        attempt.status.as_str(),
+                        content_id,
+                        self.scope_id,
+                        delivery_id,
+                        attempt_id
+                    ],
+                )
+                .map_err(|error| store_error("update delivery attempt", error))?;
+            if updated != 1 {
+                return Err(DeliveryStoreError::Backend(format!(
+                    "delivery attempt {attempt_id} of {delivery_id} disappeared"
+                )));
+            }
+            Ok(())
+        }
+
+        /// Conditional update: the whole lifecycle turns on this one statement.
+        ///
+        /// The `revision` and `current_attempt_id` predicates are the compare
+        /// half of the compare-and-set: a writer that no longer owns the row
+        /// updates zero rows and must not report success.
+        fn cas_update(
+            &self,
+            connection: &Connection,
+            row: &DeliveryRow,
+            status: DeliveryPhase,
+            current_attempt_id: Option<&str>,
+            next_attempt_at: Option<DateTime<Utc>>,
+            at: DateTime<Utc>,
+        ) -> std::result::Result<bool, DeliveryStoreError> {
+            let (stamp, revision) = next_cursor(connection, &self.scope_id, &self.target_key, at)?;
+            let deadline = match next_attempt_at {
+                Some(deadline) => Some(format_instant(deadline)?),
+                None => None,
+            };
+            let updated = connection
+                .execute(
+                    "UPDATE echo_agent_delivery
+                     SET status = ?1, revision = ?2, current_attempt_id = ?3,
+                         next_attempt_at = ?4, updated_at = ?5
+                     WHERE scope_id = ?6 AND delivery_id = ?7
+                       AND revision = ?8
+                       AND current_attempt_id IS ?9",
+                    params![
+                        status.as_str(),
+                        revision.as_slice(),
+                        current_attempt_id,
+                        deadline,
+                        stamp,
+                        self.scope_id,
+                        row.delivery_id,
+                        row.revision.as_slice(),
+                        row.current_attempt_id
+                    ],
+                )
+                .map_err(|error| store_error("claim delivery attempt", error))?;
+            Ok(updated == 1)
+        }
+
+        fn stale_claim(&self, claim: &DeliveryClaim<Route, Payload>) -> DeliveryStoreError {
+            DeliveryStoreError::StaleClaim {
+                message_id: claim.message_id.clone(),
+                attempt_id: claim.attempt_id.clone(),
+            }
+        }
+    }
+
+    impl<Route, Payload> DeliveryStore<Route, Payload> for SqliteDeliveryStore<Route, Payload>
+    where
+        Route: DeliveryRoute,
+        Payload: DeliveryPayload,
+    {
+        fn route(&self) -> &Route {
+            &self.route
+        }
+
+        fn enqueue(
+            &self,
+            envelope: DeliveryEnvelope<Route, Payload>,
+            at: DateTime<Utc>,
+        ) -> std::result::Result<DeliveryAdmission<Route, Payload>, DeliveryStoreError> {
+            self.with_transaction(|transaction| {
+                self.enqueue_in_transaction(transaction, envelope, at)
+            })
+        }
+
+        fn record(
+            &self,
+            message_id: &str,
+        ) -> std::result::Result<Option<DeliveryRecord<Route, Payload>>, DeliveryStoreError>
+        {
+            self.with_read(|connection| match self.load_row(connection, message_id)? {
+                Some(row) => Ok(Some(self.build_record(connection, &row)?)),
+                None => Ok(None),
+            })
+        }
+
+        fn records(
+            &self,
+        ) -> std::result::Result<Vec<DeliveryRecord<Route, Payload>>, DeliveryStoreError> {
+            self.with_read(|connection| {
+                let rows = self.load_rows(connection, "")?;
+                let mut records = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    records.push(self.build_record(connection, row)?);
+                }
+                Ok(records)
+            })
+        }
+
+        fn pending(
+            &self,
+        ) -> std::result::Result<Vec<DeliveryRecord<Route, Payload>>, DeliveryStoreError> {
+            self.with_read(|connection| {
+                // Every non-terminal record still owns a pending delivery. An
+                // attempt that already started an effect is exactly the fact a
+                // cold process must reconcile before it claims more work, so it
+                // must stay visible here instead of looking like new work.
+                let rows = self.load_rows(connection, "AND status <> 'turn_settled'")?;
+                let mut records = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    records.push(self.build_record(connection, row)?);
+                }
+                // Claim order: the phase that must be handled first, then the
+                // retry deadline, then the store's FIFO admission order (the
+                // sort is stable and `load_rows` returns admission order).
+                records.sort_by(|left, right| {
+                    delivery_phase_rank(left.phase.as_str())
+                        .cmp(&delivery_phase_rank(right.phase.as_str()))
+                        .then_with(|| compare_instant(left.next_attempt_at, right.next_attempt_at))
+                });
+                Ok(records)
+            })
+        }
+
+        fn claim_next(
+            &self,
+            at: DateTime<Utc>,
+        ) -> std::result::Result<Option<DeliveryClaim<Route, Payload>>, DeliveryStoreError>
+        {
+            self.with_transaction(|transaction| self.claim_next_in_transaction(transaction, at))
+        }
+
+        fn transition(
+            &self,
+            claim: &DeliveryClaim<Route, Payload>,
+            transition: DeliveryTransition,
+            at: DateTime<Utc>,
+        ) -> std::result::Result<DeliveryRecord<Route, Payload>, DeliveryStoreError> {
+            self.with_transaction(|transaction| {
+                self.transition_in_transaction(transaction, claim, transition, at)
+            })
+        }
+
+        fn in_flight(
+            &self,
+        ) -> std::result::Result<Option<DeliveryInFlight<Route, Payload>>, DeliveryStoreError>
+        {
+            self.with_read(|connection| {
+                let rows = self.load_rows(connection, "")?;
+                for row in &rows {
+                    if !matches!(
+                        row.status.as_str(),
+                        "effect_started" | "mailbox_accepted" | "drained"
+                    ) {
+                        continue;
+                    }
+                    let record = self.build_record(connection, row)?;
+                    let attempt_id = record.attempt_id.clone().ok_or_else(|| {
+                        DeliveryStoreError::Backend(format!(
+                            "in-flight delivery {} has no attempt identity",
+                            record.message_id
+                        ))
+                    })?;
+                    let claimed_at = record.claimed_at.ok_or_else(|| {
+                        DeliveryStoreError::Backend(format!(
+                            "in-flight delivery {} has no claim time",
+                            record.message_id
+                        ))
+                    })?;
+                    let turn_id = record.turn_id.clone().ok_or_else(|| {
+                        DeliveryStoreError::Backend(
+                            "in-flight delivery has no turn identity".to_string(),
+                        )
+                    })?;
+                    return Ok(Some(DeliveryInFlight {
+                        claim: DeliveryClaim {
+                            payload: record.payload,
+                            message_id: record.message_id,
+                            route: record.route,
+                            attempt_id,
+                            attempt: record.attempt,
+                            claimed_at,
+                        },
+                        phase: record.phase,
+                        effect_started: record.effect_started_at.is_some(),
+                        turn_id,
+                    }));
+                }
+                Ok(None)
+            })
+        }
+
+        fn next_attempt_at(
+            &self,
+        ) -> std::result::Result<Option<DateTime<Utc>>, DeliveryStoreError> {
+            self.with_read(|connection| match self.head_row(connection)? {
+                Some(row) => match row.next_attempt_at.as_deref() {
+                    Some(text) => Ok(Some(parse_instant(text)?)),
+                    None => Ok(None),
+                },
+                None => Ok(None),
+            })
+        }
+
+        fn cursor(&self) -> std::result::Result<u64, DeliveryStoreError> {
+            self.with_read(|connection| {
+                let latest: Option<String> = connection
+                    .query_row(
+                        "SELECT MAX(updated_at) FROM echo_agent_delivery
+                         WHERE scope_id = ?1 AND target_key = ?2",
+                        params![self.scope_id, self.target_key],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .map_err(|error| store_error("read delivery cursor", error))?
+                    .flatten();
+                match latest {
+                    Some(text) => parse_stamp(&text),
+                    None => Ok(0),
+                }
+            })
+        }
+
+        fn purge(&self) -> std::result::Result<(), DeliveryStoreError> {
+            self.with_transaction(|connection| {
+                connection
+                    .execute(
+                        "DELETE FROM echo_agent_delivery WHERE scope_id = ?1 AND target_key = ?2",
+                        params![self.scope_id, self.target_key],
+                    )
+                    .map_err(|error| store_error("purge delivery target", error))?;
+                Ok(())
+            })
+        }
+    }
+
+    fn store_error(context: &str, error: impl fmt::Display) -> DeliveryStoreError {
+        DeliveryStoreError::Backend(format!("{context}: {error}"))
+    }
+
+    /// Turn identity a transition claims to act for, if it carries one.
+    ///
+    /// The turn is part of the exact attempt identity: once `effect_started`
+    /// recorded a turn, every later mailbox/drain/settlement fact must name the
+    /// same turn or it belongs to another attempt's effect.
+    fn transition_turn_id(transition: &DeliveryTransition) -> Option<&str> {
+        match transition {
+            DeliveryTransition::EffectStarted { turn_id }
+            | DeliveryTransition::MailboxAccepted { turn_id }
+            | DeliveryTransition::Drained { turn_id } => Some(turn_id.as_str()),
+            DeliveryTransition::Settled { settlement } => settlement.turn_id.as_deref(),
+            DeliveryTransition::Deferred { .. } => None,
+        }
+    }
+
+    fn compare_deadline(left: &Option<String>, right: &Option<String>) -> std::cmp::Ordering {
+        match (left, right) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(left), Some(right)) => left.cmp(right),
+        }
+    }
+
+    fn compare_instant(
+        left: Option<DateTime<Utc>>,
+        right: Option<DateTime<Utc>>,
+    ) -> std::cmp::Ordering {
+        match (left, right) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(left), Some(right)) => left.cmp(&right),
+        }
+    }
+
+    fn stamp_nanos(instant: DateTime<Utc>) -> std::result::Result<u64, DeliveryStoreError> {
+        let nanos = instant.timestamp_nanos_opt().ok_or_else(|| {
+            DeliveryStoreError::Backend("delivery timestamp is out of range".to_string())
+        })?;
+        u64::try_from(nanos)
+            .map_err(|error| DeliveryStoreError::Backend(format!("invalid delivery time: {error}")))
+    }
+
+    fn cursor_stamp(nanos: u64) -> std::result::Result<String, DeliveryStoreError> {
+        let seconds = i64::try_from(nanos / 1_000_000_000).map_err(|error| {
+            DeliveryStoreError::Backend(format!("delivery cursor overflow: {error}"))
+        })?;
+        let subsecond = u32::try_from(nanos % 1_000_000_000).map_err(|error| {
+            DeliveryStoreError::Backend(format!("delivery cursor overflow: {error}"))
+        })?;
+        let instant = DateTime::<Utc>::from_timestamp(seconds, subsecond).ok_or_else(|| {
+            DeliveryStoreError::Backend("delivery cursor instant is out of range".to_string())
+        })?;
+        Ok(instant.to_rfc3339_opts(SecondsFormat::Nanos, true))
+    }
+
+    fn format_instant(instant: DateTime<Utc>) -> std::result::Result<String, DeliveryStoreError> {
+        Ok(instant.to_rfc3339_opts(SecondsFormat::Nanos, true))
+    }
+
+    fn parse_stamp(value: &str) -> std::result::Result<u64, DeliveryStoreError> {
+        stamp_nanos(parse_instant(value)?)
+    }
+
+    fn parse_instant(value: &str) -> std::result::Result<DateTime<Utc>, DeliveryStoreError> {
+        let instant = chrono::DateTime::parse_from_rfc3339(value).map_err(|error| {
+            DeliveryStoreError::Backend(format!("delivery timestamp '{value}' is invalid: {error}"))
+        })?;
+        Ok(instant.with_timezone(&Utc))
+    }
+
+    /// Next per-target cursor value: strictly greater than every committed fact.
+    ///
+    /// `updated_at` doubles as the bounded-wait cursor. Keeping it strictly
+    /// increasing inside the target (instead of trusting the wall clock) makes
+    /// `cursor()` a real commit sequence even when the host clock steps back.
+    fn next_cursor(
+        connection: &Connection,
+        scope_id: &str,
+        target_key: &str,
+        at: DateTime<Utc>,
+    ) -> std::result::Result<(String, [u8; 8]), DeliveryStoreError> {
+        let previous: Option<String> = connection
+            .query_row(
+                "SELECT MAX(updated_at) FROM echo_agent_delivery
+                 WHERE scope_id = ?1 AND target_key = ?2",
+                params![scope_id, target_key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|error| store_error("read delivery cursor", error))?
+            .flatten();
+        let previous = match previous {
+            Some(text) => parse_stamp(&text)?,
+            None => 0,
+        };
+        let next = previous.saturating_add(1).max(stamp_nanos(at)?);
+        Ok((cursor_stamp(next)?, encode_sequence(next)))
+    }
+
+    /// Create the delivery tables idempotently in the open database owner.
+    ///
+    /// The application registers this from its business-schema entry point; the
+    /// statement batch only creates the current format.
+    pub fn ensure_delivery_schema(database: &SqliteDatabase) -> Result<()> {
+        database
+            .transaction_blocking(None, |connection| {
+                connection.execute_batch(DELIVERY_DDL).map_err(|error| {
+                    ReactError::Other(format!("create delivery SQLite tables: {error}"))
+                })?;
+                Ok(())
+            })
+            .map_err(|error| ReactError::Other(format!("create delivery SQLite tables: {error}")))
+    }
+
+    /// Remove every retained record of one target key.
+    ///
+    /// The workspace-retirement path needs this for inboxes that this process
+    /// never opened, so the purge is expressed by the stored key instead of a
+    /// route value the caller no longer has.
+    pub fn purge_delivery_target(
+        database: &SqliteDatabase,
+        scope_id: &str,
+        target_key: &str,
+    ) -> Result<()> {
+        database
+            .transaction_blocking(None, |connection| {
+                connection
+                    .execute(
+                        "DELETE FROM echo_agent_delivery WHERE scope_id = ?1 AND target_key = ?2",
+                        params![scope_id, target_key],
+                    )
+                    .map_err(|error| {
+                        ReactError::Other(format!("purge delivery target: {error}"))
+                    })?;
+                Ok(())
+            })
+            .map_err(|error| ReactError::Other(format!("purge delivery target: {error}")))
+    }
+
+    /// Distinct target keys that still own delivery rows in this scope.
+    ///
+    /// Target retirement needs this to purge inboxes that were never opened in
+    /// the current process; it is the only scope-wide read the contract exposes.
+    pub fn delivery_target_keys(database: &SqliteDatabase, scope_id: &str) -> Result<Vec<String>> {
+        database.read_blocking(None, |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT target_key FROM echo_agent_delivery WHERE scope_id = ?1
+                     ORDER BY target_key",
+                )
+                .map_err(|error| ReactError::Other(format!("read delivery targets: {error}")))?;
+            let mut rows = statement
+                .query(params![scope_id])
+                .map_err(|error| ReactError::Other(format!("read delivery targets: {error}")))?;
+            let mut keys = Vec::new();
+            loop {
+                let row = rows
+                    .next()
+                    .map_err(|error| ReactError::Other(format!("read delivery target: {error}")))?;
+                let Some(row) = row else { break };
+                keys.push(row.get::<_, String>(0).map_err(|error| {
+                    ReactError::Other(format!("read delivery target: {error}"))
+                })?);
+            }
+            Ok(keys)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
