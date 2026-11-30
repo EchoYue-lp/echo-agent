@@ -20,7 +20,7 @@ RUST_LOG=echo_agent::provider_diagnostics=info
 
 若还需要宿主的会话/turn 路径，可将其既有 target 加到同一个过滤表达式。不要为了诊断开启整个 HTTP 客户端的 trace 或打印 Authorization 头。
 
-Eclip 的既有文件 sink 写入 `$EKO_DATA_DIR/logs/app.log`，未指定数据目录时使用其默认用户目录。测试包启动器会保留原数据目录，并显式开启该诊断 target；只需按原模型配置新建会话发送“你好”。记录测试时间即可关联 `trace_id`。
+Echo 的既有文件 sink 写入 `$EKO_DATA_DIR/logs/app.log`，未指定数据目录时使用其默认用户目录。测试包启动器会保留原数据目录，并显式开启该诊断 target；只需按原模型配置新建会话发送“你好”。记录测试时间即可关联 `trace_id`。
 
 发现 `Responses raw phase changed` 后，查找对应的 `stage=adapter_error`，读取 `detail.last_events` 中的 `previous_phase`、`item.phase`、`event_type` 和 `output_index`。不能仅凭错误名称认定供应商返回非法数据，也不能将 `provider_terminal_seen=true` 当作运行时任务成功。
 
