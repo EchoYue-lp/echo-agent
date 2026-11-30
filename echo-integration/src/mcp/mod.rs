@@ -66,9 +66,10 @@ use echo_core::tools::Tool;
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Clone)]
 pub struct McpManager {
-    state: Mutex<McpManagerState>,
-    close_gate: tokio::sync::Mutex<()>,
+    state: Arc<Mutex<McpManagerState>>,
+    close_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -166,8 +167,8 @@ pub struct McpTargetReceipt {
 impl McpManager {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(McpManagerState::default()),
-            close_gate: tokio::sync::Mutex::new(()),
+            state: Arc::new(Mutex::new(McpManagerState::default())),
+            close_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
