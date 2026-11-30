@@ -134,7 +134,7 @@ impl Serialize for MessageContent {
         match self {
             MessageContent::Text(s) => serializer.serialize_str(s),
             MessageContent::Parts(parts) => parts.serialize(serializer),
-            MessageContent::Empty => serializer.serialize_str(""),
+            MessageContent::Empty => serializer.serialize_none(),
         }
     }
 }
@@ -143,19 +143,16 @@ impl<'de> Deserialize<'de> for MessageContent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         match value {
-            serde_json::Value::String(s) => {
-                if s.is_empty() {
-                    Ok(MessageContent::Empty)
-                } else {
-                    Ok(MessageContent::Text(s))
-                }
-            }
+            serde_json::Value::String(s) => Ok(MessageContent::Text(s)),
             serde_json::Value::Array(_) => {
                 let parts: Vec<ContentPart> =
                     serde_json::from_value(value).map_err(serde::de::Error::custom)?;
                 Ok(MessageContent::Parts(parts))
             }
-            _ => Ok(MessageContent::Empty),
+            serde_json::Value::Null => Ok(MessageContent::Empty),
+            _ => Err(serde::de::Error::custom(
+                "message content must be text, parts, or null",
+            )),
         }
     }
 }
@@ -1288,6 +1285,35 @@ pub struct DeltaFunctionCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_content_format_preserves_empty_variants() -> Result<(), serde_json::Error> {
+        assert_eq!(
+            serde_json::to_value(MessageContent::Empty)?,
+            serde_json::Value::Null
+        );
+        let empty: MessageContent = serde_json::from_value(serde_json::Value::Null)?;
+        let text: MessageContent = serde_json::from_value(serde_json::json!(""))?;
+        let parts: MessageContent = serde_json::from_value(serde_json::json!([]))?;
+        assert!(matches!(empty, MessageContent::Empty));
+        assert!(matches!(text, MessageContent::Text(ref value) if value.is_empty()));
+        assert!(matches!(parts, MessageContent::Parts(ref value) if value.is_empty()));
+        let message = Message::user(String::new());
+        let restored: Message = serde_json::from_value(serde_json::to_value(&message)?)?;
+        assert!(matches!(restored.content, MessageContent::Text(ref value) if value.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn current_content_format_rejects_unsupported_values() {
+        for value in [
+            serde_json::json!({"unsupported":true}),
+            serde_json::json!(42),
+            serde_json::json!(false),
+        ] {
+            assert!(serde_json::from_value::<MessageContent>(value).is_err());
+        }
+    }
 
     #[test]
     fn assistant_blocks_round_trip_with_message_history() -> Result<(), Box<dyn std::error::Error>>

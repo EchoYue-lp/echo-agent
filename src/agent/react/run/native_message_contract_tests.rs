@@ -4516,16 +4516,15 @@ mod metadata_runtime_r01 {
                     let runtime = crate::state::FileRuntimeStateStore::new(root.path())?;
                     // 原managed-import CAS合同：先绑定导入前epoch的空runtime，不插入假历史。
                     let mut initial_checkpoint = crate::state::AgentCheckpoint::new(target);
-                    initial_checkpoint.messages_json =
-                        crate::state::AgentCheckpoint::serialize_payload(
-                            Vec::new(),
-                            Some(crate::state::TranscriptProjectionCheckpoint {
-                                context_only: None,
-                                generation_id: generation.to_string(),
-                                next_ordinal: 0,
-                                projected: Vec::new(),
-                            }),
-                        )?;
+                    initial_checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
+                        Vec::new(),
+                        Some(crate::state::TranscriptProjectionCheckpoint {
+                            context_only: None,
+                            generation_id: generation.to_string(),
+                            next_ordinal: 0,
+                            projected: Vec::new(),
+                        }),
+                    )?;
                     let initial = runtime
                         .compare_and_save_checkpoint(crate::state::RuntimeCheckpointCasRequest {
                             managed_import: None,
@@ -4580,7 +4579,7 @@ mod metadata_runtime_r01 {
                             .collect::<Result<Vec<_>>>()?,
                     };
                     let mut checkpoint = crate::state::AgentCheckpoint::new(target);
-                    checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+                    checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
                         restore_messages(&import.messages)?,
                         Some(cursor),
                     )?;
