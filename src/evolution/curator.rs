@@ -20,6 +20,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
 use fs2::FileExt;
@@ -181,6 +182,236 @@ impl CandidateAuthorityState {
     }
 }
 
+/// Current lifecycle rows and candidate authority bindings read as one unit.
+/// Backends may persist each skill separately; this is an in-memory transaction
+/// view, not a required serialized file or database blob.
+#[derive(Clone, Default, PartialEq)]
+pub struct CuratorStorageSnapshot {
+    pub state: CuratorState,
+    pub candidate_authorities: HashMap<String, String>,
+}
+
+/// Host-injectable current-state authority for skill lifecycle metadata.
+/// `update` invokes its callback exactly once under an exclusive transaction;
+/// false skips the write, and any error must leave all current rows unchanged.
+pub trait CuratorStateStore: Send + Sync {
+    fn read(&self) -> Result<CuratorStorageSnapshot>;
+    fn update(
+        &self,
+        update: &mut dyn FnMut(&mut CuratorStorageSnapshot) -> Result<bool>,
+    ) -> Result<()>;
+}
+
+/// Explicit volatile backend for Framework consumers and isolated tests.
+#[derive(Default)]
+pub struct InMemoryCuratorStateStore {
+    snapshot: Mutex<CuratorStorageSnapshot>,
+}
+
+impl CuratorStateStore for InMemoryCuratorStateStore {
+    fn read(&self) -> Result<CuratorStorageSnapshot> {
+        self.snapshot
+            .lock()
+            .map(|snapshot| snapshot.clone())
+            .map_err(|error| {
+                crate::error::ReactError::Other(format!("curator state lock poisoned: {error}"))
+            })
+    }
+
+    fn update(
+        &self,
+        update: &mut dyn FnMut(&mut CuratorStorageSnapshot) -> Result<bool>,
+    ) -> Result<()> {
+        let mut current = self.snapshot.lock().map_err(|error| {
+            crate::error::ReactError::Other(format!("curator state lock poisoned: {error}"))
+        })?;
+        let mut next = current.clone();
+        if update(&mut next)? {
+            *current = next;
+        }
+        Ok(())
+    }
+}
+
+/// SQLite implementation sharing the host's original database owner.
+/// Each skill, authority binding and curator timestamp has its own current row;
+/// reopening reads these rows directly and never replays mutation history.
+#[cfg(feature = "sqlite")]
+pub struct SqliteCuratorStateStore {
+    database: echo_state::sqlite::SqliteDatabase,
+    scope_id: String,
+}
+
+#[cfg(feature = "sqlite")]
+impl SqliteCuratorStateStore {
+    pub fn new(
+        database: echo_state::sqlite::SqliteDatabase,
+        scope_id: impl Into<String>,
+    ) -> Result<Self> {
+        let scope_id = scope_id.into();
+        if scope_id.is_empty() {
+            return Err(crate::error::ReactError::Other(
+                "curator scope must not be empty".into(),
+            ));
+        }
+        super::sqlite_audit::ensure_evolution_schema(&database)?;
+        Ok(Self { database, scope_id })
+    }
+
+    fn read_rows(
+        &self,
+        connection: &crate::sqlite::rusqlite::Connection,
+    ) -> Result<CuratorStorageSnapshot> {
+        let mut statement = connection.prepare(
+            "SELECT mutation_kind, target_key, phase, payload_content_id, request_digest FROM echo_agent_mutation_operation
+             WHERE scope_id = ?1 AND mutation_kind IN ('curator_skill', 'curator_candidate_authority', 'curator_metadata')"
+        ).map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+        let mut rows = statement
+            .query([&self.scope_id])
+            .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+        let mut snapshot = CuratorStorageSnapshot::default();
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| crate::error::ReactError::Other(error.to_string()))?
+        {
+            let kind: String = row
+                .get(0)
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            let target: String = row
+                .get(1)
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            let phase: String = row
+                .get(2)
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            let content_id: String = row
+                .get(3)
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            if phase != "settled" {
+                return Err(crate::error::ReactError::Other(
+                    "curator current row has invalid phase".into(),
+                ));
+            }
+            let (codec, bytes) = echo_state::sqlite::get_content(connection, &content_id)?
+                .ok_or_else(|| {
+                    crate::error::ReactError::Other(format!(
+                        "curator current row references missing content {content_id}"
+                    ))
+                })?;
+            if codec != echo_state::sqlite::CODEC_JSON {
+                return Err(crate::error::ReactError::Other(
+                    "curator current row has invalid content codec".into(),
+                ));
+            }
+            let digest: Vec<u8> = row
+                .get(4)
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            let payload: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if digest.as_slice()
+                != super::operation_store::mutation_payload_digest(&payload)?.as_slice()
+            {
+                return Err(crate::error::ReactError::Other(
+                    "curator current row request digest mismatch".into(),
+                ));
+            }
+            match kind.as_str() {
+                "curator_skill" => {
+                    let meta: SkillMeta = serde_json::from_slice(&bytes)?;
+                    if meta.name != target {
+                        return Err(crate::error::ReactError::Other(
+                            "curator skill identity mismatch".into(),
+                        ));
+                    }
+                    snapshot.state.skills.insert(target, meta);
+                }
+                "curator_candidate_authority" => {
+                    snapshot
+                        .candidate_authorities
+                        .insert(target, serde_json::from_slice(&bytes)?);
+                }
+                "curator_metadata" if target == "last_run_at" => {
+                    snapshot.state.last_run_at = serde_json::from_slice(&bytes)?
+                }
+                _ => {
+                    return Err(crate::error::ReactError::Other(
+                        "curator metadata identity mismatch".into(),
+                    ));
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn write_row(
+        &self,
+        connection: &crate::sqlite::rusqlite::Connection,
+        kind: &str,
+        key: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        use crate::sqlite::rusqlite::params;
+        use sha2::{Digest, Sha256};
+        let id = format!("{kind}:{:x}", Sha256::digest(key.as_bytes()));
+        let content_id =
+            echo_state::sqlite::put_json(connection, echo_state::sqlite::CODEC_JSON, payload)?;
+        let digest = super::operation_store::mutation_payload_digest(payload)?;
+        let changed = connection.execute(
+            "INSERT INTO echo_agent_mutation_operation (scope_id, operation_id, mutation_kind, target_key, phase, request_digest, payload_content_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'settled', ?5, ?6, ?7)
+             ON CONFLICT(scope_id, operation_id) DO UPDATE SET request_digest=excluded.request_digest, payload_content_id=excluded.payload_content_id, updated_at=excluded.updated_at
+             WHERE echo_agent_mutation_operation.mutation_kind=excluded.mutation_kind AND echo_agent_mutation_operation.target_key=excluded.target_key AND echo_agent_mutation_operation.phase='settled'",
+            params![self.scope_id, id, kind, key, digest.as_slice(), content_id, chrono::Utc::now().to_rfc3339()]
+        ).map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+        if changed != 1 {
+            return Err(crate::error::ReactError::Other(
+                "curator row identity conflicts with current authority".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl CuratorStateStore for SqliteCuratorStateStore {
+    fn read(&self) -> Result<CuratorStorageSnapshot> {
+        self.database
+            .read_blocking(None, |connection| self.read_rows(connection))
+    }
+
+    fn update(
+        &self,
+        update: &mut dyn FnMut(&mut CuratorStorageSnapshot) -> Result<bool>,
+    ) -> Result<()> {
+        self.database.transaction_blocking(None, |transaction| {
+            let before = self.read_rows(transaction)?;
+            let mut next = before.clone();
+            if !update(&mut next)? { return Ok(()); }
+            for (name, meta) in &next.state.skills {
+                if before.state.skills.get(name) != Some(meta) {
+                    self.write_row(transaction, "curator_skill", name, &serde_json::to_value(meta)?)?;
+                }
+            }
+            for (name, authority) in &next.candidate_authorities {
+                if before.candidate_authorities.get(name) != Some(authority) {
+                    self.write_row(transaction, "curator_candidate_authority", name, &serde_json::to_value(authority)?)?;
+                }
+            }
+            for (kind, removed) in [
+                ("curator_skill", before.state.skills.keys().filter(|name| !next.state.skills.contains_key(*name)).collect::<Vec<_>>()),
+                ("curator_candidate_authority", before.candidate_authorities.keys().filter(|name| !next.candidate_authorities.contains_key(*name)).collect::<Vec<_>>()),
+            ] {
+                for name in removed {
+                    transaction.execute("DELETE FROM echo_agent_mutation_operation WHERE scope_id=?1 AND mutation_kind=?2 AND target_key=?3", crate::sqlite::rusqlite::params![self.scope_id, kind, name])
+                        .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+                }
+            }
+            if before.state.last_run_at != next.state.last_run_at {
+                self.write_row(transaction, "curator_metadata", "last_run_at", &serde_json::to_value(next.state.last_run_at)?)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 // ── Curator ────────────────────────────────────────────────────────
 
 /// Skill lifecycle manager.
@@ -193,13 +424,13 @@ impl CandidateAuthorityState {
 /// - Deprecated → Archived (after `archive_days` of inactivity)
 ///
 /// Only operates on agent-created skills. Pinned skills are exempt.
-/// Skill lifecycle curator backed by a JSON state file.
-///
-/// Read-modify-write operations are serialized with an advisory file lock shared
-/// by all `Curator` instances that use the same state path.
+/// Skill lifecycle curator with an injectable current-state authority.
+/// `new` explicitly selects the Framework file adapter; `with_store` never
+/// opens that path. Backends serialize the whole read-modify-write operation.
 pub struct Curator {
     config: CuratorConfig,
     state_path: PathBuf,
+    store: Option<Arc<dyn CuratorStateStore>>,
 }
 
 // P2-9: 需要 Clone 以便在 spawn_blocking 闭包里使用 (touch_skill 是同步阻塞,
@@ -209,6 +440,7 @@ impl Clone for Curator {
         Self {
             config: self.config.clone(),
             state_path: self.state_path.clone(),
+            store: self.store.clone(),
         }
     }
 }
@@ -219,19 +451,57 @@ impl Curator {
         Self {
             config,
             state_path: state_path.into(),
+            store: None,
         }
     }
 
-    /// Private recovery journal used by candidate payload mutation.
-    ///
-    /// The path follows the consumer-supplied lifecycle state identity without
-    /// making candidate recovery part of the public Curator contract.
-    pub(crate) fn candidate_operation_journal_path(&self) -> PathBuf {
-        append_path_suffix(&self.state_path, ".candidate-operations.jsonl")
+    /// Use a caller-owned current-state store without touching a state path.
+    pub fn with_store(config: CuratorConfig, store: Arc<dyn CuratorStateStore>) -> Self {
+        Self {
+            config,
+            state_path: PathBuf::new(),
+            store: Some(store),
+        }
     }
 
-    pub(crate) fn skill_operation_journal_path(&self) -> PathBuf {
-        append_path_suffix(&self.state_path, ".skill-operations.jsonl")
+    fn with_locked_snapshot<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce(&mut CuratorStorageSnapshot) -> Result<(T, bool)>,
+    {
+        if let Some(store) = &self.store {
+            let mut operation = Some(operation);
+            let mut result = None;
+            store.update(&mut |snapshot| {
+                let operation = operation.take().ok_or_else(|| {
+                    crate::error::ReactError::Other(
+                        "curator store invoked a mutation more than once".into(),
+                    )
+                })?;
+                let (value, dirty) = operation(snapshot)?;
+                result = Some(value);
+                Ok(dirty)
+            })?;
+            return result.ok_or_else(|| {
+                crate::error::ReactError::Other("curator store did not invoke its mutation".into())
+            });
+        }
+        let _guard = self.acquire_lock()?;
+        let mut snapshot = CuratorStorageSnapshot {
+            state: CuratorState::try_load(&self.state_path)?,
+            candidate_authorities: CandidateAuthorityState::try_load(
+                &self.candidate_authority_path(),
+            )?
+            .bindings,
+        };
+        let (result, dirty) = operation(&mut snapshot)?;
+        if dirty {
+            CandidateAuthorityState {
+                bindings: snapshot.candidate_authorities,
+            }
+            .save(&self.candidate_authority_path())?;
+            snapshot.state.save(&self.state_path)?;
+        }
+        Ok(result)
     }
 
     pub(crate) fn replace_skill_entries_if_current(
@@ -290,6 +560,9 @@ impl Curator {
     /// design, whose lock file survived a crash and deadlocked every future
     /// locker forever (P0 — Curator TOCTOU).
     pub fn load_state(&self) -> Result<CuratorState> {
+        if let Some(store) = &self.store {
+            return Ok(store.read()?.state);
+        }
         let _guard = self.acquire_lock()?;
         CuratorState::try_load(&self.state_path)
     }
@@ -300,6 +573,12 @@ impl Curator {
     /// need load-mutate-save atomicity must use `with_locked_state`.
     #[cfg(test)]
     pub(crate) fn save_state(&self, state: &CuratorState) -> Result<()> {
+        if self.store.is_some() {
+            return self.with_locked_snapshot(|snapshot| {
+                snapshot.state = state.clone();
+                Ok(((), true))
+            });
+        }
         let _guard = self.acquire_lock()?;
         state.save(&self.state_path)
     }
@@ -319,6 +598,9 @@ impl Curator {
     where
         F: FnOnce(&mut CuratorState) -> Result<(T, bool)>,
     {
+        if self.store.is_some() {
+            return self.with_locked_snapshot(|snapshot| f(&mut snapshot.state));
+        }
         let _guard = self.acquire_lock()?;
         let mut state = CuratorState::try_load(&self.state_path)?;
         let (result, dirty) = f(&mut state)?;
@@ -471,53 +753,52 @@ impl Curator {
                 "candidate authority identity must not be empty".into(),
             ));
         }
-        let _guard = self.acquire_lock()?;
-        let mut state = CuratorState::try_load(&self.state_path)?;
-        let authority_path = self.candidate_authority_path();
-        let mut authorities = CandidateAuthorityState::try_load(&authority_path)?;
-        if state.skills.contains_key(name) {
-            return if authorities.bindings.get(name).map(String::as_str) == Some(authority_id) {
-                Ok(())
-            } else {
-                Err(crate::error::ReactError::Other(format!(
-                    "skill candidate {name} belongs to another or unbound lifecycle authority"
-                )))
-            };
-        }
-        match authorities.bindings.get(name) {
-            Some(existing) if existing != authority_id => {
+        self.with_locked_snapshot(|snapshot| {
+            if snapshot.state.skills.contains_key(name) {
+                return if snapshot.candidate_authorities.get(name).map(String::as_str)
+                    == Some(authority_id)
+                {
+                    Ok(((), false))
+                } else {
+                    Err(crate::error::ReactError::Other(format!(
+                        "skill candidate {name} belongs to another or unbound lifecycle authority"
+                    )))
+                };
+            }
+            if let Some(existing) = snapshot.candidate_authorities.get(name)
+                && existing != authority_id
+            {
                 return Err(crate::error::ReactError::Other(format!(
                     "skill candidate {name} belongs to another lifecycle authority"
                 )));
             }
-            Some(_) => {}
-            None => {
-                authorities
-                    .bindings
-                    .insert(name.to_string(), authority_id.to_string());
-                authorities.save(&authority_path)?;
-            }
-        }
-        let now = chrono::Utc::now();
-        state.skills.insert(
-            name.to_string(),
-            SkillMeta {
-                name: name.to_string(),
-                path: None,
-                lifecycle: SkillLifecycle::Candidate,
-                created_at: now,
-                last_used_at: now,
-                last_modified_at: now,
-                pinned: false,
-                agent_created: true,
-                superseded_by: None,
-            },
-        );
-        state.save(&self.state_path)
+            snapshot
+                .candidate_authorities
+                .insert(name.to_string(), authority_id.to_string());
+            let now = chrono::Utc::now();
+            snapshot.state.skills.insert(
+                name.to_string(),
+                SkillMeta {
+                    name: name.to_string(),
+                    path: None,
+                    lifecycle: SkillLifecycle::Candidate,
+                    created_at: now,
+                    last_used_at: now,
+                    last_modified_at: now,
+                    pinned: false,
+                    agent_created: true,
+                    superseded_by: None,
+                },
+            );
+            Ok(((), true))
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn candidate_authority(&self, name: &str) -> Result<Option<String>> {
+        if let Some(store) = &self.store {
+            return Ok(store.read()?.candidate_authorities.get(name).cloned());
+        }
         let _guard = self.acquire_lock()?;
         Ok(
             CandidateAuthorityState::try_load(&self.candidate_authority_path())?
@@ -529,11 +810,7 @@ impl Curator {
 
     #[cfg(test)]
     pub(crate) fn skill(&self, name: &str) -> Result<Option<SkillMeta>> {
-        let _guard = self.acquire_lock()?;
-        Ok(CuratorState::try_load(&self.state_path)?
-            .skills
-            .get(name)
-            .cloned())
+        Ok(self.load_state()?.skills.get(name).cloned())
     }
 
     /// Promote a Candidate skill to Draft.
@@ -797,6 +1074,86 @@ fn normalize_skill_path(path: &std::path::Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn injected_curator_store_rolls_back_failed_mutation() -> Result<()> {
+        let store = Arc::new(InMemoryCuratorStateStore::default());
+        let curator = Curator::with_store(CuratorConfig::default(), store.clone());
+        curator.register_candidate_with_authority("candidate", "authority")?;
+        assert_eq!(
+            curator.candidate_authority("candidate")?.as_deref(),
+            Some("authority")
+        );
+        let before = store.read()?;
+        assert!(
+            store
+                .update(&mut |snapshot| {
+                    snapshot.state.skills.clear();
+                    snapshot.candidate_authorities.clear();
+                    Err(crate::error::ReactError::Other("injected failure".into()))
+                })
+                .is_err()
+        );
+        assert!(store.read()? == before);
+        assert_eq!(curator.status()?.candidate, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_curator_commits_skill_and_candidate_binding_together() -> Result<()> {
+        let database = echo_state::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_state::sqlite::DatabaseKind::Workspace,
+            "test-generation",
+            Some("memory-contract-test"),
+        )?;
+        let store = Arc::new(SqliteCuratorStateStore::new(
+            database.clone(),
+            "curator-test",
+        )?);
+        let curator = Curator::with_store(CuratorConfig::default(), store);
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute_batch("CREATE TRIGGER reject_curator_binding BEFORE INSERT ON echo_agent_mutation_operation WHEN NEW.mutation_kind='curator_candidate_authority' BEGIN SELECT RAISE(ABORT,'injected candidate binding failure'); END")
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        assert!(
+            curator
+                .register_candidate_with_authority("candidate", "authority")
+                .is_err()
+        );
+        assert!(curator.load_state()?.skills.is_empty());
+        assert!(curator.candidate_authority("candidate")?.is_none());
+        database.transaction_blocking(None, |transaction| {
+            transaction
+                .execute_batch("DROP TRIGGER reject_curator_binding")
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        curator.register_candidate_with_authority("candidate", "authority")?;
+        let reopened = Curator::with_store(
+            CuratorConfig::default(),
+            Arc::new(SqliteCuratorStateStore::new(
+                database.clone(),
+                "curator-test",
+            )?),
+        );
+        assert_eq!(reopened.status()?.candidate, 1);
+        assert_eq!(
+            reopened.candidate_authority("candidate")?.as_deref(),
+            Some("authority")
+        );
+        assert!(
+            Curator::with_store(
+                CuratorConfig::default(),
+                Arc::new(SqliteCuratorStateStore::new(database, "other-scope")?)
+            )
+            .load_state()?
+            .skills
+            .is_empty()
+        );
+        Ok(())
+    }
+
     fn temp_curator() -> Curator {
         let dir = std::env::temp_dir().join(format!("echo_curator_test_{}", uuid::Uuid::new_v4()));
         let path = dir.join("curator_state.json");
@@ -815,10 +1172,6 @@ mod tests {
         let toml = Curator::new(CuratorConfig::default(), toml_path.clone());
 
         assert_ne!(
-            json.candidate_operation_journal_path(),
-            toml.candidate_operation_journal_path()
-        );
-        assert_ne!(
             json.candidate_authority_path(),
             toml.candidate_authority_path()
         );
@@ -826,10 +1179,6 @@ mod tests {
         assert_ne!(
             append_path_suffix(&json_path, ".tmp"),
             append_path_suffix(&toml_path, ".tmp")
-        );
-        assert_eq!(
-            json.candidate_operation_journal_path(),
-            root.join("state.json.candidate-operations.jsonl")
         );
         assert_eq!(
             toml.candidate_authority_path(),

@@ -1,26 +1,37 @@
 //! SQLite-backed [`RuntimeStateStore`] implementation.
 
 use super::{
-    AgentCheckpoint, ManagedRuntimeStateSnapshot, RuntimeCheckpointCasReceipt,
-    RuntimeCheckpointCasRequest, RuntimeCheckpointCasStatus, RuntimeGenerationRetireReceipt,
-    RuntimeGenerationRetireRequest, RuntimeGenerationRetireStatus, RuntimeScopeAuthority,
-    RuntimeScopeLifecycle, RuntimeStateCapability, RuntimeStateClearReceipt,
+    AgentCheckpoint, ManagedAgentCheckpointPayload, ManagedRuntimeStateSnapshot,
+    RuntimeCheckpointCasReceipt, RuntimeCheckpointCasRequest, RuntimeCheckpointCasStatus,
+    RuntimeGenerationRetireReceipt, RuntimeGenerationRetireRequest, RuntimeGenerationRetireStatus,
+    RuntimeScopeAuthority, RuntimeScopeLifecycle, RuntimeStateCapability, RuntimeStateClearReceipt,
     RuntimeStateExpectedVersion, RuntimeStateScopeClearReceipt, RuntimeStateStore,
     RuntimeStateVersion, RuntimeTranscriptAckRequest, ScopeRetirementAdvance, ScopeRetirementItem,
     ScopeRetirementItemStatus, ScopeRetirementManifest, ScopeRetirementReceipt,
     ScopeRetirementRequest, ScopeRetirementStatus,
 };
 use crate::error::{Result, RuntimeStateError};
-use echo_core::utils::blocking::{
-    BlockingFileOperationKey, BlockingFileOperationScope, run_keyed_file_operation,
+use echo_core::utils::canonical_json::canonical_json_bytes;
+use echo_state::sqlite::{
+    CODEC_JSON, DatabaseKind, SqliteDatabase, SqliteTranscriptMessageRef, decode_sequence,
+    encode_sequence, get_content, load_message, load_transcript_message_ref, put_json,
+    store_message, store_transcript_message_ref,
 };
 use futures::future::BoxFuture;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const MAX_CONVERSATION_EPOCH: u64 = i64::MAX as u64;
+const PENDING_REFERENCE_CODEC: &str = "json/runtime-pending-references-v1";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlitePendingReference {
+    schema_version: u16,
+    metadata: serde_json::Value,
+    messages: Vec<SqliteTranscriptMessageRef>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SqliteRuntimeScopeRecord {
@@ -43,112 +54,86 @@ struct SqliteRuntimeStateRecord {
     checkpoint: Option<AgentCheckpoint>,
 }
 
+/// The original checkpoint and its fully checked payload stay borrowed only
+/// within one synchronous state-record operation.
+struct ValidatedCheckpoint<'a> {
+    checkpoint: &'a AgentCheckpoint,
+    payload: &'a ManagedAgentCheckpointPayload,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct SqliteRuntimeTranscriptAckProof {
     operation_id: String,
     payload_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joint_request_digest: Option<String>,
 }
 
 /// SQLite-backed runtime checkpoint store.
 #[derive(Clone)]
 pub struct SqliteRuntimeStateStore {
-    path: std::path::PathBuf,
+    database: SqliteDatabase,
     call_context: Option<crate::memory::PersistenceCallContext>,
 }
 
 impl SqliteRuntimeStateStore {
-    /// Create a SQLite state store at `path`.
+    /// Open a standalone workspace database, preserving the public constructor.
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                RuntimeStateError::Io(format!("failed to create directory: {error}"))
-            })?;
-        }
-        let mut store = Self {
+        Self::from_database(SqliteDatabase::open_workspace(
             path,
+            "standalone",
+            "standalone",
+        )?)
+    }
+
+    /// Borrow the same live database owner as the conversation and journal stores.
+    pub fn from_database(database: SqliteDatabase) -> Result<Self> {
+        if database.kind() != DatabaseKind::Workspace {
+            return Err(RuntimeStateError::SerializationError(
+                "runtime state requires a workspace database".into(),
+            )
+            .into());
+        }
+        Ok(Self {
+            database,
             call_context: None,
-        };
-        store.init_tables()?;
-        store.path = std::fs::canonicalize(&store.path).map_err(|error| {
-            RuntimeStateError::Io(format!("failed to canonicalize SQLite store: {error}"))
-        })?;
-        Ok(store)
+        })
     }
 
-    fn open_conn(&self) -> Result<Connection> {
-        let connection = Connection::open(&self.path).map_err(|error| {
-            crate::error::ReactError::from(RuntimeStateError::Io(format!(
-                "failed to open SQLite connection: {error}"
-            )))
-        })?;
-        connection
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|error| {
-                RuntimeStateError::Io(format!("failed to configure SQLite busy timeout: {error}"))
-            })?;
-        Ok(connection)
+    /// Shared transaction owner; equal paths alone do not enable joint saving.
+    pub fn database(&self) -> &SqliteDatabase {
+        &self.database
     }
 
-    /// Initialize the checkpoint table.
+    /// Schema creation belongs to the database owner, before publication.
     pub fn init_tables(&self) -> Result<()> {
-        let conn = self.open_conn()?;
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS agent_checkpoints (
-                conversation_id TEXT PRIMARY KEY,
-                messages_json   TEXT NOT NULL,
-                active_skills   TEXT NOT NULL,
-                blocked_reason  TEXT,
-                working_dir     TEXT,
-                timestamp       TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS runtime_state_scopes (
-                scope_id         TEXT NOT NULL,
-                runtime_state_id TEXT NOT NULL,
-                PRIMARY KEY (scope_id, runtime_state_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_runtime_state_scopes_runtime
-                ON runtime_state_scopes(runtime_state_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS uniq_runtime_state_scope_owner
-                ON runtime_state_scopes(runtime_state_id);
-            CREATE TABLE IF NOT EXISTS runtime_state_authorities (
-                scope_id                      TEXT PRIMARY KEY,
-                authority_json                TEXT NOT NULL,
-                current_retirement_json       TEXT,
-                completed_retirements_json    TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS runtime_state_versions (
-                runtime_state_id       TEXT PRIMARY KEY,
-                scope_id               TEXT NOT NULL,
-                state_version_json      TEXT NOT NULL,
-                conversation_epoch      INTEGER,
-                scope_revision          TEXT NOT NULL,
-                scope_lifecycle_json    TEXT NOT NULL,
-                cas_expected_state_version_json TEXT,
-                cas_expected_scope_revision TEXT,
-                transcript_ack_proof_json TEXT
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS uniq_runtime_state_version_owner
-                ON runtime_state_versions(runtime_state_id);
-            CREATE INDEX IF NOT EXISTS idx_runtime_state_versions_scope
-                ON runtime_state_versions(scope_id);
-            "#,
-        )
-        .map_err(|error| RuntimeStateError::Io(format!("failed to init tables: {error}")))?;
-
-        // 当前建库声明已含全部字段；不对旧库执行ALTER或把补列失败当兼容成功。
-        Ok(())
+        self.database
+            .read_blocking(self.call_context, |_| Ok(()))
+            .map_err(Self::map_database_error)
     }
 
-    fn immediate_transaction(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
-        conn.transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| {
-                RuntimeStateError::Io(format!(
-                    "failed to begin immediate runtime-state transaction: {error}"
-                ))
-                .into()
-            })
+    #[cfg(test)]
+    fn open_conn(&self) -> Result<Connection> {
+        Connection::open(self.database.path())
+            .map_err(|error| RuntimeStateError::Io(error.to_string()).into())
+    }
+
+    fn map_database_error(error: crate::error::ReactError) -> crate::error::ReactError {
+        match error {
+            crate::error::ReactError::Memory(error) => match *error {
+                echo_core::error::MemoryError::DeadlineExceeded(message) => {
+                    RuntimeStateError::DeadlineExceeded(message).into()
+                }
+                echo_core::error::MemoryError::IoError(message) => {
+                    RuntimeStateError::Io(message).into()
+                }
+                echo_core::error::MemoryError::SerializationError(message) => {
+                    RuntimeStateError::SerializationError(message).into()
+                }
+                other => other.into(),
+            },
+            other => other,
+        }
     }
 
     fn managed_state_error(message: impl Into<String>) -> crate::error::ReactError {
@@ -176,12 +161,6 @@ impl SqliteRuntimeStateStore {
         })
     }
 
-    fn ensure_active_deadline(&self, operation: &str) -> Result<()> {
-        self.call_context.map_or(Ok(()), |context| {
-            Self::ensure_call_deadline(context, operation)
-        })
-    }
-
     fn next_revision(current: u64, identity: &str) -> Result<u64> {
         current
             .checked_add(1)
@@ -189,21 +168,30 @@ impl SqliteRuntimeStateStore {
     }
 
     fn checkpoint_digest(checkpoint: &AgentCheckpoint) -> Result<String> {
-        let encoded = serde_json::to_vec(checkpoint).map_err(|error| {
+        let encoded = canonical_json_bytes(checkpoint).map_err(|error| {
             RuntimeStateError::SerializationError(format!(
-                "failed to serialize checkpoint digest: {error}"
+                "failed to encode checkpoint identity: {error}"
+            ))
+        })?;
+        Ok(format!("{:x}", Sha256::digest(encoded)))
+    }
+
+    fn joint_request_digest(request: &RuntimeCheckpointCasRequest) -> Result<String> {
+        let encoded = canonical_json_bytes(request).map_err(|error| {
+            RuntimeStateError::SerializationError(format!(
+                "failed to encode original joint CAS identity: {error}"
             ))
         })?;
         Ok(format!("{:x}", Sha256::digest(encoded)))
     }
 
     fn serialized_eq<T: Serialize>(left: &T, right: &T) -> Result<bool> {
-        let left = serde_json::to_vec(left).map_err(|error| {
+        let left = canonical_json_bytes(left).map_err(|error| {
             RuntimeStateError::SerializationError(format!(
                 "failed to serialize runtime payload: {error}"
             ))
         })?;
-        let right = serde_json::to_vec(right).map_err(|error| {
+        let right = canonical_json_bytes(right).map_err(|error| {
             RuntimeStateError::SerializationError(format!(
                 "failed to serialize runtime payload: {error}"
             ))
@@ -211,14 +199,16 @@ impl SqliteRuntimeStateStore {
         Ok(left == right)
     }
 
-    fn validate_unmanaged_checkpoint(checkpoint: &AgentCheckpoint) -> Result<()> {
+    fn validate_unmanaged_checkpoint(
+        checkpoint: &AgentCheckpoint,
+    ) -> Result<&ManagedAgentCheckpointPayload> {
         let payload = checkpoint.restore_managed_runtime_payload()?;
         if payload.pending_transcript_projection.is_some() {
             return Err(Self::managed_state_error(
                 "pending checkpoint payload requires compare-and-save",
             ));
         }
-        Ok(())
+        Ok(payload)
     }
 
     fn encode<T: Serialize>(value: &T, label: &str) -> Result<String> {
@@ -266,7 +256,9 @@ impl SqliteRuntimeStateStore {
         epoch.is_none_or(|epoch| (1..=MAX_CONVERSATION_EPOCH).contains(&epoch))
     }
 
-    fn validate_checkpoint_cas_request(request: &RuntimeCheckpointCasRequest) -> Result<()> {
+    fn validate_checkpoint_cas_request(
+        request: &RuntimeCheckpointCasRequest,
+    ) -> Result<&ManagedAgentCheckpointPayload> {
         if request.scope_id.trim().is_empty() || request.runtime_state_id.trim().is_empty() {
             return Err(RuntimeStateError::SerializationError(
                 "checkpoint CAS scope and runtime identities must not be empty".to_string(),
@@ -300,7 +292,7 @@ impl SqliteRuntimeStateStore {
             )
             .into());
         }
-        Ok(())
+        Ok(payload)
     }
 
     fn validate_pending_transition(
@@ -438,11 +430,14 @@ impl SqliteRuntimeStateStore {
             ))
         })?;
         let current = checkpoint.restore_managed_runtime_payload()?;
-        let pending = current.pending_transcript_projection.ok_or_else(|| {
-            Self::managed_state_error(
-                "runtime transcript acknowledgement has no current pending projection",
-            )
-        })?;
+        let pending = current
+            .pending_transcript_projection
+            .as_ref()
+            .ok_or_else(|| {
+                Self::managed_state_error(
+                    "runtime transcript acknowledgement has no current pending projection",
+                )
+            })?;
         if pending.base_runtime_revision != Self::state_revision(&state.version) {
             return Err(RuntimeStateError::SerializationError(
                 "current pending transcript revision does not match runtime authority".to_string(),
@@ -497,49 +492,243 @@ impl SqliteRuntimeStateStore {
         conn: &Connection,
         conversation_id: &str,
     ) -> Result<Option<AgentCheckpoint>> {
-        let row = conn
-            .query_row(
-                "SELECT messages_json, active_skills, blocked_reason, working_dir, timestamp
-                 FROM agent_checkpoints WHERE conversation_id = ?1",
-                params![conversation_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|error| {
-                RuntimeStateError::Io(format!("failed to query checkpoint: {error}"))
-            })?;
-        let Some((messages_json, active_skills_json, blocked_reason, working_dir, timestamp)) = row
+        let row = conn.query_row(
+            "SELECT c.payload_schema_version,c.active_skills_json,c.blocked_reason,c.working_dir,
+                    c.transcript_cursor_content_id,c.pending_projection_content_id,c.timestamp,
+                    c.checkpoint_revision,v.state_revision
+             FROM echo_agent_agent_checkpoints c
+             JOIN echo_agent_runtime_state_versions v ON v.runtime_state_id=c.conversation_id
+             WHERE c.conversation_id=?1",
+            params![conversation_id], |row| Ok((row.get::<_,u16>(0)?,row.get::<_,String>(1)?,
+                row.get::<_,Option<String>>(2)?,row.get::<_,Option<String>>(3)?,
+                row.get::<_,Option<String>>(4)?,row.get::<_,Option<String>>(5)?,row.get::<_,String>(6)?,
+                row.get::<_,Vec<u8>>(7)?,row.get::<_,Vec<u8>>(8)?)))
+            .optional().map_err(|e|RuntimeStateError::Io(format!("failed to query checkpoint: {e}")))?;
+        let Some((
+            schema,
+            skills,
+            blocked_reason,
+            working_dir,
+            cursor,
+            pending,
+            timestamp,
+            revision,
+            state_revision,
+        )) = row
         else {
             return Ok(None);
         };
-        let active_skills = serde_json::from_str(&active_skills_json).map_err(|error| {
-            RuntimeStateError::SerializationError(format!(
-                "invalid checkpoint active_skills: {error}"
-            ))
+        if schema != 4 || revision != state_revision {
+            return Err(RuntimeStateError::SerializationError(
+                "checkpoint schema or revision is inconsistent".into(),
+            )
+            .into());
+        }
+        decode_sequence(&revision)?;
+        let active_skills = serde_json::from_str(&skills).map_err(|e| {
+            RuntimeStateError::SerializationError(format!("invalid checkpoint active_skills: {e}"))
         })?;
         let timestamp = chrono::DateTime::parse_from_rfc3339(&timestamp)
-            .map_err(|error| {
-                RuntimeStateError::SerializationError(format!(
-                    "invalid checkpoint timestamp: {error}"
-                ))
+            .map_err(|e| {
+                RuntimeStateError::SerializationError(format!("invalid checkpoint timestamp: {e}"))
             })?
             .with_timezone(&chrono::Utc);
+        let mut statement=conn.prepare("SELECT position,version_id FROM echo_agent_checkpoint_message_ref WHERE runtime_state_id=?1 ORDER BY position")
+            .map_err(|e|RuntimeStateError::Io(e.to_string()))?;
+        let refs = statement
+            .query_map(params![conversation_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| RuntimeStateError::Io(e.to_string()))?;
+        let mut messages = Vec::new();
+        for reference in refs {
+            let (position, version) =
+                reference.map_err(|e| RuntimeStateError::Io(e.to_string()))?;
+            let position = usize::try_from(position)
+                .map_err(|error| RuntimeStateError::SerializationError(error.to_string()))?;
+            if position != messages.len() {
+                return Err(RuntimeStateError::SerializationError(
+                    "checkpoint window positions are not contiguous".into(),
+                )
+                .into());
+            }
+            messages.push(load_message(conn, &version)?.ok_or_else(|| {
+                RuntimeStateError::SerializationError(
+                    "checkpoint references a missing message version".into(),
+                )
+            })?);
+        }
+        let transcript_projection = Self::load_checkpoint_json(conn, cursor)?;
+        let pending_transcript_projection = Self::load_checkpoint_pending(conn, pending)?;
         Ok(Some(AgentCheckpoint {
             conversation_id: conversation_id.to_string(),
-            messages_json,
+            payload: AgentCheckpoint::prepare_managed_payload(
+                messages,
+                transcript_projection,
+                pending_transcript_projection,
+            )?,
             active_skills,
             blocked_reason,
             working_dir: working_dir.map(std::path::PathBuf::from),
             timestamp,
         }))
+    }
+
+    fn store_checkpoint_pending(
+        conn: &Connection,
+        pending: &super::PendingTranscriptProjection,
+    ) -> Result<String> {
+        pending.batch.validate()?;
+        let mut metadata = serde_json::to_value(pending)?;
+        let items = metadata
+            .get_mut("batch")
+            .and_then(|batch| batch.get_mut("items"))
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| {
+                RuntimeStateError::SerializationError("pending projection has no items".into())
+            })?;
+        if items.len() != pending.batch.items.len() {
+            return Err(RuntimeStateError::SerializationError(
+                "pending projection shape changed".into(),
+            )
+            .into());
+        }
+        let mut messages = Vec::with_capacity(items.len());
+        for (item, original) in items.iter_mut().zip(&pending.batch.items) {
+            item.as_object_mut()
+                .and_then(|object| object.remove("message"))
+                .ok_or_else(|| {
+                    RuntimeStateError::SerializationError(
+                        "pending projection item has no message".into(),
+                    )
+                })?;
+            messages.push(store_transcript_message_ref(conn, &original.message)?);
+        }
+        put_json(
+            conn,
+            PENDING_REFERENCE_CODEC,
+            &SqlitePendingReference {
+                schema_version: 1,
+                metadata,
+                messages,
+            },
+        )
+    }
+
+    fn load_checkpoint_pending(
+        conn: &Connection,
+        id: Option<String>,
+    ) -> Result<Option<super::PendingTranscriptProjection>> {
+        id.map(|id| {
+            let (codec, bytes) = get_content(conn, &id)?.ok_or_else(|| {
+                RuntimeStateError::SerializationError(
+                    "pending projection reference is missing".into(),
+                )
+            })?;
+            if codec != PENDING_REFERENCE_CODEC {
+                return Err(RuntimeStateError::SerializationError(
+                    "unexpected pending projection reference codec".into(),
+                )
+                .into());
+            }
+            let mut reference: SqlitePendingReference = serde_json::from_slice(&bytes)?;
+            if reference.schema_version != 1 {
+                return Err(RuntimeStateError::SerializationError(
+                    "unsupported pending projection reference version".into(),
+                )
+                .into());
+            }
+            let items = reference
+                .metadata
+                .get_mut("batch")
+                .and_then(|batch| batch.get_mut("items"))
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| {
+                    RuntimeStateError::SerializationError(
+                        "pending projection reference has no items".into(),
+                    )
+                })?;
+            if items.len() != reference.messages.len() {
+                return Err(RuntimeStateError::SerializationError(
+                    "pending message reference count mismatch".into(),
+                )
+                .into());
+            }
+            for (item, message) in items.iter_mut().zip(reference.messages) {
+                let object = item.as_object_mut().ok_or_else(|| {
+                    RuntimeStateError::SerializationError(
+                        "pending item metadata is not an object".into(),
+                    )
+                })?;
+                if object.contains_key("message") {
+                    return Err(RuntimeStateError::SerializationError(
+                        "pending item embeds an unreferenced message".into(),
+                    )
+                    .into());
+                }
+                object.insert(
+                    "message".into(),
+                    serde_json::to_value(load_transcript_message_ref(conn, message)?)?,
+                );
+            }
+            let pending: super::PendingTranscriptProjection =
+                serde_json::from_value(reference.metadata)?;
+            pending.batch.validate()?;
+            Ok(pending)
+        })
+        .transpose()
+    }
+
+    /// Read pending transcript batches from the current scope index for an
+    /// offline snapshot or a caller holding the original database owner.
+    pub fn visit_pending_transcript_messages(
+        connection: &Connection,
+        mut visit: impl FnMut(&crate::memory::StoredMessage) -> Result<()>,
+    ) -> Result<()> {
+        let mut statement = connection
+            .prepare(
+                "SELECT c.pending_projection_content_id
+                 FROM echo_agent_agent_checkpoints c
+                 JOIN echo_agent_runtime_state_scopes s ON s.runtime_state_id = c.conversation_id
+                 WHERE c.pending_projection_content_id IS NOT NULL",
+            )
+            .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+        for row in rows {
+            let id = row.map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+            if let Some(pending) = Self::load_checkpoint_pending(connection, Some(id))? {
+                for item in &pending.batch.items {
+                    visit(&item.message)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_checkpoint_json<T: serde::de::DeserializeOwned>(
+        conn: &Connection,
+        id: Option<String>,
+    ) -> Result<Option<T>> {
+        id.map(|id| {
+            let (codec, bytes) = get_content(conn, &id)?.ok_or_else(|| {
+                RuntimeStateError::SerializationError(
+                    "checkpoint metadata content is missing".into(),
+                )
+            })?;
+            if codec != CODEC_JSON {
+                return Err(RuntimeStateError::SerializationError(
+                    "unexpected checkpoint metadata codec".into(),
+                )
+                .into());
+            }
+            serde_json::from_slice(&bytes).map_err(|e| {
+                RuntimeStateError::SerializationError(format!("invalid checkpoint metadata: {e}"))
+                    .into()
+            })
+        })
+        .transpose()
     }
 
     fn load_scope_record_on_connection(
@@ -549,7 +738,7 @@ impl SqliteRuntimeStateStore {
         let row = conn
             .query_row(
                 "SELECT authority_json, current_retirement_json, completed_retirements_json
-                 FROM runtime_state_authorities WHERE scope_id = ?1",
+                 FROM echo_agent_runtime_state_authorities WHERE scope_id = ?1",
                 params![scope_id],
                 |row| {
                     Ok((
@@ -567,6 +756,15 @@ impl SqliteRuntimeStateStore {
             return Ok(None);
         };
         let authority: RuntimeScopeAuthority = Self::decode(&authority, "runtime scope")?;
+        if authority.revision == 0
+            && authority.scope_id == scope_id
+            && authority.conversation_epoch.is_none()
+            && authority.lifecycle == RuntimeScopeLifecycle::Active
+            && current.is_none()
+            && completed == "[]"
+        {
+            return Ok(None);
+        }
         if authority.scope_id != scope_id || authority.revision == 0 {
             return Err(RuntimeStateError::SerializationError(format!(
                 "runtime scope authority mismatch for {scope_id}"
@@ -600,7 +798,7 @@ impl SqliteRuntimeStateStore {
         Self::validate_scope_record(record)?;
         Self::validate_retirement_tombstones_on_connection(conn, record)?;
         conn.execute(
-            "INSERT INTO runtime_state_authorities
+            "INSERT INTO echo_agent_runtime_state_authorities
              (scope_id, authority_json, current_retirement_json, completed_retirements_json)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(scope_id) DO UPDATE SET
@@ -723,19 +921,20 @@ impl SqliteRuntimeStateStore {
             .query_row(
                 "SELECT scope_id, state_version_json, conversation_epoch, scope_revision,
                         scope_lifecycle_json, cas_expected_state_version_json,
-                        cas_expected_scope_revision, transcript_ack_proof_json
-                 FROM runtime_state_versions WHERE runtime_state_id = ?1",
+                        cas_expected_scope_revision, transcript_ack_proof_json, state_revision
+                 FROM echo_agent_runtime_state_versions WHERE runtime_state_id = ?1",
                 params![runtime_state_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, Option<u64>>(2)?,
+                        row.get::<_, Option<i64>>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, Option<String>>(6)?,
                         row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Vec<u8>>(8)?,
                     ))
                 },
             )
@@ -752,9 +951,25 @@ impl SqliteRuntimeStateStore {
             cas_expected_state_version,
             cas_expected_scope_revision,
             transcript_ack_proof,
+            stored_revision,
         )) = managed
         {
+            let epoch = epoch
+                .map(|value| {
+                    u64::try_from(value).map_err(|error| {
+                        RuntimeStateError::SerializationError(format!(
+                            "invalid runtime conversation epoch: {error}"
+                        ))
+                    })
+                })
+                .transpose()?;
             let version: RuntimeStateVersion = Self::decode(&version, "runtime state version")?;
+            if decode_sequence(&stored_revision)? != Self::state_revision(&version) {
+                return Err(RuntimeStateError::SerializationError(
+                    "runtime version revision binding is inconsistent".into(),
+                )
+                .into());
+            }
             let scope_revision = scope_revision.parse::<u64>().map_err(|error| {
                 RuntimeStateError::SerializationError(format!(
                     "invalid runtime scope revision: {error}"
@@ -813,61 +1028,49 @@ impl SqliteRuntimeStateStore {
                     .transpose()?,
                 checkpoint,
             };
-            Self::validate_state_record(&record)?;
+            let _ = Self::validate_state_record(&record)?;
             return Ok(Some(record));
         }
-        let scope_id = conn
-            .query_row(
-                "SELECT scope_id FROM runtime_state_scopes WHERE runtime_state_id = ?1",
-                params![runtime_state_id],
-                |row| row.get::<_, String>(0),
+        let orphan:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM echo_agent_agent_checkpoints WHERE conversation_id=?1) OR EXISTS(SELECT 1 FROM echo_agent_runtime_state_scopes WHERE runtime_state_id=?1)",params![runtime_state_id],|row|row.get(0))
+            .map_err(|error|RuntimeStateError::Io(format!("failed to verify runtime absence: {error}")))?;
+        if orphan {
+            return Err(RuntimeStateError::SerializationError(
+                "runtime binding has no current version".into(),
             )
-            .optional()
-            .map_err(|error| {
-                RuntimeStateError::Io(format!("failed to query legacy runtime owner: {error}"))
-            })?;
-        let checkpoint = Self::load_checkpoint_on_connection(conn, runtime_state_id)?;
-        let Some(checkpoint) = checkpoint else {
-            return Ok(None);
-        };
-        let scope_id = scope_id.unwrap_or_else(|| runtime_state_id.to_string());
-        let record = SqliteRuntimeStateRecord {
-            runtime_state_id: runtime_state_id.to_string(),
-            scope_id,
-            version: RuntimeStateVersion::Unmanaged {
-                digest: Self::checkpoint_digest(&checkpoint)?,
-            },
-            conversation_epoch: None,
-            scope_revision: 0,
-            scope_lifecycle: RuntimeScopeLifecycle::Active,
-            cas_expected_state_version: None,
-            cas_expected_scope_revision: 0,
-            transcript_ack_proof: None,
-            checkpoint: Some(checkpoint),
-        };
-        Self::validate_state_record(&record)?;
-        Ok(Some(record))
+            .into());
+        }
+        Ok(None)
     }
 
     fn save_state_record_on_connection(
         conn: &Connection,
         record: &SqliteRuntimeStateRecord,
     ) -> Result<()> {
-        Self::validate_state_record(record)?;
+        let checkpoint = Self::validate_state_record(record)?;
+        let conversation_epoch = record
+            .conversation_epoch
+            .map(|value| {
+                i64::try_from(value).map_err(|error| {
+                    RuntimeStateError::SerializationError(format!(
+                        "runtime conversation epoch exceeds SQLite integer range: {error}"
+                    ))
+                })
+            })
+            .transpose()?;
+        let unmanaged = RuntimeScopeAuthority {
+            scope_id: record.scope_id.clone(),
+            conversation_epoch: None,
+            revision: 0,
+            lifecycle: RuntimeScopeLifecycle::Active,
+        };
+        conn.execute("INSERT INTO echo_agent_runtime_state_authorities(scope_id,authority_json,current_retirement_json,completed_retirements_json) VALUES(?1,?2,NULL,'[]') ON CONFLICT(scope_id) DO NOTHING",params![record.scope_id,Self::encode(&unmanaged,"unmanaged runtime scope")?])
+            .map_err(|e|RuntimeStateError::Io(e.to_string()))?;
         conn.execute(
-            "INSERT INTO runtime_state_scopes (scope_id, runtime_state_id) VALUES (?1, ?2)
-             ON CONFLICT(scope_id, runtime_state_id) DO NOTHING",
-            params![&record.scope_id, &record.runtime_state_id],
-        )
-        .map_err(|error| {
-            RuntimeStateError::Io(format!("failed to bind managed runtime scope: {error}"))
-        })?;
-        conn.execute(
-            "INSERT INTO runtime_state_versions
+            "INSERT INTO echo_agent_runtime_state_versions
              (runtime_state_id, scope_id, state_version_json, conversation_epoch, scope_revision,
               scope_lifecycle_json, cas_expected_state_version_json, cas_expected_scope_revision,
-              transcript_ack_proof_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+              transcript_ack_proof_json, state_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(runtime_state_id) DO UPDATE SET
                  scope_id = excluded.scope_id,
                  state_version_json = excluded.state_version_json,
@@ -876,12 +1079,13 @@ impl SqliteRuntimeStateStore {
                  scope_lifecycle_json = excluded.scope_lifecycle_json,
                  cas_expected_state_version_json = excluded.cas_expected_state_version_json,
                  cas_expected_scope_revision = excluded.cas_expected_scope_revision,
-                 transcript_ack_proof_json = excluded.transcript_ack_proof_json",
+                 transcript_ack_proof_json = excluded.transcript_ack_proof_json,
+                 state_revision = excluded.state_revision",
             params![
                 &record.runtime_state_id,
                 &record.scope_id,
                 Self::encode(&record.version, "runtime state version")?,
-                record.conversation_epoch,
+                conversation_epoch,
                 record.scope_revision.to_string(),
                 Self::encode(&record.scope_lifecycle, "runtime scope lifecycle")?,
                 record
@@ -895,34 +1099,53 @@ impl SqliteRuntimeStateStore {
                     .as_ref()
                     .map(|proof| Self::encode(proof, "runtime transcript acknowledgement proof"))
                     .transpose()?,
+                encode_sequence(Self::state_revision(&record.version)).as_slice(),
             ],
         )
         .map_err(|error| {
             RuntimeStateError::Io(format!("failed to save managed runtime version: {error}"))
         })?;
-        if let Some(checkpoint) = record.checkpoint.as_ref() {
+        conn.execute(
+            "INSERT INTO echo_agent_runtime_state_scopes (scope_id, runtime_state_id) VALUES (?1, ?2)
+             ON CONFLICT(scope_id, runtime_state_id) DO NOTHING",
+            params![&record.scope_id, &record.runtime_state_id],
+        )
+        .map_err(|error| {
+            RuntimeStateError::Io(format!("failed to bind managed runtime scope: {error}"))
+        })?;
+        if let Some(checkpoint) = checkpoint {
             Self::save_checkpoint_on_connection(conn, checkpoint)?;
         } else {
-            conn.execute(
-                "DELETE FROM agent_checkpoints WHERE conversation_id = ?1",
-                params![&record.runtime_state_id],
-            )
-            .map_err(|error| {
-                RuntimeStateError::Io(format!("failed to clear retired checkpoint: {error}"))
-            })?;
+            Self::delete_checkpoint_on_connection(conn, &record.runtime_state_id).map_err(
+                |error| {
+                    RuntimeStateError::Io(format!("failed to clear retired checkpoint: {error}"))
+                },
+            )?;
         }
         Ok(())
     }
 
-    fn validate_state_record(record: &SqliteRuntimeStateRecord) -> Result<()> {
-        match &record.version {
-            RuntimeStateVersion::Unmanaged { .. } => {
+    fn validate_state_record(
+        record: &SqliteRuntimeStateRecord,
+    ) -> Result<Option<ValidatedCheckpoint<'_>>> {
+        let checkpoint = match &record.version {
+            RuntimeStateVersion::Unmanaged { digest } => {
                 let checkpoint = record.checkpoint.as_ref().ok_or_else(|| {
                     RuntimeStateError::SerializationError(
                         "unmanaged runtime state lost its checkpoint".to_string(),
                     )
                 })?;
-                Self::validate_unmanaged_checkpoint(checkpoint)?;
+                let payload = Self::validate_unmanaged_checkpoint(checkpoint)?;
+                if *digest != Self::checkpoint_digest(checkpoint)? {
+                    return Err(RuntimeStateError::SerializationError(
+                        "unmanaged checkpoint digest does not match its payload".into(),
+                    )
+                    .into());
+                }
+                Some(ValidatedCheckpoint {
+                    checkpoint,
+                    payload,
+                })
             }
             RuntimeStateVersion::Managed { revision } => {
                 let checkpoint = record.checkpoint.as_ref().ok_or_else(|| {
@@ -941,6 +1164,10 @@ impl SqliteRuntimeStateStore {
                     )
                     .into());
                 }
+                Some(ValidatedCheckpoint {
+                    checkpoint,
+                    payload,
+                })
             }
             RuntimeStateVersion::Retired { .. } => {
                 if record.checkpoint.is_some() || record.transcript_ack_proof.is_some() {
@@ -950,6 +1177,7 @@ impl SqliteRuntimeStateStore {
                     )
                     .into());
                 }
+                None
             }
             RuntimeStateVersion::Absent => {
                 return Err(RuntimeStateError::SerializationError(
@@ -957,24 +1185,29 @@ impl SqliteRuntimeStateStore {
                 )
                 .into());
             }
-        }
+        };
         if let Some(proof) = record.transcript_ack_proof.as_ref() {
-            let payload = record
-                .checkpoint
+            let payload = checkpoint
                 .as_ref()
                 .ok_or_else(|| {
                     RuntimeStateError::SerializationError(
                         "acknowledged runtime state is missing checkpoint".to_string(),
                     )
                 })?
-                .restore_managed_runtime_payload()?;
+                .payload;
             if proof.payload_digest.len() != 64
                 || !proof
                     .payload_digest
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 || proof.operation_id
-                    != format!("transcript-projection-v1:{}", proof.payload_digest)
+                    != format!("transcript-projection-v2:{}", proof.payload_digest)
+                || proof.joint_request_digest.as_ref().is_some_and(|digest| {
+                    digest.len() != 64
+                        || !digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
                 || !matches!(record.version, RuntimeStateVersion::Managed { .. })
                 || payload.pending_transcript_projection.is_some()
                 || payload.transcript_projection.is_none()
@@ -985,7 +1218,7 @@ impl SqliteRuntimeStateStore {
                 .into());
             }
         }
-        Ok(())
+        Ok(checkpoint)
     }
 
     fn scope_state_records_on_connection(
@@ -994,7 +1227,7 @@ impl SqliteRuntimeStateStore {
     ) -> Result<Vec<SqliteRuntimeStateRecord>> {
         let mut statement = conn
             .prepare(
-                "SELECT runtime_state_id FROM runtime_state_scopes
+                "SELECT runtime_state_id FROM echo_agent_runtime_state_scopes
                  WHERE scope_id = ?1 ORDER BY runtime_state_id",
             )
             .map_err(|error| {
@@ -1030,7 +1263,7 @@ impl SqliteRuntimeStateStore {
         {
             let owner = conn
                 .query_row(
-                    "SELECT scope_id FROM runtime_state_scopes WHERE runtime_state_id = ?1",
+                    "SELECT scope_id FROM echo_agent_runtime_state_scopes WHERE runtime_state_id = ?1",
                     params![scope_id],
                     |row| row.get::<_, String>(0),
                 )
@@ -1083,7 +1316,8 @@ impl SqliteRuntimeStateStore {
         Ok(checkpoint
             .restore_managed_runtime_payload()?
             .pending_transcript_projection
-            .map(|pending| pending.batch.operation_id))
+            .as_ref()
+            .map(|pending| pending.batch.operation_id.clone()))
     }
 
     fn checkpoint_is_current(
@@ -1200,20 +1434,21 @@ impl SqliteRuntimeStateStore {
 
     /// Delete a conversation checkpoint synchronously.
     pub fn clear_conversation_sync(&self, conversation_id: &str) -> Result<()> {
-        let mut conn = self.open_conn()?;
-        let transaction = Self::immediate_transaction(&mut conn)?;
-        if Self::load_scope_record_on_connection(&transaction, conversation_id)?.is_some()
-            || Self::load_state_record_on_connection(&transaction, conversation_id)?.is_some_and(
-                |state| !matches!(state.version, RuntimeStateVersion::Unmanaged { .. }),
-            )
-        {
-            return Err(Self::managed_state_error(format!(
-                "runtime state {conversation_id} is revision managed"
-            )));
-        }
-        let owner = transaction
+        self.database
+            .transaction_blocking(self.call_context, |transaction| {
+                if Self::load_scope_record_on_connection(transaction, conversation_id)?.is_some()
+                    || Self::load_state_record_on_connection(transaction, conversation_id)?
+                        .is_some_and(|state| {
+                            !matches!(state.version, RuntimeStateVersion::Unmanaged { .. })
+                        })
+                {
+                    return Err(Self::managed_state_error(format!(
+                        "runtime state {conversation_id} is revision managed"
+                    )));
+                }
+                let owner = transaction
             .query_row(
-                "SELECT scope_id FROM runtime_state_scopes WHERE runtime_state_id = ?1",
+                "SELECT scope_id FROM echo_agent_runtime_state_scopes WHERE runtime_state_id = ?1",
                 params![conversation_id],
                 |row| row.get::<_, String>(0),
             )
@@ -1225,106 +1460,531 @@ impl SqliteRuntimeStateStore {
             .map_err(|error| {
                 RuntimeStateError::Io(format!("failed to inspect checkpoint owner: {error}"))
             })?;
-        if let Some(owner) = owner.as_deref()
-            && owner != conversation_id
-        {
-            return Err(RuntimeStateError::SerializationError(format!(
+                if let Some(owner) = owner.as_deref()
+                    && owner != conversation_id
+                {
+                    return Err(RuntimeStateError::SerializationError(format!(
                 "runtime state {conversation_id} belongs to scope {owner}, not {conversation_id}"
             ))
             .into());
-        }
-        transaction
-            .execute(
-                "DELETE FROM agent_checkpoints WHERE conversation_id = ?1",
-                params![conversation_id],
-            )
-            .map_err(|error| {
-                RuntimeStateError::Io(format!("failed to clear checkpoint: {error}"))
-            })?;
-        transaction
-            .execute(
-                "DELETE FROM runtime_state_scopes WHERE runtime_state_id = ?1",
-                params![conversation_id],
-            )
-            .map_err(|error| {
-                RuntimeStateError::Io(format!("failed to clear checkpoint scope binding: {error}"))
-            })?;
-        transaction.commit().map_err(|error| {
-            RuntimeStateError::Io(format!("failed to commit checkpoint clear: {error}"))
-        })?;
-        Ok(())
+                }
+                Self::delete_checkpoint_on_connection(transaction, conversation_id).map_err(
+                    |error| RuntimeStateError::Io(format!("failed to clear checkpoint: {error}")),
+                )?;
+                transaction
+                    .execute(
+                        "DELETE FROM echo_agent_runtime_state_scopes WHERE runtime_state_id = ?1",
+                        params![conversation_id],
+                    )
+                    .map_err(|error| {
+                        RuntimeStateError::Io(format!(
+                            "failed to clear checkpoint scope binding: {error}"
+                        ))
+                    })?;
+                Ok(())
+            })
+            .map_err(Self::map_database_error)
     }
 
     fn save_checkpoint_on_connection(
         conn: &Connection,
-        checkpoint: &AgentCheckpoint,
+        validated: ValidatedCheckpoint<'_>,
     ) -> Result<()> {
-        let active_skills = serde_json::to_string(&checkpoint.active_skills).map_err(|error| {
-            RuntimeStateError::SerializationError(format!(
-                "failed to serialize checkpoint active_skills: {error}"
-            ))
-        })?;
+        let checkpoint = validated.checkpoint;
+        let payload = validated.payload;
+        let active_skills = Self::encode(&checkpoint.active_skills, "checkpoint active_skills")?;
+        let cursor = payload
+            .transcript_projection
+            .as_ref()
+            .map(|value| put_json(conn, CODEC_JSON, value))
+            .transpose()?;
+        let pending = payload
+            .pending_transcript_projection
+            .as_ref()
+            .map(|value| Self::store_checkpoint_pending(conn, value))
+            .transpose()?;
+        let revision:Vec<u8>=conn.query_row("SELECT state_revision FROM echo_agent_runtime_state_versions WHERE runtime_state_id=?1",params![checkpoint.conversation_id],|row|row.get(0))
+            .map_err(|e|RuntimeStateError::Io(format!("checkpoint has no runtime version: {e}")))?;
+        conn.execute("INSERT INTO echo_agent_agent_checkpoints(conversation_id,checkpoint_revision,payload_schema_version,active_skills_json,blocked_reason,working_dir,transcript_cursor_content_id,pending_projection_content_id,timestamp)
+                      VALUES(?1,?2,4,?3,?4,?5,?6,?7,?8)
+                      ON CONFLICT(conversation_id) DO UPDATE SET checkpoint_revision=excluded.checkpoint_revision,payload_schema_version=excluded.payload_schema_version,active_skills_json=excluded.active_skills_json,blocked_reason=excluded.blocked_reason,working_dir=excluded.working_dir,transcript_cursor_content_id=excluded.transcript_cursor_content_id,pending_projection_content_id=excluded.pending_projection_content_id,timestamp=excluded.timestamp",
+            params![checkpoint.conversation_id,revision,active_skills,checkpoint.blocked_reason,checkpoint.working_dir.as_ref().and_then(|path|path.to_str()),cursor,pending,crate::utils::time::to_local(checkpoint.timestamp).to_rfc3339()])
+            .map_err(|e|RuntimeStateError::Io(format!("failed to save checkpoint: {e}")))?;
         conn.execute(
-            r#"
-            INSERT INTO agent_checkpoints (conversation_id, messages_json, active_skills, blocked_reason, working_dir, timestamp)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(conversation_id) DO UPDATE SET
-                messages_json = excluded.messages_json,
-                active_skills = excluded.active_skills,
-                blocked_reason = excluded.blocked_reason,
-                working_dir = excluded.working_dir,
-                timestamp = excluded.timestamp
-            "#,
-            params![
-                &checkpoint.conversation_id,
-                &checkpoint.messages_json,
-                active_skills,
-                checkpoint.blocked_reason.as_deref(),
-                checkpoint.working_dir.as_ref().and_then(|path| path.to_str()),
-                crate::utils::time::to_local(checkpoint.timestamp).to_rfc3339(),
-            ],
+            "DELETE FROM echo_agent_checkpoint_message_ref WHERE runtime_state_id=?1",
+            params![checkpoint.conversation_id],
         )
-        .map_err(|error| {
-            RuntimeStateError::Io(format!("failed to save checkpoint: {error}"))
-        })?;
+        .map_err(|e| RuntimeStateError::Io(e.to_string()))?;
+        for (position, message) in payload.messages.iter().enumerate() {
+            let version = store_message(conn, message, &checkpoint.timestamp.to_rfc3339())?;
+            let position = i64::try_from(position)
+                .map_err(|e| RuntimeStateError::SerializationError(e.to_string()))?;
+            conn.execute("INSERT INTO echo_agent_checkpoint_message_ref(runtime_state_id,position,version_id) VALUES(?1,?2,?3)",params![checkpoint.conversation_id,position,version.version_id])
+                .map_err(|e|RuntimeStateError::Io(e.to_string()))?;
+        }
         Ok(())
     }
 
-    fn run_blocking<'a, T, F>(
-        &'a self,
-        scope: BlockingFileOperationScope,
-        operation: F,
-    ) -> BoxFuture<'a, Result<T>>
+    fn delete_checkpoint_on_connection(conn: &Connection, runtime_state_id: &str) -> Result<usize> {
+        let removed = conn
+            .execute(
+                "DELETE FROM echo_agent_agent_checkpoints WHERE conversation_id=?1",
+                params![runtime_state_id],
+            )
+            .map_err(|e| RuntimeStateError::Io(e.to_string()))?;
+        // Revision zero belongs only to the public unmanaged store menu. Managed
+        // tombstones keep their versions and fences after checkpoint removal.
+        conn.execute("DELETE FROM echo_agent_runtime_state_versions WHERE runtime_state_id=?1 AND state_revision=?2",params![runtime_state_id,encode_sequence(0).as_slice()])
+            .map_err(|e|RuntimeStateError::Io(e.to_string()))?;
+        Ok(removed)
+    }
+
+    fn run_read<'a, T, F>(&'a self, operation: F) -> BoxFuture<'a, Result<T>>
     where
         T: Send + 'static,
-        F: FnOnce(Self) -> Result<T> + Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
-        let store = self.clone();
+        let database = self.database.clone();
+        let context = self.call_context;
         Box::pin(async move {
-            store.ensure_active_deadline("SQLite runtime-state admission")?;
-            let key =
-                BlockingFileOperationKey::new("runtime-state-sqlite", store.path.clone(), scope);
-            run_keyed_file_operation(key, move || {
-                store.ensure_active_deadline("SQLite runtime-state durable work")?;
-                operation(store)
-            })
-            .await
-            .map_err(|error| RuntimeStateError::Io(error.to_string()))?
+            database
+                .read(context, move |connection| {
+                    // The database owner holds the exclusive connection loan. A
+                    // deferred transaction gives all SELECTs the same WAL snapshot.
+                    let transaction =
+                        Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
+                            .map_err(|error| {
+                                RuntimeStateError::Io(format!(
+                                    "failed to begin runtime read snapshot: {error}"
+                                ))
+                            })?;
+                    let result = operation(&transaction)?;
+                    transaction.commit().map_err(|error| {
+                        RuntimeStateError::Io(format!(
+                            "failed to finish runtime read snapshot: {error}"
+                        ))
+                    })?;
+                    Ok(result)
+                })
+                .await
+                .map_err(Self::map_database_error)
         })
     }
 
-    fn entity_scope(value: &str) -> BlockingFileOperationScope {
-        BlockingFileOperationScope::Entity(echo_core::utils::fs::encode_utf8_path_identity(value))
+    fn compare_and_save_checkpoint_on_transaction(
+        transaction: &Transaction<'_>,
+        request: RuntimeCheckpointCasRequest,
+    ) -> Result<RuntimeCheckpointCasReceipt> {
+        let mut scope_record =
+            Self::load_scope_record_on_connection(transaction, &request.scope_id)?;
+        let state = Self::load_state_record_on_connection(transaction, &request.runtime_state_id)?;
+        if let Some(state) = state.as_ref()
+            && state.scope_id != request.scope_id
+        {
+            return Err(RuntimeStateError::SerializationError(format!(
+                "runtime state {} already belongs to scope {}",
+                request.runtime_state_id, state.scope_id
+            ))
+            .into());
+        }
+        let states = state.iter().cloned().collect::<Vec<_>>();
+        let scope = Self::authority_or_unmanaged(&request.scope_id, scope_record.as_ref(), &states);
+        let current_version = state.as_ref().map(|state| state.version.clone());
+        if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: current_version
+                    .clone()
+                    .unwrap_or(RuntimeStateVersion::Absent),
+                status: RuntimeCheckpointCasStatus::GenerationRetired,
+            });
+        }
+        let epoch_matches = scope.conversation_epoch == request.conversation_epoch;
+        let can_bind_epoch = scope.revision == 0 && scope.conversation_epoch.is_none();
+        let can_bind_import = request.managed_import.as_ref().is_some_and(|import| {
+            scope.lifecycle == RuntimeScopeLifecycle::Active
+                && scope.conversation_epoch == Some(import.request.expected_epoch)
+        });
+        let can_reopen = scope.lifecycle == RuntimeScopeLifecycle::Tombstoned
+            && request.conversation_epoch.is_some()
+            && request.conversation_epoch > scope.conversation_epoch;
+        let fenced = match scope.lifecycle {
+            RuntimeScopeLifecycle::Active => !epoch_matches && !can_bind_epoch && !can_bind_import,
+            RuntimeScopeLifecycle::Retiring => true,
+            RuntimeScopeLifecycle::Tombstoned => !can_reopen,
+        };
+        if fenced {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                status: RuntimeCheckpointCasStatus::ScopeFenced,
+            });
+        }
+        if let Some(state) = state.as_ref()
+            && Self::is_direct_cas_replay(state, &request)?
+        {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: state.version.clone(),
+                status: RuntimeCheckpointCasStatus::AlreadyCurrent,
+            });
+        }
+        if scope.revision != request.expected_scope_revision
+            || !Self::state_matches_expected(
+                current_version.as_ref(),
+                &request.expected_state_version,
+            )
+        {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                status: RuntimeCheckpointCasStatus::RevisionConflict,
+            });
+        }
+        Self::validate_pending_transition(state.as_ref(), &request.checkpoint)?;
+        let state_revision = Self::next_revision(
+            current_version
+                .as_ref()
+                .map(Self::state_revision)
+                .unwrap_or(0),
+            &request.runtime_state_id,
+        )?;
+        let scope_revision = Self::next_revision(scope.revision, &request.scope_id)?;
+        let version = RuntimeStateVersion::Managed {
+            revision: state_revision,
+        };
+        let authority = RuntimeScopeAuthority {
+            scope_id: request.scope_id.clone(),
+            conversation_epoch: request.conversation_epoch,
+            revision: scope_revision,
+            lifecycle: RuntimeScopeLifecycle::Active,
+        };
+        Self::save_state_record_on_connection(
+            transaction,
+            &SqliteRuntimeStateRecord {
+                runtime_state_id: request.runtime_state_id.clone(),
+                scope_id: request.scope_id.clone(),
+                version: version.clone(),
+                conversation_epoch: request.conversation_epoch,
+                scope_revision,
+                scope_lifecycle: RuntimeScopeLifecycle::Active,
+                cas_expected_state_version: Some(request.expected_state_version),
+                cas_expected_scope_revision: request.expected_scope_revision,
+                transcript_ack_proof: None,
+                checkpoint: Some(request.checkpoint),
+            },
+        )?;
+        Self::save_scope_record_on_connection(
+            transaction,
+            &SqliteRuntimeScopeRecord {
+                authority: authority.clone(),
+                current_retirement: None,
+                completed_retirements: scope_record
+                    .take()
+                    .map(|record| record.completed_retirements)
+                    .unwrap_or_default(),
+            },
+        )?;
+        Ok(RuntimeCheckpointCasReceipt {
+            scope: authority,
+            runtime_state_id: request.runtime_state_id,
+            version,
+            status: RuntimeCheckpointCasStatus::Applied,
+        })
     }
 
-    fn collection_scope(value: &str) -> BlockingFileOperationScope {
-        BlockingFileOperationScope::Collection(echo_core::utils::fs::encode_utf8_path_identity(
-            value,
-        ))
+    fn acknowledge_transcript_projection_on_transaction(
+        transaction: &Transaction<'_>,
+        request: RuntimeTranscriptAckRequest,
+        joint_request_digest: Option<String>,
+    ) -> Result<RuntimeCheckpointCasReceipt> {
+        let mut scope_record =
+            Self::load_scope_record_on_connection(transaction, &request.scope_id)?;
+        let state = Self::load_state_record_on_connection(transaction, &request.runtime_state_id)?;
+        if let Some(state) = state.as_ref()
+            && state.scope_id != request.scope_id
+        {
+            return Err(RuntimeStateError::SerializationError(format!(
+                "runtime state {} belongs to scope {}, not {}",
+                request.runtime_state_id, state.scope_id, request.scope_id
+            ))
+            .into());
+        }
+        let states = state.iter().cloned().collect::<Vec<_>>();
+        let scope = Self::authority_or_unmanaged(&request.scope_id, scope_record.as_ref(), &states);
+        let current_version = state.as_ref().map(|state| state.version.clone());
+        if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                status: RuntimeCheckpointCasStatus::GenerationRetired,
+            });
+        }
+        if scope.lifecycle != RuntimeScopeLifecycle::Active
+            || scope.conversation_epoch != Some(request.conversation_epoch)
+        {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                status: RuntimeCheckpointCasStatus::ScopeFenced,
+            });
+        }
+        if let Some(state) = state.as_ref()
+            && state.cas_expected_state_version.as_ref() == Some(&request.expected_state_version)
+            && state.cas_expected_scope_revision == request.expected_scope_revision
+            && request.expected_scope_revision.checked_add(1) == Some(state.scope_revision)
+            && state.transcript_ack_proof.as_ref().is_some_and(|proof| {
+                proof.operation_id == request.projection_receipt.operation_id
+                    && proof.payload_digest == request.projection_receipt.payload_digest
+            })
+            && Self::checkpoint_is_current(state, &request.checkpoint)?
+        {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: state.version.clone(),
+                status: RuntimeCheckpointCasStatus::AlreadyCurrent,
+            });
+        }
+        if scope.revision != request.expected_scope_revision
+            || !Self::state_matches_expected(
+                current_version.as_ref(),
+                &request.expected_state_version,
+            )
+        {
+            return Ok(RuntimeCheckpointCasReceipt {
+                scope,
+                runtime_state_id: request.runtime_state_id,
+                version: current_version.unwrap_or(RuntimeStateVersion::Absent),
+                status: RuntimeCheckpointCasStatus::RevisionConflict,
+            });
+        }
+        let state = state.as_ref().ok_or_else(|| {
+            RuntimeStateError::NotFound(format!(
+                "runtime state {} is absent",
+                request.runtime_state_id
+            ))
+        })?;
+        Self::validate_transcript_ack(state, &request)?;
+        let state_revision = Self::next_revision(
+            current_version
+                .as_ref()
+                .map(Self::state_revision)
+                .unwrap_or(0),
+            &request.runtime_state_id,
+        )?;
+        let scope_revision = Self::next_revision(scope.revision, &request.scope_id)?;
+        let version = RuntimeStateVersion::Managed {
+            revision: state_revision,
+        };
+        let authority = RuntimeScopeAuthority {
+            scope_id: request.scope_id.clone(),
+            conversation_epoch: Some(request.conversation_epoch),
+            revision: scope_revision,
+            lifecycle: RuntimeScopeLifecycle::Active,
+        };
+        Self::save_state_record_on_connection(
+            transaction,
+            &SqliteRuntimeStateRecord {
+                runtime_state_id: request.runtime_state_id.clone(),
+                scope_id: request.scope_id.clone(),
+                version: version.clone(),
+                conversation_epoch: Some(request.conversation_epoch),
+                scope_revision,
+                scope_lifecycle: RuntimeScopeLifecycle::Active,
+                cas_expected_state_version: Some(request.expected_state_version),
+                cas_expected_scope_revision: request.expected_scope_revision,
+                transcript_ack_proof: Some(SqliteRuntimeTranscriptAckProof {
+                    operation_id: request.projection_receipt.operation_id,
+                    payload_digest: request.projection_receipt.payload_digest,
+                    joint_request_digest,
+                }),
+                checkpoint: Some(request.checkpoint),
+            },
+        )?;
+        Self::save_scope_record_on_connection(
+            transaction,
+            &SqliteRuntimeScopeRecord {
+                authority: authority.clone(),
+                current_retirement: None,
+                completed_retirements: scope_record
+                    .take()
+                    .map(|record| record.completed_retirements)
+                    .unwrap_or_default(),
+            },
+        )?;
+        Ok(RuntimeCheckpointCasReceipt {
+            scope: authority,
+            runtime_state_id: request.runtime_state_id,
+            version,
+            status: RuntimeCheckpointCasStatus::Applied,
+        })
+    }
+
+    fn run_blocking<'a, T, F>(&'a self, operation: F) -> BoxFuture<'a, Result<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        let database = self.database.clone();
+        let context = self.call_context;
+        Box::pin(async move {
+            database
+                .transaction(context, operation)
+                .await
+                .map_err(Self::map_database_error)
+        })
     }
 }
 
 impl RuntimeStateStore for SqliteRuntimeStateStore {
+    fn commit_transcript_checkpoint_with_context<'a>(
+        &'a self,
+        context: crate::memory::PersistenceCallContext,
+        conversation_store: &'a dyn crate::memory::ConversationStore,
+        request: &'a RuntimeCheckpointCasRequest,
+    ) -> BoxFuture<'a, Result<Option<super::RuntimeTranscriptCommitOutcome>>> {
+        use super::RuntimeTranscriptCommitOutcome;
+        use echo_state::memory::sqlite_conversation::SqliteConversationStore;
+        let participant = conversation_store
+            .transaction_participant()
+            .and_then(|value| value.downcast_ref::<SqliteConversationStore>());
+        if participant.is_none_or(|value| !self.database.same_owner(value.database())) {
+            return Box::pin(async { Ok(None) });
+        }
+        let request = request.clone();
+        let preflight = (|| -> Result<_> {
+            let _stage = super::PersistenceStage::new(context, "sqlite_joint.preflight");
+            Self::ensure_call_deadline(context, "joint transcript checkpoint")?;
+            let payload = Self::validate_checkpoint_cas_request(&request)?;
+            if request.managed_import.is_some() {
+                return Err(Self::managed_state_error(
+                    "joint append does not perform imports",
+                ));
+            }
+            let pending = payload
+                .pending_transcript_projection
+                .clone()
+                .ok_or_else(|| {
+                    Self::managed_state_error("joint commit requires prepared projection")
+                })?;
+            let expected_revision = match &request.expected_state_version {
+                RuntimeStateExpectedVersion::Absent
+                | RuntimeStateExpectedVersion::Unmanaged { .. } => Some(1),
+                RuntimeStateExpectedVersion::Managed { revision } => revision.checked_add(1),
+            };
+            if Some(pending.base_runtime_revision) != expected_revision {
+                return Err(Self::managed_state_error(
+                    "joint pending revision differs from original CAS",
+                ));
+            }
+            let mut settled = request.checkpoint.clone();
+            settled.payload.transcript_projection = Some(pending.cursor_after.clone());
+            settled.payload.pending_transcript_projection = None;
+            settled.restore_managed_runtime_payload()?;
+            Ok((pending, settled))
+        })();
+        let (pending, settled) = match preflight {
+            Ok(value) => value,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        let store = self.with_call_context(context);
+        Box::pin(async move {
+            store.run_blocking(move |transaction| {
+                let (joint_request_digest, prior, scope) = {
+                    let _stage = super::PersistenceStage::new(context, "sqlite_joint.current");
+                    let digest = Self::joint_request_digest(&request)?;
+                    let prior = Self::load_state_record_on_connection(transaction, &request.runtime_state_id)?;
+                    let scope = Self::load_scope_record_on_connection(transaction, &request.scope_id)?;
+                    (digest, prior, scope)
+                };
+                let prepared_scope = request.expected_scope_revision.checked_add(1);
+                let final_scope = prepared_scope.and_then(|revision| revision.checked_add(1));
+                let final_state = pending.base_runtime_revision.checked_add(1);
+                if let (Some(prior), Some(scope), Some(prepared_scope), Some(final_scope), Some(final_state)) =
+                    (prior.as_ref(), scope.as_ref(), prepared_scope, final_scope, final_state)
+                    && prior.scope_id == request.scope_id
+                    && prior.conversation_epoch == request.conversation_epoch
+                    && prior.scope_revision == final_scope
+                    && prior.version == (RuntimeStateVersion::Managed { revision: final_state })
+                    && prior.cas_expected_scope_revision == prepared_scope
+                    && prior.cas_expected_state_version == Some(RuntimeStateExpectedVersion::Managed { revision: pending.base_runtime_revision })
+                    && scope.authority.revision == final_scope
+                    && scope.authority.lifecycle == RuntimeScopeLifecycle::Active
+                    && scope.authority.conversation_epoch == request.conversation_epoch
+                    && prior.transcript_ack_proof.as_ref().is_some_and(|proof| {
+                        proof.operation_id == pending.batch.operation_id
+                            && proof.payload_digest == pending.batch.payload_digest
+                            && proof.joint_request_digest.as_deref() == Some(joint_request_digest.as_str())
+                    })
+                    && Self::checkpoint_is_current(prior, &settled)?
+                {
+                    let mut projection = SqliteConversationStore::lookup_transcript_projection_in_transaction(transaction, &pending.batch)?
+                        .ok_or_else(|| Self::managed_state_error("joint ACK proof lost its original transcript receipt"))?;
+                    if projection.operation_id != pending.batch.operation_id
+                        || projection.payload_digest != pending.batch.payload_digest
+                        || projection.authority.conversation_id != pending.batch.conversation_id
+                        || projection.authority.epoch != pending.batch.conversation_epoch
+                        || !matches!(projection.status, crate::memory::TranscriptProjectionApplyStatus::Applied | crate::memory::TranscriptProjectionApplyStatus::AlreadyApplied)
+                    { return Err(Self::managed_state_error("joint replay transcript witness is invalid")); }
+                    projection.status = crate::memory::TranscriptProjectionApplyStatus::AlreadyApplied;
+                    return Ok(RuntimeTranscriptCommitOutcome::Committed {
+                        runtime: RuntimeCheckpointCasReceipt {
+                            scope: scope.authority.clone(), runtime_state_id: request.runtime_state_id,
+                            version: prior.version.clone(), status: RuntimeCheckpointCasStatus::AlreadyCurrent,
+                        }, projection,
+                    });
+                }
+                transaction.execute_batch("SAVEPOINT echo_agent_joint_checkpoint")
+                    .map_err(|error| RuntimeStateError::Io(format!("begin joint checkpoint savepoint: {error}")))?;
+                let prepared = {
+                    let _stage = super::PersistenceStage::new(context, "sqlite_joint.cas");
+                    Self::compare_and_save_checkpoint_on_transaction(transaction, request)?
+                };
+                if !matches!(prepared.status, RuntimeCheckpointCasStatus::Applied | RuntimeCheckpointCasStatus::AlreadyCurrent) {
+                    transaction.execute_batch("ROLLBACK TO echo_agent_joint_checkpoint; RELEASE echo_agent_joint_checkpoint")
+                        .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+                    return Ok(RuntimeTranscriptCommitOutcome::RuntimeRejected(prepared));
+                }
+                let projection = {
+                    let _stage = super::PersistenceStage::new(context, "sqlite_joint.projection");
+                    SqliteConversationStore::apply_transcript_projection_in_transaction(
+                        transaction, pending.batch.clone(), Some(context),
+                    )?
+                };
+                if !matches!(projection.status, crate::memory::TranscriptProjectionApplyStatus::Applied | crate::memory::TranscriptProjectionApplyStatus::AlreadyApplied) {
+                    transaction.execute_batch("ROLLBACK TO echo_agent_joint_checkpoint; RELEASE echo_agent_joint_checkpoint")
+                        .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+                    return Ok(RuntimeTranscriptCommitOutcome::ProjectionRejected(projection));
+                }
+                let runtime = {
+                    let _stage = super::PersistenceStage::new(context, "sqlite_joint.ack");
+                    let ack = RuntimeTranscriptAckRequest {
+                        scope_id: pending.batch.conversation_id.clone(), runtime_state_id: pending.batch.generation_id.clone(),
+                        conversation_epoch: pending.batch.conversation_epoch,
+                        expected_scope_revision: prepared.scope.revision,
+                        expected_state_version: RuntimeStateExpectedVersion::Managed { revision: pending.base_runtime_revision },
+                        projection_receipt: projection.clone(), checkpoint: settled,
+                    };
+                    ack.validate()?;
+                    Self::acknowledge_transcript_projection_on_transaction(transaction, ack, Some(joint_request_digest))?
+                };
+                if !matches!(runtime.status, RuntimeCheckpointCasStatus::Applied | RuntimeCheckpointCasStatus::AlreadyCurrent) {
+                    return Err(Self::managed_state_error("joint ACK changed authority inside its transaction"));
+                }
+                transaction.execute_batch("RELEASE echo_agent_joint_checkpoint")
+                    .map_err(|error| RuntimeStateError::Io(format!("release joint checkpoint savepoint: {error}")))?;
+                Ok(RuntimeTranscriptCommitOutcome::Committed { runtime, projection })
+            }).await.map(Some)
+        })
+    }
+
     fn runtime_state_capability(&self) -> RuntimeStateCapability {
         RuntimeStateCapability::RevisionedV1
     }
@@ -1348,6 +2008,37 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         Box::pin(async move { store.load_runtime_state(&scope_id, &runtime_state_id).await })
     }
 
+    fn load_retired_runtime_epoch_with_context<'a>(
+        &'a self,
+        context: crate::memory::PersistenceCallContext,
+        scope_id: &'a str,
+        runtime_state_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<u64>>> {
+        if let Err(error) = Self::ensure_call_deadline(context, "retired runtime epoch load") {
+            return Box::pin(async move { Err(error) });
+        }
+        let store = self.with_call_context(context);
+        let scope_id = scope_id.to_string();
+        let runtime_state_id = runtime_state_id.to_string();
+        Box::pin(async move {
+            store
+                .run_read(move |transaction| {
+                    let state =
+                        Self::load_state_record_on_connection(transaction, &runtime_state_id)?
+                            .ok_or_else(|| RuntimeStateError::NotFound(runtime_state_id.clone()))?;
+                    if state.scope_id != scope_id
+                        || !matches!(state.version, RuntimeStateVersion::Retired { .. })
+                    {
+                        return Err(Self::managed_state_error(format!(
+                            "runtime state {runtime_state_id} is not retired in scope {scope_id}"
+                        )));
+                    }
+                    Ok(state.conversation_epoch)
+                })
+                .await
+        })
+    }
+
     fn load_scope_authority_with_context<'a>(
         &'a self,
         context: crate::memory::PersistenceCallContext,
@@ -1359,6 +2050,35 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         let store = self.with_call_context(context);
         let scope_id = scope_id.to_string();
         Box::pin(async move { store.load_scope_authority(&scope_id).await })
+    }
+
+    fn load_completed_scope_retirement<'a>(
+        &'a self,
+        context: crate::memory::PersistenceCallContext,
+        scope_id: &'a str,
+        deleted_epoch: u64,
+    ) -> BoxFuture<'a, Result<Option<ScopeRetirementReceipt>>> {
+        if let Err(error) =
+            Self::ensure_call_deadline(context, "completed runtime scope retirement load")
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        let store = self.with_call_context(context);
+        let scope_id = scope_id.to_string();
+        Box::pin(async move {
+            let delete =
+                crate::memory::ManagedConversationDelete::prepare(&scope_id, deleted_epoch)?;
+            store
+                .run_read(move |transaction| {
+                    let Some(record) =
+                        Self::load_scope_record_on_connection(transaction, &scope_id)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Self::completed_retirement(&record, &delete.operation_id))
+                })
+                .await
+        })
     }
 
     fn compare_and_save_checkpoint_with_context<'a>(
@@ -1445,13 +2165,9 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
     ) -> BoxFuture<'a, Result<Option<ManagedRuntimeStateSnapshot>>> {
         let scope_id = scope_id.to_string();
         let runtime_state_id = runtime_state_id.to_string();
-        self.run_blocking(Self::entity_scope(&runtime_state_id), move |store| {
-            let mut conn = store.open_conn()?;
-            store.ensure_active_deadline("SQLite runtime-state load before transaction")?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            store.ensure_active_deadline("SQLite runtime-state load after transaction lock")?;
+        self.run_read(move |transaction| {
             let Some(state) =
-                Self::load_state_record_on_connection(&transaction, &runtime_state_id)?
+                Self::load_state_record_on_connection(transaction, &runtime_state_id)?
             else {
                 return Ok(None);
             };
@@ -1462,7 +2178,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 ))
                 .into());
             }
-            let scope_record = Self::load_scope_record_on_connection(&transaction, &scope_id)?;
+            let scope_record = Self::load_scope_record_on_connection(transaction, &scope_id)?;
             let scope = Self::authority_or_unmanaged(
                 &scope_id,
                 scope_record.as_ref(),
@@ -1474,9 +2190,6 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 version: state.version,
                 checkpoint: state.checkpoint,
             };
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to commit runtime-state load: {error}"))
-            })?;
             Ok(Some(snapshot))
         })
     }
@@ -1486,22 +2199,15 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         scope_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<RuntimeScopeAuthority>>> {
         let scope_id = scope_id.to_string();
-        self.run_blocking(Self::collection_scope(&scope_id), move |store| {
-            let mut conn = store.open_conn()?;
-            store.ensure_active_deadline("SQLite runtime scope load before transaction")?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            store.ensure_active_deadline("SQLite runtime scope load after transaction lock")?;
+        self.run_read(move |transaction| {
             let authority = if let Some(record) =
-                Self::load_scope_record_on_connection(&transaction, &scope_id)?
+                Self::load_scope_record_on_connection(transaction, &scope_id)?
             {
                 Some(record.authority)
             } else {
-                let states = Self::scope_state_records_on_connection(&transaction, &scope_id)?;
+                let states = Self::scope_state_records_on_connection(transaction, &scope_id)?;
                 (!states.is_empty()).then(|| Self::authority_or_unmanaged(&scope_id, None, &states))
             };
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to commit runtime scope load: {error}"))
-            })?;
             Ok(authority)
         })
     }
@@ -1513,138 +2219,8 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         if let Err(error) = Self::validate_checkpoint_cas_request(&request) {
             return Box::pin(async move { Err(error) });
         }
-        self.run_blocking(Self::collection_scope(&request.scope_id), move |store| {
-            let mut conn = store.open_conn()?;
-            store.ensure_active_deadline("SQLite runtime checkpoint CAS before transaction")?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            store.ensure_active_deadline("SQLite runtime checkpoint CAS after transaction lock")?;
-            let mut scope_record =
-                Self::load_scope_record_on_connection(&transaction, &request.scope_id)?;
-            let state =
-                Self::load_state_record_on_connection(&transaction, &request.runtime_state_id)?;
-            if let Some(state) = state.as_ref()
-                && state.scope_id != request.scope_id
-            {
-                return Err(RuntimeStateError::SerializationError(format!(
-                    "runtime state {} already belongs to scope {}",
-                    request.runtime_state_id, state.scope_id
-                ))
-                .into());
-            }
-            let states = state.iter().cloned().collect::<Vec<_>>();
-            let scope =
-                Self::authority_or_unmanaged(&request.scope_id, scope_record.as_ref(), &states);
-            let current_version = state.as_ref().map(|state| state.version.clone());
-            if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: current_version
-                        .clone()
-                        .unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::GenerationRetired,
-                });
-            }
-            let epoch_matches = scope.conversation_epoch == request.conversation_epoch;
-            let can_bind_epoch = scope.revision == 0 && scope.conversation_epoch.is_none();
-            let can_bind_import = request.managed_import.as_ref().is_some_and(|import| {
-                scope.lifecycle == RuntimeScopeLifecycle::Active
-                    && scope.conversation_epoch == Some(import.request.expected_epoch)
-            });
-            let can_reopen = scope.lifecycle == RuntimeScopeLifecycle::Tombstoned
-                && request.conversation_epoch.is_some()
-                && request.conversation_epoch > scope.conversation_epoch;
-            let fenced = match scope.lifecycle {
-                RuntimeScopeLifecycle::Active => {
-                    !epoch_matches && !can_bind_epoch && !can_bind_import
-                }
-                RuntimeScopeLifecycle::Retiring => true,
-                RuntimeScopeLifecycle::Tombstoned => !can_reopen,
-            };
-            if fenced {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::ScopeFenced,
-                });
-            }
-            if let Some(state) = state.as_ref()
-                && Self::is_direct_cas_replay(state, &request)?
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: state.version.clone(),
-                    status: RuntimeCheckpointCasStatus::AlreadyCurrent,
-                });
-            }
-            if scope.revision != request.expected_scope_revision
-                || !Self::state_matches_expected(
-                    current_version.as_ref(),
-                    &request.expected_state_version,
-                )
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::RevisionConflict,
-                });
-            }
-            Self::validate_pending_transition(state.as_ref(), &request.checkpoint)?;
-            let state_revision = Self::next_revision(
-                current_version
-                    .as_ref()
-                    .map(Self::state_revision)
-                    .unwrap_or(0),
-                &request.runtime_state_id,
-            )?;
-            let scope_revision = Self::next_revision(scope.revision, &request.scope_id)?;
-            let version = RuntimeStateVersion::Managed {
-                revision: state_revision,
-            };
-            let authority = RuntimeScopeAuthority {
-                scope_id: request.scope_id.clone(),
-                conversation_epoch: request.conversation_epoch,
-                revision: scope_revision,
-                lifecycle: RuntimeScopeLifecycle::Active,
-            };
-            Self::save_state_record_on_connection(
-                &transaction,
-                &SqliteRuntimeStateRecord {
-                    runtime_state_id: request.runtime_state_id.clone(),
-                    scope_id: request.scope_id.clone(),
-                    version: version.clone(),
-                    conversation_epoch: request.conversation_epoch,
-                    scope_revision,
-                    scope_lifecycle: RuntimeScopeLifecycle::Active,
-                    cas_expected_state_version: Some(request.expected_state_version),
-                    cas_expected_scope_revision: request.expected_scope_revision,
-                    transcript_ack_proof: None,
-                    checkpoint: Some(request.checkpoint),
-                },
-            )?;
-            Self::save_scope_record_on_connection(
-                &transaction,
-                &SqliteRuntimeScopeRecord {
-                    authority: authority.clone(),
-                    current_retirement: None,
-                    completed_retirements: scope_record
-                        .take()
-                        .map(|record| record.completed_retirements)
-                        .unwrap_or_default(),
-                },
-            )?;
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to commit runtime checkpoint CAS: {error}"))
-            })?;
-            Ok(RuntimeCheckpointCasReceipt {
-                scope: authority,
-                runtime_state_id: request.runtime_state_id,
-                version,
-                status: RuntimeCheckpointCasStatus::Applied,
-            })
+        self.run_blocking(move |transaction| {
+            Self::compare_and_save_checkpoint_on_transaction(transaction, request)
         })
     }
 
@@ -1655,146 +2231,8 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         if let Err(error) = request.validate() {
             return Box::pin(async move { Err(error) });
         }
-        self.run_blocking(Self::collection_scope(&request.scope_id), move |store| {
-            let mut conn = store.open_conn()?;
-            store.ensure_active_deadline(
-                "SQLite runtime transcript acknowledgement before transaction",
-            )?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            store.ensure_active_deadline(
-                "SQLite runtime transcript acknowledgement after transaction lock",
-            )?;
-            let mut scope_record =
-                Self::load_scope_record_on_connection(&transaction, &request.scope_id)?;
-            let state =
-                Self::load_state_record_on_connection(&transaction, &request.runtime_state_id)?;
-            if let Some(state) = state.as_ref()
-                && state.scope_id != request.scope_id
-            {
-                return Err(RuntimeStateError::SerializationError(format!(
-                    "runtime state {} belongs to scope {}, not {}",
-                    request.runtime_state_id, state.scope_id, request.scope_id
-                ))
-                .into());
-            }
-            let states = state.iter().cloned().collect::<Vec<_>>();
-            let scope =
-                Self::authority_or_unmanaged(&request.scope_id, scope_record.as_ref(), &states);
-            let current_version = state.as_ref().map(|state| state.version.clone());
-            if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::GenerationRetired,
-                });
-            }
-            if scope.lifecycle != RuntimeScopeLifecycle::Active
-                || scope.conversation_epoch != Some(request.conversation_epoch)
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::ScopeFenced,
-                });
-            }
-            if let Some(state) = state.as_ref()
-                && state.cas_expected_state_version.as_ref()
-                    == Some(&request.expected_state_version)
-                && state.cas_expected_scope_revision == request.expected_scope_revision
-                && request.expected_scope_revision.checked_add(1) == Some(state.scope_revision)
-                && state.transcript_ack_proof.as_ref()
-                    == Some(&SqliteRuntimeTranscriptAckProof {
-                        operation_id: request.projection_receipt.operation_id.clone(),
-                        payload_digest: request.projection_receipt.payload_digest.clone(),
-                    })
-                && Self::checkpoint_is_current(state, &request.checkpoint)?
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: state.version.clone(),
-                    status: RuntimeCheckpointCasStatus::AlreadyCurrent,
-                });
-            }
-            if scope.revision != request.expected_scope_revision
-                || !Self::state_matches_expected(
-                    current_version.as_ref(),
-                    &request.expected_state_version,
-                )
-            {
-                return Ok(RuntimeCheckpointCasReceipt {
-                    scope,
-                    runtime_state_id: request.runtime_state_id,
-                    version: current_version.unwrap_or(RuntimeStateVersion::Absent),
-                    status: RuntimeCheckpointCasStatus::RevisionConflict,
-                });
-            }
-            let state = state.as_ref().ok_or_else(|| {
-                RuntimeStateError::NotFound(format!(
-                    "runtime state {} is absent",
-                    request.runtime_state_id
-                ))
-            })?;
-            Self::validate_transcript_ack(state, &request)?;
-            let state_revision = Self::next_revision(
-                current_version
-                    .as_ref()
-                    .map(Self::state_revision)
-                    .unwrap_or(0),
-                &request.runtime_state_id,
-            )?;
-            let scope_revision = Self::next_revision(scope.revision, &request.scope_id)?;
-            let version = RuntimeStateVersion::Managed {
-                revision: state_revision,
-            };
-            let authority = RuntimeScopeAuthority {
-                scope_id: request.scope_id.clone(),
-                conversation_epoch: Some(request.conversation_epoch),
-                revision: scope_revision,
-                lifecycle: RuntimeScopeLifecycle::Active,
-            };
-            Self::save_state_record_on_connection(
-                &transaction,
-                &SqliteRuntimeStateRecord {
-                    runtime_state_id: request.runtime_state_id.clone(),
-                    scope_id: request.scope_id.clone(),
-                    version: version.clone(),
-                    conversation_epoch: Some(request.conversation_epoch),
-                    scope_revision,
-                    scope_lifecycle: RuntimeScopeLifecycle::Active,
-                    cas_expected_state_version: Some(request.expected_state_version),
-                    cas_expected_scope_revision: request.expected_scope_revision,
-                    transcript_ack_proof: Some(SqliteRuntimeTranscriptAckProof {
-                        operation_id: request.projection_receipt.operation_id,
-                        payload_digest: request.projection_receipt.payload_digest,
-                    }),
-                    checkpoint: Some(request.checkpoint),
-                },
-            )?;
-            Self::save_scope_record_on_connection(
-                &transaction,
-                &SqliteRuntimeScopeRecord {
-                    authority: authority.clone(),
-                    current_retirement: None,
-                    completed_retirements: scope_record
-                        .take()
-                        .map(|record| record.completed_retirements)
-                        .unwrap_or_default(),
-                },
-            )?;
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!(
-                    "failed to commit runtime transcript acknowledgement: {error}"
-                ))
-            })?;
-            Ok(RuntimeCheckpointCasReceipt {
-                scope: authority,
-                runtime_state_id: request.runtime_state_id,
-                version,
-                status: RuntimeCheckpointCasStatus::Applied,
-            })
+        self.run_blocking(move |transaction| {
+            Self::acknowledge_transcript_projection_on_transaction(transaction, request, None)
         })
     }
 
@@ -1805,19 +2243,11 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         if let Err(error) = request.validate() {
             return Box::pin(async move { Err(error) });
         }
-        self.run_blocking(Self::collection_scope(&request.scope_id), move |store| {
-            let mut conn = store.open_conn()?;
-            store.ensure_active_deadline(
-                "SQLite runtime generation retirement before transaction",
-            )?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            store.ensure_active_deadline(
-                "SQLite runtime generation retirement after transaction lock",
-            )?;
+        self.run_blocking(move |transaction| {
             let mut scope_record =
-                Self::load_scope_record_on_connection(&transaction, &request.scope_id)?;
+                Self::load_scope_record_on_connection(transaction, &request.scope_id)?;
             let state =
-                Self::load_state_record_on_connection(&transaction, &request.runtime_state_id)?;
+                Self::load_state_record_on_connection(transaction, &request.runtime_state_id)?;
             if let Some(state) = state.as_ref()
                 && state.scope_id != request.scope_id
             {
@@ -1892,7 +2322,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 operation_id: request.operation_id,
             };
             Self::save_state_record_on_connection(
-                &transaction,
+                transaction,
                 &SqliteRuntimeStateRecord {
                     runtime_state_id: request.runtime_state_id.clone(),
                     scope_id: request.scope_id.clone(),
@@ -1912,10 +2342,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 completed_retirements: Vec::new(),
             });
             record.authority.revision = scope_revision;
-            Self::save_scope_record_on_connection(&transaction, &record)?;
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to commit runtime retirement: {error}"))
-            })?;
+            Self::save_scope_record_on_connection(transaction, &record)?;
             Ok(RuntimeGenerationRetireReceipt {
                 scope: record.authority,
                 runtime_state_id: request.runtime_state_id,
@@ -1932,13 +2359,8 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         if let Err(error) = request.validate() {
             return Box::pin(async move { Err(error) });
         }
-        self.run_blocking(Self::collection_scope(&request.scope_id), move |store| {
-            let mut conn = store.open_conn()?;
-            store.ensure_active_deadline("SQLite scope retirement begin before transaction")?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            store.ensure_active_deadline("SQLite scope retirement begin after transaction lock")?;
-            let mut record =
-                Self::load_scope_record_on_connection(&transaction, &request.scope_id)?;
+        self.run_blocking(move |transaction| {
+            let mut record = Self::load_scope_record_on_connection(transaction, &request.scope_id)?;
             if let Some(record) = record.as_ref() {
                 if let Some(mut receipt) =
                     Self::completed_retirement(record, &request.delete_operation_id)
@@ -1969,10 +2391,45 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                     ));
                 }
             }
-            let states = Self::scope_state_records_on_connection(&transaction, &request.scope_id)?;
+            let states = Self::scope_state_records_on_connection(transaction, &request.scope_id)?;
             let authority =
                 Self::authority_or_unmanaged(&request.scope_id, record.as_ref(), &states);
-            if authority.conversation_epoch.is_some()
+            // Explicit recreation can advance the transcript without opening
+            // a checkpoint window. Check that exact live epoch in this
+            // transaction before retiring an already empty scope again.
+            let recreated_without_checkpoint = authority.lifecycle
+                == RuntimeScopeLifecycle::Tombstoned
+                && authority
+                    .conversation_epoch
+                    .is_some_and(|old| old < request.expected_conversation_epoch)
+                && states.iter().all(|state| {
+                    matches!(state.version, RuntimeStateVersion::Retired { .. })
+                        && state.checkpoint.is_none()
+                })
+                && transaction
+                    .query_row(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM echo_agent_conversation_projection
+                            WHERE conversation_id = ?1 AND epoch = ?2 AND lifecycle = 'live'
+                        )",
+                        params![
+                            request.scope_id,
+                            i64::try_from(request.expected_conversation_epoch).map_err(|_| {
+                                RuntimeStateError::SerializationError(
+                                    "recreated conversation epoch exceeds SQLite integer range"
+                                        .into(),
+                                )
+                            })?
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|error| {
+                        RuntimeStateError::Io(format!(
+                            "failed to verify recreated conversation for retirement: {error}"
+                        ))
+                    })?;
+            if !recreated_without_checkpoint
+                && authority.conversation_epoch.is_some()
                 && authority.conversation_epoch != Some(request.expected_conversation_epoch)
             {
                 return Ok(Self::retirement_receipt(
@@ -1987,7 +2444,8 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                     ScopeRetirementStatus::EpochConflict,
                 ));
             }
-            if authority.lifecycle != RuntimeScopeLifecycle::Active {
+            if !recreated_without_checkpoint && authority.lifecycle != RuntimeScopeLifecycle::Active
+            {
                 let status = if authority.lifecycle == RuntimeScopeLifecycle::Retiring {
                     ScopeRetirementStatus::IdentityConflict
                 } else {
@@ -2051,10 +2509,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                     .map(|record| record.completed_retirements)
                     .unwrap_or_default(),
             };
-            Self::save_scope_record_on_connection(&transaction, &record)?;
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to begin scope retirement: {error}"))
-            })?;
+            Self::save_scope_record_on_connection(transaction, &record)?;
             Ok(Self::retirement_receipt(
                 authority,
                 manifest,
@@ -2072,12 +2527,8 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
     ) -> BoxFuture<'a, Result<ScopeRetirementReceipt>> {
         let scope_id = scope_id.to_string();
         let delete_operation_id = delete_operation_id.to_string();
-        self.run_blocking(Self::collection_scope(&scope_id), move |store| {
-            let mut conn = store.open_conn()?;
-            store.ensure_active_deadline("SQLite scope retirement advance before transaction")?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            store.ensure_active_deadline("SQLite scope retirement advance after transaction lock")?;
-            let mut record = Self::load_scope_record_on_connection(&transaction, &scope_id)?
+        self.run_blocking(move |transaction| {
+            let mut record = Self::load_scope_record_on_connection(transaction, &scope_id)?
                 .ok_or_else(|| {
                     RuntimeStateError::NotFound(format!("runtime scope {scope_id} is absent"))
                 })?;
@@ -2144,12 +2595,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                     record.authority.revision =
                         Self::next_revision(record.authority.revision, &scope_id)?;
                     record.current_retirement = Some(manifest.clone());
-                    Self::save_scope_record_on_connection(&transaction, &record)?;
-                    transaction.commit().map_err(|error| {
-                        RuntimeStateError::Io(format!(
-                            "failed to update scope-retirement retention floor: {error}"
-                        ))
-                    })?;
+                    Self::save_scope_record_on_connection(transaction, &record)?;
                 }
                 return Ok(Self::retirement_receipt(
                     record.authority,
@@ -2238,7 +2684,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                         ));
                     }
                     let state = Self::load_state_record_on_connection(
-                        &transaction,
+                        transaction,
                         &runtime_state_id,
                     )?
                     .ok_or_else(|| {
@@ -2291,7 +2737,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             let revision = Self::next_revision(record.authority.revision, &scope_id)?;
             if let Some(mut state) = changed_state {
                 state.scope_revision = revision;
-                Self::save_state_record_on_connection(&transaction, &state)?;
+                Self::save_state_record_on_connection(transaction, &state)?;
             }
             record.authority.revision = revision;
             if can_complete {
@@ -2303,19 +2749,11 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 );
                 record.completed_retirements.push(completed.clone());
                 record.current_retirement = None;
-                Self::save_scope_record_on_connection(&transaction, &record)?;
-                transaction.commit().map_err(|error| {
-                    RuntimeStateError::Io(format!(
-                        "failed to complete scope retirement: {error}"
-                    ))
-                })?;
+                Self::save_scope_record_on_connection(transaction, &record)?;
                 return Ok(completed);
             }
             record.current_retirement = Some(manifest.clone());
-            Self::save_scope_record_on_connection(&transaction, &record)?;
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to continue scope retirement: {error}"))
-            })?;
+            Self::save_scope_record_on_connection(transaction, &record)?;
             Ok(Self::retirement_receipt(
                 record.authority,
                 manifest,
@@ -2329,10 +2767,10 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         conversation_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<AgentCheckpoint>>> {
         let conversation_id = conversation_id.to_string();
-        self.run_blocking(Self::entity_scope(&conversation_id), move |store| {
-            let conn = store.open_conn()?;
+        self.run_read(move |transaction| {
+            let conn = transaction;
             Ok(
-                Self::load_state_record_on_connection(&conn, &conversation_id)?
+                Self::load_state_record_on_connection(conn, &conversation_id)?
                     .and_then(|record| record.checkpoint),
             )
         })
@@ -2352,52 +2790,46 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         }
         let scope_id = scope_id.to_string();
         let checkpoint = checkpoint.clone();
-        self.run_blocking(
-            Self::entity_scope(&checkpoint.conversation_id),
-            move |store| {
-                let mut conn = store.open_conn()?;
-                let transaction = Self::immediate_transaction(&mut conn)?;
-                if Self::load_scope_record_on_connection(&transaction, &scope_id)?.is_some()
-                    || Self::load_state_record_on_connection(
-                        &transaction,
-                        &checkpoint.conversation_id,
-                    )?
+        self.run_blocking(move |transaction| {
+            if Self::load_scope_record_on_connection(transaction, &scope_id)?.is_some()
+                || Self::load_state_record_on_connection(transaction, &checkpoint.conversation_id)?
                     .is_some_and(|state| {
                         !matches!(state.version, RuntimeStateVersion::Unmanaged { .. })
                     })
-                {
-                    return Err(Self::managed_state_error(format!(
-                        "runtime state {} is revision managed",
-                        checkpoint.conversation_id
-                    )));
-                }
-                transaction
-                .execute(
-                    "INSERT INTO runtime_state_scopes (scope_id, runtime_state_id) VALUES (?1, ?2)
-                     ON CONFLICT(scope_id, runtime_state_id) DO NOTHING",
-                    params![&scope_id, &checkpoint.conversation_id],
-                )
-                .map_err(|error| {
-                    RuntimeStateError::Io(format!("failed to bind checkpoint scope: {error}"))
-                })?;
-                Self::save_checkpoint_on_connection(&transaction, &checkpoint)?;
-                transaction.commit().map_err(|error| {
-                    RuntimeStateError::Io(format!(
-                        "failed to commit checkpoint transaction: {error}"
-                    ))
-                })?;
-                Ok(())
-            },
-        )
+            {
+                return Err(Self::managed_state_error(format!(
+                    "runtime state {} is revision managed",
+                    checkpoint.conversation_id
+                )));
+            }
+            Self::save_state_record_on_connection(
+                transaction,
+                &SqliteRuntimeStateRecord {
+                    runtime_state_id: checkpoint.conversation_id.clone(),
+                    scope_id,
+                    version: RuntimeStateVersion::Unmanaged {
+                        digest: Self::checkpoint_digest(&checkpoint)?,
+                    },
+                    conversation_epoch: None,
+                    scope_revision: 0,
+                    scope_lifecycle: RuntimeScopeLifecycle::Active,
+                    cas_expected_state_version: None,
+                    cas_expected_scope_revision: 0,
+                    transcript_ack_proof: None,
+                    checkpoint: Some(checkpoint),
+                },
+            )?;
+            Ok(())
+        })
     }
 
     fn runtime_state_ids<'a>(&'a self, scope_id: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         let scope_id = scope_id.to_string();
-        self.run_blocking(Self::collection_scope(&scope_id), move |store| {
-            let conn = store.open_conn()?;
+        self.run_read(move |transaction| {
+            let conn = transaction;
             let mut statement = conn
                 .prepare(
-                    "SELECT runtime_state_id FROM runtime_state_scopes WHERE scope_id = ?1 ORDER BY runtime_state_id",
+                    "SELECT runtime_state_id FROM echo_agent_runtime_state_scopes WHERE scope_id = ?1 ORDER BY runtime_state_id",
                 )
                 .map_err(|error| {
                     RuntimeStateError::Io(format!("failed to prepare scope query: {error}"))
@@ -2424,11 +2856,10 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
     ) -> BoxFuture<'a, Result<RuntimeStateClearReceipt>> {
         let scope_id = scope_id.to_string();
         let runtime_state_id = runtime_state_id.to_string();
-        self.run_blocking(Self::entity_scope(&runtime_state_id), move |store| {
-            let mut conn = store.open_conn()?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            if Self::load_scope_record_on_connection(&transaction, &scope_id)?.is_some()
-                || Self::load_state_record_on_connection(&transaction, &runtime_state_id)?
+        self.run_blocking(move |transaction| {
+
+            if Self::load_scope_record_on_connection(transaction, &scope_id)?.is_some()
+                || Self::load_state_record_on_connection(transaction, &runtime_state_id)?
                     .is_some_and(|state| {
                         !matches!(state.version, RuntimeStateVersion::Unmanaged { .. })
                     })
@@ -2439,7 +2870,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             }
             let owner = transaction
                 .query_row(
-                    "SELECT scope_id FROM runtime_state_scopes WHERE runtime_state_id = ?1",
+                    "SELECT scope_id FROM echo_agent_runtime_state_scopes WHERE runtime_state_id = ?1",
                     params![&runtime_state_id],
                     |row| row.get::<_, String>(0),
                 )
@@ -2462,11 +2893,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             let indexed = owner.as_deref() == Some(scope_id.as_str());
             let legacy = owner.is_none() && scope_id == runtime_state_id;
             let checkpoint_removed = if indexed || legacy {
-                transaction
-                    .execute(
-                        "DELETE FROM agent_checkpoints WHERE conversation_id = ?1",
-                        params![&runtime_state_id],
-                    )
+                Self::delete_checkpoint_on_connection(transaction, &runtime_state_id)
                     .map_err(|error| {
                         RuntimeStateError::Io(format!("failed to delete checkpoint: {error}"))
                     })?
@@ -2477,16 +2904,13 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             if indexed {
                 transaction
                     .execute(
-                        "DELETE FROM runtime_state_scopes WHERE scope_id = ?1 AND runtime_state_id = ?2",
+                        "DELETE FROM echo_agent_runtime_state_scopes WHERE scope_id = ?1 AND runtime_state_id = ?2",
                         params![&scope_id, &runtime_state_id],
                     )
                     .map_err(|error| {
                         RuntimeStateError::Io(format!("failed to delete scope binding: {error}"))
                     })?;
             }
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to commit runtime clear: {error}"))
-            })?;
             Ok(RuntimeStateClearReceipt {
                 scope_id,
                 runtime_state_id,
@@ -2500,15 +2924,14 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         scope_id: &'a str,
     ) -> BoxFuture<'a, Result<RuntimeStateScopeClearReceipt>> {
         let scope_id = scope_id.to_string();
-        self.run_blocking(Self::collection_scope(&scope_id), move |store| {
-            let mut conn = store.open_conn()?;
-            let transaction = Self::immediate_transaction(&mut conn)?;
-            if Self::load_scope_record_on_connection(&transaction, &scope_id)?.is_some() {
+        self.run_blocking(move |transaction| {
+
+            if Self::load_scope_record_on_connection(transaction, &scope_id)?.is_some() {
                 return Err(Self::managed_state_error(format!(
                     "runtime scope {scope_id} is revision managed"
                 )));
             }
-            if Self::scope_state_records_on_connection(&transaction, &scope_id)?
+            if Self::scope_state_records_on_connection(transaction, &scope_id)?
                 .iter()
                 .any(|state| !matches!(state.version, RuntimeStateVersion::Unmanaged { .. }))
             {
@@ -2519,7 +2942,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             let mut runtime_state_ids = {
                 let mut statement = transaction
                     .prepare(
-                        "SELECT runtime_state_id FROM runtime_state_scopes WHERE scope_id = ?1 ORDER BY runtime_state_id",
+                        "SELECT runtime_state_id FROM echo_agent_runtime_state_scopes WHERE scope_id = ?1 ORDER BY runtime_state_id",
                     )
                     .map_err(|error| {
                         RuntimeStateError::Io(format!("failed to prepare scope clear: {error}"))
@@ -2539,7 +2962,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             };
             let legacy_owner = transaction
                 .query_row(
-                    "SELECT scope_id FROM runtime_state_scopes WHERE runtime_state_id = ?1",
+                    "SELECT scope_id FROM echo_agent_runtime_state_scopes WHERE runtime_state_id = ?1",
                     params![&scope_id],
                     |row| row.get::<_, String>(0),
                 )
@@ -2557,7 +2980,7 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             let legacy_exists = legacy_owner.is_none()
                 && transaction
                 .query_row(
-                    "SELECT 1 FROM agent_checkpoints WHERE conversation_id = ?1",
+                    "SELECT 1 FROM echo_agent_agent_checkpoints WHERE conversation_id = ?1",
                     params![&scope_id],
                     |_row| Ok(()),
                 )
@@ -2578,26 +3001,19 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 runtime_state_ids.sort();
             }
             for runtime_state_id in &runtime_state_ids {
-                transaction
-                    .execute(
-                        "DELETE FROM agent_checkpoints WHERE conversation_id = ?1",
-                        params![runtime_state_id],
-                    )
+                Self::delete_checkpoint_on_connection(transaction, runtime_state_id)
                     .map_err(|error| {
                         RuntimeStateError::Io(format!("failed to delete scope checkpoint: {error}"))
                     })?;
             }
             transaction
                 .execute(
-                    "DELETE FROM runtime_state_scopes WHERE scope_id = ?1",
+                    "DELETE FROM echo_agent_runtime_state_scopes WHERE scope_id = ?1",
                     params![&scope_id],
                 )
                 .map_err(|error| {
                     RuntimeStateError::Io(format!("failed to delete runtime scope: {error}"))
                 })?;
-            transaction.commit().map_err(|error| {
-                RuntimeStateError::Io(format!("failed to commit scope clear: {error}"))
-            })?;
             Ok(RuntimeStateScopeClearReceipt {
                 scope_id,
                 runtime_state_ids,
@@ -2620,10 +3036,1224 @@ mod tests {
     use chrono::Utc;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn runtime_readers_keep_wal_snapshot_while_another_writer_is_active() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SqliteRuntimeStateStore::new(root.path().join("state.sqlite"))?;
+        store
+            .save_checkpoint_for_scope("read-scope", &checkpoint("read-runtime", "committed")?)
+            .await?;
+        let writer = store.open_conn()?;
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| RuntimeStateError::Io(e.to_string()))?;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let mut readers = Vec::new();
+        for kind in 0..4 {
+            let store = store.clone();
+            let sender = sender.clone();
+            readers.push(tokio::spawn(async move {
+                let result = match kind {
+                    0 => store
+                        .get_checkpoint("read-runtime")
+                        .await
+                        .map(|value| value.is_some()),
+                    1 => store
+                        .runtime_state_ids("read-scope")
+                        .await
+                        .map(|value| value == ["read-runtime"]),
+                    2 => store
+                        .load_runtime_state("read-scope", "read-runtime")
+                        .await
+                        .map(|value| value.is_some()),
+                    _ => store
+                        .load_scope_authority("read-scope")
+                        .await
+                        .map(|value| value.is_some()),
+                }
+                .map_err(|error| error.to_string());
+                sender
+                    .send(result)
+                    .await
+                    .map_err(|e| RuntimeStateError::Io(e.to_string()))
+            }));
+        }
+        drop(sender);
+        let observed = tokio::time::timeout(Duration::from_millis(500), async {
+            let mut values = Vec::new();
+            while let Some(value) = receiver.recv().await {
+                values.push(value);
+            }
+            values
+        })
+        .await;
+        let released = writer.execute_batch("ROLLBACK");
+        drop(writer);
+        for reader in readers {
+            reader
+                .await
+                .map_err(|e| RuntimeStateError::Io(e.to_string()))??;
+        }
+        released.map_err(|e| RuntimeStateError::Io(e.to_string()))?;
+        assert!(
+            matches!(observed, Ok(ref values) if values.len() == 4 && values.iter().all(|value| matches!(value, Ok(true)))),
+            "read results while writer held: {observed:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unmanaged_digest_rejects_a_mismatched_checkpoint() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SqliteRuntimeStateStore::new(root.path().join("state.sqlite"))?;
+        store
+            .save_checkpoint(&checkpoint("unmanaged-corrupt", "original")?)
+            .await?;
+        store.open_conn()?.execute("UPDATE echo_agent_agent_checkpoints SET active_skills_json='[\"changed\"]' WHERE conversation_id='unmanaged-corrupt'",[])
+            .map_err(|e| RuntimeStateError::Io(e.to_string()))?;
+        assert!(store.get_checkpoint("unmanaged-corrupt").await.is_err());
+        assert!(
+            store
+                .load_runtime_state("unmanaged-corrupt", "unmanaged-corrupt")
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_messages_share_native_versions_and_preserve_operation_bytes() -> Result<()> {
+        use echo_core::agent::{AssistantMessageBlock, AssistantPhase};
+        for variant in 0..3 {
+            let pretty = variant == 1;
+            let root = tempfile::tempdir()?;
+            let store = SqliteRuntimeStateStore::new(root.path().join("state.sqlite"))?;
+            let native_delta = "输出🙂\"\\\n".repeat(8000);
+            let block = AssistantMessageBlock {
+                provider_source: None,
+                block_id: "block".into(),
+                request_id: "request".into(),
+                sequence: 1,
+                phase: AssistantPhase::FinalAnswer,
+                delta: native_delta.clone(),
+                complete: true,
+                provider: None,
+                reasoning: None,
+            };
+            let mut message = crate::llm::types::Message::assistant("visible".into());
+            message.assistant_blocks = Some(vec![block.clone()]);
+            message.approved_assistant_blocks = Some(vec![block]);
+            let mut checkpoint = pending_checkpoint_for_messages(
+                "pending-native",
+                "pending-scope",
+                1,
+                vec![message],
+            )?;
+            let mut payload = checkpoint.restore_managed_runtime_payload()?.clone();
+            if pretty || variant == 2 {
+                let pending = payload
+                    .pending_transcript_projection
+                    .as_mut()
+                    .ok_or_else(|| RuntimeStateError::NotFound("pending".into()))?;
+                let mut messages = pending
+                    .batch
+                    .items
+                    .iter()
+                    .map(|item| item.message.clone())
+                    .collect::<Vec<_>>();
+                for message in &mut messages {
+                    if variant == 2 {
+                        let from = serde_json::to_string(&native_delta)?;
+                        let mut escaped = String::new();
+                        for unit in native_delta.encode_utf16() {
+                            escaped.push_str(&format!("\\u{unit:04x}"));
+                        }
+                        let to = format!("\"{escaped}\"");
+                        message.attachments_json = message
+                            .attachments_json
+                            .take()
+                            .map(|raw| raw.replace(&from, &to));
+                    } else {
+                        let mut metadata: serde_json::Value = serde_json::from_str(
+                            message.attachments_json.as_deref().unwrap_or("null"),
+                        )?;
+                        metadata["consumer_opaque"] = serde_json::json!({"keep":"中文🙂"});
+                        metadata
+                            .get_mut("assistant_blocks")
+                            .and_then(serde_json::Value::as_array_mut)
+                            .and_then(|blocks| blocks.first_mut())
+                            .and_then(serde_json::Value::as_object_mut)
+                            .ok_or_else(|| {
+                                RuntimeStateError::NotFound("native block metadata".into())
+                            })?
+                            .insert(
+                                "consumer_opaque".into(),
+                                serde_json::json!({"wire":"keep \\ and 中文🙂"}),
+                            );
+                        message.attachments_json = Some(serde_json::to_string_pretty(&metadata)?);
+                    }
+                }
+                pending.batch = crate::memory::TranscriptProjectionBatch::prepare(
+                    "pending-scope",
+                    1,
+                    "pending-native",
+                    0,
+                    messages,
+                )?;
+                pending.cursor_after.projected = pending
+                    .batch
+                    .items
+                    .iter()
+                    .map(|item| {
+                        Ok(super::super::TranscriptProjectionMessage {
+                            ordinal: item.ordinal,
+                            digest: crate::memory::transcript_projection_message_digest(
+                                &item.message,
+                            )?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
+                    payload.messages,
+                    payload.transcript_projection,
+                    payload.pending_transcript_projection,
+                )?;
+            }
+            let original = checkpoint
+                .restore_managed_runtime_payload()?
+                .clone()
+                .pending_transcript_projection
+                .ok_or_else(|| RuntimeStateError::NotFound("original pending".into()))?;
+            store
+                .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                    managed_import: None,
+                    scope_id: "pending-scope".into(),
+                    runtime_state_id: "pending-native".into(),
+                    conversation_epoch: Some(1),
+                    expected_scope_revision: 0,
+                    expected_state_version: RuntimeStateExpectedVersion::Absent,
+                    checkpoint,
+                })
+                .await?;
+            store.database.read_blocking(None, |connection| {
+                let id:String=connection.query_row("SELECT pending_projection_content_id FROM echo_agent_agent_checkpoints WHERE conversation_id='pending-native'",[],|row|row.get(0))
+                    .map_err(|e|RuntimeStateError::Io(e.to_string()))?;
+                let (_,bytes)=get_content(connection,&id)?.ok_or_else(||RuntimeStateError::NotFound("pending content".into()))?;
+                assert!(bytes.len()<8000,"pending body still contains message payloads: {} bytes",bytes.len());
+                let text=String::from_utf8(bytes).map_err(|e|RuntimeStateError::SerializationError(e.to_string()))?;
+                assert!(!text.contains("assistant_blocks"));
+                let versions:i64=connection.query_row("SELECT count(*) FROM echo_agent_message_version",[],|row|row.get(0)).map_err(|e|RuntimeStateError::Io(e.to_string()))?;
+                let deltas:i64=connection.query_row("SELECT count(*) FROM echo_agent_output_delta",[],|row|row.get(0)).map_err(|e|RuntimeStateError::Io(e.to_string()))?;
+                assert_eq!((versions,deltas),(1,1));
+                Ok(())
+            })?;
+            let loaded = store
+                .get_checkpoint("pending-native")
+                .await?
+                .ok_or_else(|| RuntimeStateError::NotFound("loaded pending".into()))?;
+            let pending = loaded
+                .restore_managed_runtime_payload()?
+                .clone()
+                .pending_transcript_projection
+                .ok_or_else(|| RuntimeStateError::NotFound("restored pending".into()))?;
+            pending.batch.validate()?;
+            assert_eq!(pending.batch, original.batch);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn normalized_checkpoint_cas_replays_json_with_whitespace() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SqliteRuntimeStateStore::new(root.path().join("state.sqlite"))?;
+        let mut checkpoint = checkpoint("pretty-managed", "正文🙂")?;
+        checkpoint = serde_json::from_str(&serde_json::to_string_pretty(&checkpoint)?)?;
+        let request = RuntimeCheckpointCasRequest {
+            managed_import: None,
+            scope_id: "pretty-scope".into(),
+            runtime_state_id: "pretty-managed".into(),
+            conversation_epoch: Some(1),
+            expected_scope_revision: 0,
+            expected_state_version: RuntimeStateExpectedVersion::Absent,
+            checkpoint,
+        };
+        let first = store.compare_and_save_checkpoint(request.clone()).await?;
+        let replay = store.compare_and_save_checkpoint(request).await?;
+        assert_eq!(first.status, RuntimeCheckpointCasStatus::Applied);
+        assert_eq!(replay.status, RuntimeCheckpointCasStatus::AlreadyCurrent);
+        assert_eq!(first.version, replay.version);
+        assert_eq!(first.scope, replay.scope);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn normalized_unmanaged_version_matches_exported_checkpoint() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SqliteRuntimeStateStore::new(root.path().join("state.sqlite"))?;
+        let mut checkpoint = checkpoint("pretty-unmanaged", "正文🙂")?;
+        checkpoint = serde_json::from_str(&serde_json::to_string_pretty(&checkpoint)?)?;
+        store.save_checkpoint(&checkpoint).await?;
+        let loaded = store
+            .load_runtime_state("pretty-unmanaged", "pretty-unmanaged")
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("unmanaged checkpoint".into()))?;
+        let exported = loaded
+            .checkpoint
+            .ok_or_else(|| RuntimeStateError::NotFound("exported checkpoint".into()))?;
+        assert_eq!(
+            loaded.version,
+            RuntimeStateVersion::Unmanaged {
+                digest: SqliteRuntimeStateStore::checkpoint_digest(&exported)?,
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_and_transcript_share_normalized_message_versions() -> Result<()> {
+        use crate::memory::{ConversationStore, SqliteConversationStore, project_messages};
+        use echo_state::sqlite::SqliteDatabase;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("state.sqlite");
+        let runtime = SqliteRuntimeStateStore::new(&path)?;
+        let transcript = SqliteConversationStore::new(&path)?;
+        let checkpoint = checkpoint("shared-runtime", "共享正文🙂")?;
+        let messages = checkpoint.restore_messages()?;
+        runtime.save_checkpoint(&checkpoint).await?;
+        transcript
+            .create_conversation(crate::memory::NewConversation {
+                conversation_id: "shared-runtime".into(),
+                user_id: "default".into(),
+                agent_type: None,
+                title: None,
+            })
+            .await?;
+        transcript
+            .save_messages(
+                "shared-runtime",
+                &project_messages("shared-runtime", &messages)?,
+            )
+            .await?;
+        let database = SqliteDatabase::open_workspace(&path, "standalone", "standalone")?;
+        database.read_blocking(None, |connection| {
+            let versions: i64 = connection.query_row("SELECT count(*) FROM echo_agent_message_version", [], |row| row.get(0))
+                .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+            let window: i64 = connection.query_row("SELECT count(*) FROM echo_agent_checkpoint_message_ref", [], |row| row.get(0))
+                .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+            let nested: i64 = connection.query_row("SELECT count(*) FROM pragma_table_info('echo_agent_agent_checkpoints') WHERE name='payload'", [], |row| row.get(0))
+                .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+            assert_eq!((versions, window, nested), (1, 1, 0));
+            Ok(())
+        })?;
+        let loaded = runtime
+            .get_checkpoint("shared-runtime")
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("shared checkpoint".into()))?;
+        assert_eq!(loaded.payload, checkpoint.payload);
+        Ok(())
+    }
+
+    struct JointFixture {
+        conversations: echo_state::memory::sqlite_conversation::SqliteConversationStore,
+        runtime: SqliteRuntimeStateStore,
+        request: RuntimeCheckpointCasRequest,
+    }
+
+    async fn joint_fixture() -> Result<JointFixture> {
+        use crate::memory::ConversationStore;
+        let database = SqliteDatabase::open_in_memory(
+            echo_state::sqlite::DatabaseKind::Workspace,
+            "joint-test",
+            Some("workspace"),
+        )?;
+        let conversations =
+            echo_state::memory::sqlite_conversation::SqliteConversationStore::from_database(
+                database.clone(),
+            )?;
+        conversations
+            .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+                conversation: crate::memory::NewConversation {
+                    conversation_id: "joint-scope".into(),
+                    user_id: "local".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await?;
+        let runtime = SqliteRuntimeStateStore::from_database(database)?;
+        let request = RuntimeCheckpointCasRequest {
+            managed_import: None,
+            scope_id: "joint-scope".into(),
+            runtime_state_id: "joint-runtime".into(),
+            conversation_epoch: Some(1),
+            expected_scope_revision: 0,
+            expected_state_version: RuntimeStateExpectedVersion::Absent,
+            checkpoint: pending_checkpoint("joint-runtime", "joint-scope")?,
+        };
+        Ok(JointFixture {
+            conversations,
+            runtime,
+            request,
+        })
+    }
+
+    #[tokio::test]
+    async fn same_database_joint_commit_settles_original_units_and_replays_once() -> Result<()> {
+        use super::super::RuntimeTranscriptCommitOutcome;
+        use crate::memory::ConversationStore;
+        let fixture = joint_fixture().await?;
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        for expected in [
+            RuntimeCheckpointCasStatus::Applied,
+            RuntimeCheckpointCasStatus::AlreadyCurrent,
+        ] {
+            let outcome = fixture
+                .runtime
+                .commit_transcript_checkpoint_with_context(
+                    context,
+                    &fixture.conversations,
+                    &fixture.request,
+                )
+                .await?;
+            let Some(RuntimeTranscriptCommitOutcome::Committed {
+                runtime,
+                projection,
+            }) = outcome
+            else {
+                return Err(RuntimeStateError::Unsupported(
+                    "same-owner joint commit is unavailable".into(),
+                )
+                .into());
+            };
+            assert_eq!(runtime.status, expected);
+            assert_eq!(runtime.scope.revision, 2);
+            assert_eq!(
+                runtime.version,
+                RuntimeStateVersion::Managed { revision: 2 }
+            );
+            assert_eq!(
+                projection.operation_id,
+                fixture
+                    .request
+                    .checkpoint
+                    .payload
+                    .pending_transcript_projection
+                    .as_ref()
+                    .ok_or_else(|| RuntimeStateError::NotFound("pending fixture".into()))?
+                    .batch
+                    .operation_id
+            );
+        }
+        let current = fixture
+            .runtime
+            .load_runtime_state("joint-scope", "joint-runtime")
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("joint checkpoint".into()))?;
+        let payload = current
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| RuntimeStateError::NotFound("checkpoint".into()))?
+            .restore_managed_runtime_payload()?;
+        assert!(payload.pending_transcript_projection.is_none());
+        assert_eq!(
+            payload
+                .transcript_projection
+                .as_ref()
+                .map(|cursor| cursor.next_ordinal),
+            Some(1)
+        );
+        assert_eq!(
+            fixture
+                .conversations
+                .get_messages("joint-scope")
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_database_joint_ack_failure_rolls_back_checkpoint_transcript_and_content()
+    -> Result<()> {
+        use crate::memory::ConversationStore;
+        let fixture = joint_fixture().await?;
+        fixture
+            .runtime
+            .database
+            .transaction_blocking(None, |connection| {
+                connection.execute_batch(
+                "CREATE TRIGGER reject_joint_ack BEFORE INSERT ON echo_agent_runtime_state_versions
+                 WHEN NEW.transcript_ack_proof_json IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'joint ACK fault'); END;"
+            ).map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+                Ok(())
+            })?;
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        let outcome = fixture
+            .runtime
+            .commit_transcript_checkpoint_with_context(
+                context,
+                &fixture.conversations,
+                &fixture.request,
+            )
+            .await;
+        assert!(
+            outcome.is_err(),
+            "the final ACK fault must abort the whole transaction"
+        );
+        assert!(
+            fixture
+                .runtime
+                .load_runtime_state("joint-scope", "joint-runtime")
+                .await?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .conversations
+                .get_messages("joint-scope")
+                .await?
+                .is_empty()
+        );
+        fixture.runtime.database.read_blocking(None, |connection| {
+            for table in [
+                "echo_agent_content_blob",
+                "echo_agent_agent_checkpoints",
+                "echo_agent_runtime_state_versions",
+                "echo_agent_transcript_projection_receipt",
+                "echo_agent_transcript_projection_ordinal",
+            ] {
+                let count: i64 = connection
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+                assert_eq!(count, 0, "no partial records in {table}");
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joint_commit_different_database_owner_is_not_advertised_or_written() -> Result<()> {
+        use crate::memory::ConversationStore;
+        let fixture = joint_fixture().await?;
+        let other_database = SqliteDatabase::open_in_memory(
+            echo_state::sqlite::DatabaseKind::Workspace,
+            "joint-test",
+            Some("workspace"),
+        )?;
+        let other =
+            echo_state::memory::sqlite_conversation::SqliteConversationStore::from_database(
+                other_database,
+            )?;
+        assert!(!fixture.runtime.database.same_owner(other.database()));
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        assert!(
+            fixture
+                .runtime
+                .commit_transcript_checkpoint_with_context(context, &other, &fixture.request)
+                .await?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .runtime
+                .load_runtime_state("joint-scope", "joint-runtime")
+                .await?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .conversations
+                .get_messages("joint-scope")
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joint_commit_stale_cas_cannot_append_or_overwrite_checkpoint() -> Result<()> {
+        use crate::memory::ConversationStore;
+        let fixture = joint_fixture().await?;
+        let mut first = fixture.request.clone();
+        first.checkpoint = managed_checkpoint("joint-runtime", "before")?;
+        let saved = fixture.runtime.compare_and_save_checkpoint(first).await?;
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        let rejected = fixture
+            .runtime
+            .commit_transcript_checkpoint_with_context(
+                context,
+                &fixture.conversations,
+                &fixture.request,
+            )
+            .await?;
+        assert!(matches!(
+            rejected,
+            Some(
+                super::super::RuntimeTranscriptCommitOutcome::RuntimeRejected(
+                    RuntimeCheckpointCasReceipt {
+                        status: RuntimeCheckpointCasStatus::RevisionConflict,
+                        ..
+                    }
+                )
+            )
+        ));
+        let current = fixture
+            .runtime
+            .load_runtime_state("joint-scope", "joint-runtime")
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("original checkpoint".into()))?;
+        assert_eq!(current.version, saved.version);
+        assert_eq!(
+            current
+                .checkpoint
+                .ok_or_else(|| RuntimeStateError::NotFound("checkpoint".into()))?
+                .restore_messages()?
+                .first()
+                .and_then(|message| message.text_content())
+                .as_deref(),
+            Some("before")
+        );
+        assert!(
+            fixture
+                .conversations
+                .get_messages("joint-scope")
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joint_commit_projection_epoch_rejection_rolls_back_prepared_runtime() -> Result<()> {
+        use crate::memory::ConversationStore;
+        let fixture = joint_fixture().await?;
+        fixture
+            .conversations
+            .delete_managed_conversation(crate::memory::ManagedConversationDelete::prepare(
+                "joint-scope",
+                1,
+            )?)
+            .await?;
+        fixture
+            .conversations
+            .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+                conversation: crate::memory::NewConversation {
+                    conversation_id: "joint-scope".into(),
+                    user_id: "local".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: Some(1),
+            })
+            .await?;
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        let rejected = fixture
+            .runtime
+            .commit_transcript_checkpoint_with_context(
+                context,
+                &fixture.conversations,
+                &fixture.request,
+            )
+            .await?;
+        assert!(matches!(
+            rejected,
+            Some(
+                super::super::RuntimeTranscriptCommitOutcome::ProjectionRejected(
+                    crate::memory::TranscriptProjectionApplyReceipt {
+                        status: crate::memory::TranscriptProjectionApplyStatus::Fenced { .. },
+                        ..
+                    }
+                )
+            )
+        ));
+        assert!(
+            fixture
+                .runtime
+                .load_runtime_state("joint-scope", "joint-runtime")
+                .await?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .runtime
+                .load_scope_authority("joint-scope")
+                .await?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .conversations
+                .get_messages("joint-scope")
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joint_commit_old_retry_after_new_checkpoint_preserves_new_authority() -> Result<()> {
+        use crate::memory::ConversationStore;
+        let fixture = joint_fixture().await?;
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        let Some(super::super::RuntimeTranscriptCommitOutcome::Committed { runtime, .. }) = fixture
+            .runtime
+            .commit_transcript_checkpoint_with_context(
+                context,
+                &fixture.conversations,
+                &fixture.request,
+            )
+            .await?
+        else {
+            return Err(RuntimeStateError::Unsupported("joint commit".into()).into());
+        };
+        let mut checkpoint = fixture
+            .runtime
+            .get_checkpoint("joint-runtime")
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("checkpoint".into()))?;
+        checkpoint.active_skills.push("new-skill".into());
+        fixture
+            .runtime
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: "joint-scope".into(),
+                runtime_state_id: "joint-runtime".into(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: runtime.scope.revision,
+                expected_state_version: RuntimeStateExpectedVersion::Managed { revision: 2 },
+                checkpoint,
+            })
+            .await?;
+        let retry = fixture
+            .runtime
+            .commit_transcript_checkpoint_with_context(
+                context,
+                &fixture.conversations,
+                &fixture.request,
+            )
+            .await?;
+        assert!(matches!(
+            retry,
+            Some(
+                super::super::RuntimeTranscriptCommitOutcome::RuntimeRejected(
+                    RuntimeCheckpointCasReceipt {
+                        status: RuntimeCheckpointCasStatus::RevisionConflict,
+                        ..
+                    }
+                )
+            )
+        ));
+        assert_eq!(
+            fixture
+                .runtime
+                .get_checkpoint("joint-runtime")
+                .await?
+                .ok_or_else(|| RuntimeStateError::NotFound("new checkpoint".into()))?
+                .active_skills,
+            vec!["new-skill"]
+        );
+        assert_eq!(
+            fixture
+                .conversations
+                .get_messages("joint-scope")
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joint_commit_expired_call_cannot_prepare_or_append() -> Result<()> {
+        use crate::memory::ConversationStore;
+        let fixture = joint_fixture().await?;
+        let expired = crate::memory::PersistenceCallContext {
+            absolute_deadline_unix_ms: 0,
+        };
+        assert!(
+            fixture
+                .runtime
+                .commit_transcript_checkpoint_with_context(
+                    expired,
+                    &fixture.conversations,
+                    &fixture.request
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .runtime
+                .load_runtime_state("joint-scope", "joint-runtime")
+                .await?
+                .is_none()
+        );
+        assert!(
+            fixture
+                .conversations
+                .get_messages("joint-scope")
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    async fn joint_fixture_with_unmanaged_base() -> Result<JointFixture> {
+        use crate::memory::ConversationStore;
+        let database = SqliteDatabase::open_in_memory(
+            echo_state::sqlite::DatabaseKind::Workspace,
+            "joint-test",
+            Some("workspace"),
+        )?;
+        let conversations =
+            echo_state::memory::sqlite_conversation::SqliteConversationStore::from_database(
+                database.clone(),
+            )?;
+        let id = "joint-unmanaged";
+        conversations
+            .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+                conversation: crate::memory::NewConversation {
+                    conversation_id: id.into(),
+                    user_id: "local".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await?;
+        let runtime = SqliteRuntimeStateStore::from_database(database)?;
+        runtime
+            .save_checkpoint(&managed_checkpoint(id, "unmanaged before")?)
+            .await?;
+        let before = runtime
+            .load_runtime_state(id, id)
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("unmanaged fixture".into()))?;
+        let RuntimeStateVersion::Unmanaged { digest } = before.version else {
+            return Err(
+                RuntimeStateError::SerializationError("fixture is not unmanaged".into()).into(),
+            );
+        };
+        assert_eq!(before.scope.revision, 0);
+        Ok(JointFixture {
+            conversations,
+            runtime,
+            request: RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: id.into(),
+                runtime_state_id: id.into(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: 0,
+                expected_state_version: RuntimeStateExpectedVersion::Unmanaged { digest },
+                checkpoint: pending_checkpoint(id, id)?,
+            },
+        })
+    }
+
+    async fn assert_changed_joint_request_rejected(
+        fixture: JointFixture,
+        change: impl FnOnce(&mut RuntimeCheckpointCasRequest) -> Result<()>,
+    ) -> Result<()> {
+        use crate::memory::ConversationStore;
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        assert!(matches!(
+            fixture
+                .runtime
+                .commit_transcript_checkpoint_with_context(
+                    context,
+                    &fixture.conversations,
+                    &fixture.request
+                )
+                .await?,
+            Some(super::super::RuntimeTranscriptCommitOutcome::Committed { .. })
+        ));
+        let mut altered = fixture.request.clone();
+        change(&mut altered)?;
+        assert_ne!(
+            serde_json::to_value(&altered)?,
+            serde_json::to_value(&fixture.request)?
+        );
+        let result = fixture
+            .runtime
+            .commit_transcript_checkpoint_with_context(context, &fixture.conversations, &altered)
+            .await?;
+        assert!(
+            matches!(
+                result,
+                Some(
+                    super::super::RuntimeTranscriptCommitOutcome::RuntimeRejected(
+                        RuntimeCheckpointCasReceipt {
+                            status: RuntimeCheckpointCasStatus::RevisionConflict,
+                            ..
+                        }
+                    )
+                )
+            ),
+            "a different original CAS request must not be certified AlreadyCurrent"
+        );
+        assert_eq!(
+            fixture
+                .conversations
+                .get_messages(&fixture.request.scope_id)
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joint_replay_rejects_absent_changed_to_unmanaged() -> Result<()> {
+        assert_changed_joint_request_rejected(joint_fixture().await?, |request| {
+            request.expected_state_version = RuntimeStateExpectedVersion::Unmanaged {
+                digest: "a".repeat(64),
+            };
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn joint_replay_rejects_unmanaged_changed_to_absent() -> Result<()> {
+        assert_changed_joint_request_rejected(
+            joint_fixture_with_unmanaged_base().await?,
+            |request| {
+                request.expected_state_version = RuntimeStateExpectedVersion::Absent;
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn joint_replay_rejects_different_unmanaged_digest() -> Result<()> {
+        assert_changed_joint_request_rejected(
+            joint_fixture_with_unmanaged_base().await?,
+            |request| {
+                request.expected_state_version = RuntimeStateExpectedVersion::Unmanaged {
+                    digest: "b".repeat(64),
+                };
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn joint_replay_rejects_changed_pending_attempt() -> Result<()> {
+        assert_changed_joint_request_rejected(joint_fixture().await?, |request| {
+            request
+                .checkpoint
+                .payload
+                .pending_transcript_projection
+                .as_mut()
+                .ok_or_else(|| RuntimeStateError::NotFound("pending fixture".into()))?
+                .attempt = 2;
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn joint_replay_preserves_original_ack_request_semantics() -> Result<()> {
+        let fixture = joint_fixture().await?;
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        let Some(super::super::RuntimeTranscriptCommitOutcome::Committed { projection, .. }) =
+            fixture
+                .runtime
+                .commit_transcript_checkpoint_with_context(
+                    context,
+                    &fixture.conversations,
+                    &fixture.request,
+                )
+                .await?
+        else {
+            return Err(RuntimeStateError::Unsupported("joint fixture".into()).into());
+        };
+        let checkpoint = fixture
+            .runtime
+            .get_checkpoint("joint-runtime")
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("settled checkpoint".into()))?;
+        let repeated = fixture
+            .runtime
+            .acknowledge_transcript_projection(RuntimeTranscriptAckRequest {
+                scope_id: "joint-scope".into(),
+                runtime_state_id: "joint-runtime".into(),
+                conversation_epoch: 1,
+                expected_scope_revision: 1,
+                expected_state_version: RuntimeStateExpectedVersion::Managed { revision: 1 },
+                projection_receipt: projection,
+                checkpoint,
+            })
+            .await?;
+        assert_eq!(repeated.status, RuntimeCheckpointCasStatus::AlreadyCurrent);
+        assert_eq!(repeated.scope.revision, 2);
+        Ok(())
+    }
+
+    fn joint_crash_wait_for_parent(root: &std::path::Path) -> Result<()> {
+        std::fs::write(root.join("phase-ready"), b"ready")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !root.join("release").exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    RuntimeStateError::Io("parent did not terminate crash helper".into()).into(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(RuntimeStateError::Io("crash helper unexpectedly released".into()).into())
+    }
+
+    #[tokio::test]
+    async fn joint_crash_child_process() -> Result<()> {
+        use crate::memory::ConversationStore;
+        let Some(root) = std::env::var_os("ECHO_JOINT_CRASH_TEST_ROOT") else {
+            return Ok(()); // Helper dispatch only; parent scenarios perform assertions.
+        };
+        let root = std::path::PathBuf::from(root);
+        let mode = std::env::var("ECHO_JOINT_CRASH_TEST_MODE")
+            .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+        let database = SqliteDatabase::open_workspace(
+            root.join("state.sqlite"),
+            "crash-test",
+            "crash-workspace",
+        )?;
+        let conversations =
+            echo_state::memory::sqlite_conversation::SqliteConversationStore::from_database(
+                database.clone(),
+            )?;
+        conversations
+            .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+                conversation: crate::memory::NewConversation {
+                    conversation_id: "crash-scope".into(),
+                    user_id: "local".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await?;
+        let runtime = SqliteRuntimeStateStore::from_database(database.clone())?;
+        let request = RuntimeCheckpointCasRequest {
+            managed_import: None,
+            scope_id: "crash-scope".into(),
+            runtime_state_id: "crash-runtime".into(),
+            conversation_epoch: Some(1),
+            expected_scope_revision: 0,
+            expected_state_version: RuntimeStateExpectedVersion::Absent,
+            checkpoint: pending_checkpoint("crash-runtime", "crash-scope")?,
+        };
+        // This is a test client input archive, never a production persistence file.
+        std::fs::write(root.join("request.json"), serde_json::to_vec(&request)?)?;
+        match mode.as_str() {
+            "before_commit" => {
+                let pending = request
+                    .checkpoint
+                    .payload
+                    .pending_transcript_projection
+                    .clone()
+                    .ok_or_else(|| RuntimeStateError::NotFound("crash pending".into()))?;
+                let mut settled = request.checkpoint.clone();
+                settled.payload.pending_transcript_projection = None;
+                settled.payload.transcript_projection = Some(pending.cursor_after.clone());
+                let digest = SqliteRuntimeStateStore::joint_request_digest(&request)?;
+                database.transaction_blocking(None, |transaction| {
+                    // Same production units; the test pauses after all units but before outer COMMIT.
+                    let prepared = SqliteRuntimeStateStore::compare_and_save_checkpoint_on_transaction(transaction, request)?;
+                    assert_eq!(prepared.status, RuntimeCheckpointCasStatus::Applied);
+                    let projection = echo_state::memory::sqlite_conversation::SqliteConversationStore::apply_transcript_projection_in_transaction(transaction, pending.batch.clone(), None)?;
+                    let ack = RuntimeTranscriptAckRequest {
+                        scope_id: "crash-scope".into(), runtime_state_id: "crash-runtime".into(), conversation_epoch: 1,
+                        expected_scope_revision: prepared.scope.revision,
+                        expected_state_version: RuntimeStateExpectedVersion::Managed { revision: 1 },
+                        projection_receipt: projection, checkpoint: settled,
+                    };
+                    ack.validate()?;
+                    let committed = SqliteRuntimeStateStore::acknowledge_transcript_projection_on_transaction(transaction, ack, Some(digest))?;
+                    assert_eq!(committed.status, RuntimeCheckpointCasStatus::Applied);
+                    joint_crash_wait_for_parent(&root)
+                })?;
+            }
+            "after_commit" => {
+                let context = crate::memory::PersistenceCallContext::with_timeout(
+                    std::time::Duration::from_secs(10),
+                )?;
+                assert!(matches!(
+                    runtime
+                        .commit_transcript_checkpoint_with_context(
+                            context,
+                            &conversations,
+                            &request
+                        )
+                        .await?,
+                    Some(super::super::RuntimeTranscriptCommitOutcome::Committed { .. })
+                ));
+                joint_crash_wait_for_parent(&root)?;
+            }
+            _ => return Err(RuntimeStateError::Io("invalid crash helper mode".into()).into()),
+        }
+        Ok(())
+    }
+
+    async fn joint_crash_case(mode: &str) -> Result<()> {
+        use crate::memory::ConversationStore;
+        let root =
+            std::env::temp_dir().join(format!("echo-joint-crash-{mode}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let stdout = std::fs::File::create(root.join("child.stdout.log"))?;
+        let stderr = std::fs::File::create(root.join("child.stderr.log"))?;
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .arg("state::sqlite::tests::joint_crash_child_process")
+            .arg("--exact")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env("ECHO_JOINT_CRASH_TEST_ROOT", &root)
+            .env("ECHO_JOINT_CRASH_TEST_MODE", mode)
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if root.join("phase-ready").exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait()? {
+                return Err(RuntimeStateError::Io(format!(
+                    "crash helper exited before phase: {status}; logs={}",
+                    root.display()
+                ))
+                .into());
+            }
+            if std::time::Instant::now() >= deadline {
+                let killed = child.kill();
+                let waited = child.wait();
+                return Err(RuntimeStateError::Io(format!(
+                    "crash phase timeout; kill={killed:?};wait={waited:?};logs={}",
+                    root.display()
+                ))
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.kill()?;
+        let exit = child.wait()?;
+        assert!(!exit.success());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(exit.signal(), Some(9));
+        }
+        let request: RuntimeCheckpointCasRequest =
+            serde_json::from_slice(&std::fs::read(root.join("request.json"))?)?;
+        let database = SqliteDatabase::open_workspace(
+            root.join("state.sqlite"),
+            "crash-test",
+            "crash-workspace",
+        )?;
+        let conversations =
+            echo_state::memory::sqlite_conversation::SqliteConversationStore::from_database(
+                database.clone(),
+            )?;
+        let runtime = SqliteRuntimeStateStore::from_database(database.clone())?;
+        let before = runtime
+            .load_runtime_state("crash-scope", "crash-runtime")
+            .await?;
+        let messages_before = conversations.get_messages("crash-scope").await?.len();
+        let expected = if mode == "before_commit" {
+            assert!(before.is_none());
+            assert_eq!(messages_before, 0);
+            RuntimeCheckpointCasStatus::Applied
+        } else {
+            let state = before.ok_or_else(|| {
+                RuntimeStateError::NotFound("committed checkpoint after crash".into())
+            })?;
+            assert_eq!(state.version, RuntimeStateVersion::Managed { revision: 2 });
+            assert!(
+                state
+                    .checkpoint
+                    .ok_or_else(|| RuntimeStateError::NotFound("checkpoint".into()))?
+                    .payload
+                    .pending_transcript_projection
+                    .is_none()
+            );
+            assert_eq!(messages_before, 1);
+            RuntimeCheckpointCasStatus::AlreadyCurrent
+        };
+        let context = crate::memory::PersistenceCallContext::with_timeout(
+            std::time::Duration::from_secs(10),
+        )?;
+        let Some(super::super::RuntimeTranscriptCommitOutcome::Committed {
+            runtime: receipt, ..
+        }) = runtime
+            .commit_transcript_checkpoint_with_context(context, &conversations, &request)
+            .await?
+        else {
+            return Err(RuntimeStateError::Unsupported("crash replay".into()).into());
+        };
+        assert_eq!(receipt.status, expected);
+        assert_eq!(
+            receipt.version,
+            RuntimeStateVersion::Managed { revision: 2 }
+        );
+        assert_eq!(conversations.get_messages("crash-scope").await?.len(), 1);
+        database.read_blocking(None, |connection| {
+            let broken: i64 = connection
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+            assert_eq!(broken, 0);
+            Ok(())
+        })?;
+        std::fs::write(
+            root.join("result.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "mode":mode,"child_pid":child.id(),"child_exit":format!("{exit:?}"),"messages_before":messages_before,
+                "retry_status":expected,"scope":"process termination and SQLite reopen only; not power loss/App/GUI qualification",
+            }))?,
+        )?;
+        println!("JOINT_CRASH_RESULT {}", root.display());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joint_crash_before_commit_rolls_back_on_reopen() -> Result<()> {
+        joint_crash_case("before_commit").await
+    }
+
+    #[tokio::test]
+    async fn joint_crash_after_commit_replays_once_on_reopen() -> Result<()> {
+        joint_crash_case("after_commit").await
+    }
+
     fn checkpoint(runtime_state_id: &str, marker: &str) -> Result<AgentCheckpoint> {
         Ok(AgentCheckpoint {
             conversation_id: runtime_state_id.to_string(),
-            messages_json: AgentCheckpoint::serialize_payload(
+            payload: AgentCheckpoint::prepare_payload(
                 vec![crate::llm::types::Message::user(marker.to_string())],
                 None,
             )?,
@@ -2637,7 +4267,7 @@ mod tests {
 
     fn managed_checkpoint(runtime_state_id: &str, marker: &str) -> Result<AgentCheckpoint> {
         let mut checkpoint = checkpoint(runtime_state_id, marker)?;
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![crate::llm::types::Message::user(marker.to_string())],
             None,
         )?;
@@ -2653,7 +4283,20 @@ mod tests {
         scope_id: &str,
         base_runtime_revision: u64,
     ) -> Result<AgentCheckpoint> {
-        let messages = vec![crate::llm::types::Message::user("pending".to_string())];
+        pending_checkpoint_for_messages(
+            runtime_state_id,
+            scope_id,
+            base_runtime_revision,
+            vec![crate::llm::types::Message::user("pending".to_string())],
+        )
+    }
+
+    fn pending_checkpoint_for_messages(
+        runtime_state_id: &str,
+        scope_id: &str,
+        base_runtime_revision: u64,
+        messages: Vec<crate::llm::types::Message>,
+    ) -> Result<AgentCheckpoint> {
         let projected = crate::memory::project_messages(scope_id, &messages)?;
         let batch = crate::memory::TranscriptProjectionBatch::prepare(
             scope_id,
@@ -2686,7 +4329,7 @@ mod tests {
         };
         Ok(AgentCheckpoint {
             conversation_id: runtime_state_id.to_string(),
-            messages_json: AgentCheckpoint::serialize_managed_payload(
+            payload: AgentCheckpoint::prepare_managed_payload(
                 messages,
                 Some(cursor_before.clone()),
                 Some(super::super::PendingTranscriptProjection {
@@ -2714,14 +4357,14 @@ mod tests {
         state_revision: u64,
         status: crate::memory::TranscriptProjectionApplyStatus,
     ) -> Result<RuntimeTranscriptAckRequest> {
-        let payload = checkpoint.restore_managed_runtime_payload()?;
+        let payload = checkpoint.restore_managed_runtime_payload()?.clone();
         let pending = payload.pending_transcript_projection.ok_or_else(|| {
             RuntimeStateError::NotFound(
                 "test checkpoint has no pending transcript projection".to_string(),
             )
         })?;
         let mut acknowledged = checkpoint.clone();
-        acknowledged.messages_json = AgentCheckpoint::serialize_managed_payload(
+        acknowledged.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages,
             Some(pending.cursor_after.clone()),
             None,
@@ -2755,13 +4398,13 @@ mod tests {
         checkpoint: &AgentCheckpoint,
         update: impl FnOnce(&mut super::super::PendingTranscriptProjection),
     ) -> Result<AgentCheckpoint> {
-        let payload = checkpoint.restore_managed_runtime_payload()?;
+        let payload = checkpoint.restore_managed_runtime_payload()?.clone();
         let mut pending = payload
             .pending_transcript_projection
             .ok_or_else(|| RuntimeStateError::NotFound("pending debt".to_string()))?;
         update(&mut pending);
         let mut updated = checkpoint.clone();
-        updated.messages_json = AgentCheckpoint::serialize_managed_payload(
+        updated.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages,
             payload.transcript_projection,
             Some(pending),
@@ -2789,7 +4432,7 @@ mod tests {
         let connection = store.open_conn()?;
         connection
             .execute(
-                "INSERT OR REPLACE INTO runtime_state_authorities
+                "INSERT OR REPLACE INTO echo_agent_runtime_state_authorities
                  (scope_id, authority_json, current_retirement_json, completed_retirements_json)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -2845,6 +4488,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_text_tool_managed_import_preserves_typed_window() -> Result<()> {
+        use crate::llm::types::{FunctionCall, Message, MessageContent, ToolCall};
+        use crate::memory::{ConversationStore, SqliteConversationStore};
+        let root = std::env::temp_dir().join(format!("empty-tool-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let transcript = SqliteConversationStore::new(root.join("transcript.sqlite"))?;
+        let runtime = SqliteRuntimeStateStore::new(root.join("runtime.sqlite"))?;
+        let id = "empty-import";
+        let acquired = transcript
+            .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+                conversation: crate::memory::NewConversation {
+                    conversation_id: id.into(),
+                    user_id: "local".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await?;
+        let initial = runtime
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: id.into(),
+                runtime_state_id: id.into(),
+                conversation_epoch: Some(acquired.authority.epoch),
+                expected_scope_revision: 0,
+                expected_state_version: RuntimeStateExpectedVersion::Absent,
+                checkpoint: managed_checkpoint(id, "before")?,
+            })
+            .await?;
+        let mut assistant = Message::assistant_with_tools(vec![ToolCall {
+            provider_source: None,
+            id: "empty-call".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "empty_tool".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        assistant.content = MessageContent::Text(String::new());
+        let messages = vec![
+            Message::user("request".into()),
+            assistant,
+            Message::tool_result("empty-call".into(), "empty_tool".into(), "result".into()),
+            Message::assistant("done".into()),
+        ];
+        let import = crate::memory::ManagedConversationImport::prepare_for_generation(
+            id,
+            acquired.authority.epoch,
+            acquired.authority.revision,
+            id,
+            crate::memory::project_messages(id, &messages)?,
+        )?;
+        let receipt = transcript.import_managed_messages(import.clone()).await?;
+        let digests = crate::memory::managed_import_projection_digests(id, &import.messages)?;
+        let projected = digests
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, digest)| {
+                Ok(super::super::TranscriptProjectionMessage {
+                    ordinal: u64::try_from(ordinal).map_err(|error| {
+                        RuntimeStateError::SerializationError(error.to_string())
+                    })?,
+                    digest,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut checkpoint = AgentCheckpoint::new(id);
+        checkpoint.payload = AgentCheckpoint::prepare_payload(
+            messages.clone(),
+            Some(super::super::TranscriptProjectionCheckpoint {
+                context_only: None,
+                generation_id: id.into(),
+                next_ordinal: 4,
+                projected,
+            }),
+        )?;
+        let saved = runtime
+            .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+                managed_import: Some(super::super::ManagedImportEpochTransition {
+                    request: import,
+                    receipt: receipt.clone(),
+                }),
+                scope_id: id.into(),
+                runtime_state_id: id.into(),
+                conversation_epoch: Some(receipt.authority.epoch),
+                expected_scope_revision: initial.scope.revision,
+                expected_state_version: RuntimeStateExpectedVersion::Managed { revision: 1 },
+                checkpoint,
+            })
+            .await?;
+        assert_eq!(saved.status, RuntimeCheckpointCasStatus::Applied);
+        let loaded = runtime
+            .get_checkpoint(id)
+            .await?
+            .ok_or_else(|| RuntimeStateError::NotFound("imported checkpoint".into()))?;
+        assert_eq!(
+            serde_json::to_value(loaded.restore_messages()?)?,
+            serde_json::to_value(messages)?
+        );
+        drop(runtime);
+        drop(transcript);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn managed_import_receipt_rebinds_runtime_epoch() -> Result<()> {
         use crate::memory::{ConversationStore, SqliteConversationStore};
 
@@ -2892,7 +4642,7 @@ mod tests {
                 RuntimeStateError::SerializationError("import digest missing".to_string())
             })?;
         let mut checkpoint = managed_checkpoint(id, "imported")?;
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![message],
             Some(super::super::TranscriptProjectionCheckpoint {
                 context_only: None,
@@ -2922,7 +4672,7 @@ mod tests {
             receipt,
         });
         let mut mismatched = request.clone();
-        mismatched.checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        mismatched.checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![crate::llm::types::Message::user("wrong".to_string())],
             mismatched.checkpoint.restore_transcript_projection()?,
         )?;
@@ -3065,7 +4815,12 @@ mod tests {
 
         let legacy = AgentCheckpoint {
             conversation_id: "runtime-b".to_string(),
-            messages_json: r#"{"schema_version":3,"messages":[]}"#.to_string(),
+            payload: crate::state::ManagedAgentCheckpointPayload {
+                schema_version: 4,
+                messages: Vec::new(),
+                transcript_projection: None,
+                pending_transcript_projection: None,
+            },
 
             active_skills: Vec::new(),
             blocked_reason: None,
@@ -3162,13 +4917,13 @@ mod tests {
                 .is_err()
         );
 
-        let payload = pending.restore_managed_runtime_payload()?;
+        let payload = pending.restore_managed_runtime_payload()?.clone();
         let mut retry_debt = payload
             .pending_transcript_projection
             .ok_or_else(|| RuntimeStateError::NotFound("pending debt".to_string()))?;
         retry_debt.base_runtime_revision = 2;
         let mut invalid_retry = pending.clone();
-        invalid_retry.messages_json = AgentCheckpoint::serialize_managed_payload(
+        invalid_retry.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages.clone(),
             Some(retry_debt.cursor_before.clone()),
             Some(retry_debt.clone()),
@@ -3191,7 +4946,7 @@ mod tests {
             Some(super::super::TranscriptProjectionAttemptClass::TransientNoCommit);
         retry_debt.last_error = Some("retryable".to_string());
         let mut recorded = pending.clone();
-        recorded.messages_json = AgentCheckpoint::serialize_managed_payload(
+        recorded.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages.clone(),
             Some(retry_debt.cursor_before.clone()),
             Some(retry_debt.clone()),
@@ -3200,7 +4955,7 @@ mod tests {
         let mut jumped = recorded.clone();
         let mut jumped_debt = retry_debt.clone();
         jumped_debt.attempt = 3;
-        jumped.messages_json = AgentCheckpoint::serialize_managed_payload(
+        jumped.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages.clone(),
             Some(jumped_debt.cursor_before.clone()),
             Some(jumped_debt),
@@ -3259,14 +5014,14 @@ mod tests {
             })
             .await?;
         assert_eq!(failure.status, RuntimeCheckpointCasStatus::Applied);
-        let recorded_payload = recorded.restore_managed_runtime_payload()?;
+        let recorded_payload = recorded.restore_managed_runtime_payload()?.clone();
         let mut dispatch_debt = recorded_payload
             .pending_transcript_projection
             .ok_or_else(|| RuntimeStateError::NotFound("recorded debt".to_string()))?;
         dispatch_debt.attempt = 2;
         dispatch_debt.base_runtime_revision = 3;
         let mut carried = recorded.clone();
-        carried.messages_json = AgentCheckpoint::serialize_managed_payload(
+        carried.payload = AgentCheckpoint::prepare_managed_payload(
             recorded_payload.messages.clone(),
             Some(dispatch_debt.cursor_before.clone()),
             Some(dispatch_debt.clone()),
@@ -3288,7 +5043,7 @@ mod tests {
         dispatch_debt.last_attempt_class = None;
         dispatch_debt.last_error = None;
         let mut retried = recorded;
-        retried.messages_json = AgentCheckpoint::serialize_managed_payload(
+        retried.payload = AgentCheckpoint::prepare_managed_payload(
             recorded_payload.messages,
             Some(dispatch_debt.cursor_before.clone()),
             Some(dispatch_debt),
@@ -3336,6 +5091,7 @@ mod tests {
                     RuntimeStateError::NotFound("runtime-pending checkpoint".to_string())
                 })?
                 .restore_managed_runtime_payload()?
+                .clone()
                 .pending_transcript_projection
                 .is_some()
         );
@@ -3414,7 +5170,7 @@ mod tests {
         let connection = store.open_conn()?;
         let proof_json = connection
             .query_row(
-                "SELECT transcript_ack_proof_json FROM runtime_state_versions
+                "SELECT transcript_ack_proof_json FROM echo_agent_runtime_state_versions
                  WHERE runtime_state_id = ?1",
                 params!["runtime-pending"],
                 |row| row.get::<_, String>(0),
@@ -3424,10 +5180,10 @@ mod tests {
             SqliteRuntimeStateStore::decode(&proof_json, "test acknowledgement proof")?;
         let original_proof = proof.clone();
         proof.payload_digest = proof.payload_digest.to_ascii_uppercase();
-        proof.operation_id = format!("transcript-projection-v1:{}", proof.payload_digest);
+        proof.operation_id = format!("transcript-projection-v2:{}", proof.payload_digest);
         connection
             .execute(
-                "UPDATE runtime_state_versions SET transcript_ack_proof_json = ?1
+                "UPDATE echo_agent_runtime_state_versions SET transcript_ack_proof_json = ?1
                  WHERE runtime_state_id = ?2",
                 params![
                     SqliteRuntimeStateStore::encode(&proof, "test acknowledgement proof")?,
@@ -3443,7 +5199,7 @@ mod tests {
         );
         connection
             .execute(
-                "UPDATE runtime_state_versions
+                "UPDATE echo_agent_runtime_state_versions
                  SET state_version_json = ?1, transcript_ack_proof_json = ?2
                  WHERE runtime_state_id = ?3",
                 params![
@@ -3503,7 +5259,7 @@ mod tests {
             projected: Vec::new(),
         };
         let mut cursor_checkpoint = checkpoint("legacy-cursor", "cursor")?;
-        cursor_checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        cursor_checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![crate::llm::types::Message::user("cursor".to_string())],
             Some(cursor.clone()),
         )?;
@@ -3541,23 +5297,19 @@ mod tests {
                 checkpoint: pending.clone(),
             })
             .await?;
-        let payload = pending.restore_managed_runtime_payload()?;
+        let payload = pending.restore_managed_runtime_payload()?.clone();
         let mut debt = payload
             .pending_transcript_projection
             .ok_or_else(|| RuntimeStateError::NotFound("pending debt".to_string()))?;
         debt.base_runtime_revision = 99;
-        let tampered = AgentCheckpoint::serialize_managed_payload(
-            payload.messages,
-            payload.transcript_projection,
-            Some(debt),
-        )?;
+        let tampered = serde_json::to_value(&debt)?;
+        let persisted_id=store.database.transaction_blocking(None, |connection| {
+            let id=SqliteRuntimeStateStore::store_checkpoint_pending(connection, &debt)?;
+            connection.execute("UPDATE echo_agent_agent_checkpoints SET pending_projection_content_id=?1 WHERE conversation_id=?2",params![id,"runtime-base-corrupt"])
+                .map_err(|error|RuntimeStateError::Io(error.to_string()))?;
+            Ok(id)
+        })?;
         let connection = store.open_conn()?;
-        connection
-            .execute(
-                "UPDATE agent_checkpoints SET messages_json = ?1 WHERE conversation_id = ?2",
-                params![tampered, "runtime-base-corrupt"],
-            )
-            .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
         assert!(
             store
                 .load_runtime_state("scope-base-corrupt", "runtime-base-corrupt")
@@ -3567,12 +5319,16 @@ mod tests {
         assert!(store.get_checkpoint("runtime-base-corrupt").await.is_err());
         let persisted = connection
             .query_row(
-                "SELECT messages_json FROM agent_checkpoints WHERE conversation_id = ?1",
+                "SELECT pending_projection_content_id FROM echo_agent_agent_checkpoints WHERE conversation_id = ?1",
                 params!["runtime-base-corrupt"],
                 |row| row.get::<_, String>(0),
             )
             .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
-        assert_eq!(persisted, tampered);
+        assert_eq!(persisted, persisted_id);
+        let decoded =
+            SqliteRuntimeStateStore::load_checkpoint_pending(&connection, Some(persisted))?
+                .ok_or_else(|| RuntimeStateError::NotFound("tampered metadata".into()))?;
+        assert_eq!(serde_json::to_value(decoded)?, tampered);
         let _ = std::fs::remove_file(path);
         Ok(())
     }
@@ -3656,6 +5412,7 @@ mod tests {
             .checkpoint
             .ok_or_else(|| RuntimeStateError::NotFound("runtime-terminal checkpoint".to_string()))?
             .restore_managed_runtime_payload()?
+            .clone()
             .pending_transcript_projection
             .ok_or_else(|| RuntimeStateError::NotFound("terminal debt".to_string()))?;
         assert_eq!(debt.attempt, 2);
@@ -3704,16 +5461,13 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let blocker = tokio::spawn(async move {
             blocker_store
-                .run_blocking(
-                    SqliteRuntimeStateStore::collection_scope("deadline-scope"),
-                    move |_store| {
-                        let _ignored = entered_tx.send(());
-                        release_rx
-                            .recv_timeout(std::time::Duration::from_secs(2))
-                            .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
-                        Ok(())
-                    },
-                )
+                .run_blocking(move |_transaction| {
+                    let _ignored = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+                    Ok(())
+                })
                 .await
         });
         entered_rx
@@ -3881,7 +5635,7 @@ mod tests {
         );
 
         let mut malformed_checkpoint = checkpoint("runtime-validation", "invalid")?;
-        malformed_checkpoint.messages_json = "{".to_string();
+        malformed_checkpoint.payload.schema_version = 0;
         assert!(
             store
                 .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
@@ -3938,7 +5692,11 @@ mod tests {
         assert!(
             state
                 .checkpoint
-                .is_some_and(|checkpoint| checkpoint.messages_json.contains("original"))
+                .is_some_and(
+                    |checkpoint| checkpoint.payload.messages.iter().any(|message| message
+                        .text_content()
+                        .is_some_and(|text| text.contains("original")))
+                )
         );
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -4050,8 +5808,8 @@ mod tests {
                 .get_checkpoint("runtime-false-drop")
                 .await?
                 .ok_or_else(|| { RuntimeStateError::NotFound("runtime-false-drop".to_string()) })?
-                .messages_json,
-            checkpoint_before.messages_json
+                .payload,
+            checkpoint_before.payload
         );
 
         let mut duplicate = manifest.clone();
@@ -4085,8 +5843,8 @@ mod tests {
                 .get_checkpoint("runtime-false-drop")
                 .await?
                 .ok_or_else(|| { RuntimeStateError::NotFound("runtime-false-drop".to_string()) })?
-                .messages_json,
-            checkpoint_before.messages_json
+                .payload,
+            checkpoint_before.payload
         );
 
         let incomplete_manifest = retirement_manifest("scope-false-drop", 1)?;
@@ -4108,7 +5866,7 @@ mod tests {
         let connection = store.open_conn()?;
         connection
             .execute(
-                "INSERT OR REPLACE INTO runtime_state_authorities
+                "INSERT OR REPLACE INTO echo_agent_runtime_state_authorities
                  (scope_id, authority_json, current_retirement_json, completed_retirements_json)
                  VALUES (?1, ?2, NULL, ?3)",
                 params![
@@ -4622,7 +6380,12 @@ mod tests {
         let store = SqliteRuntimeStateStore::new(&path)?;
         let checkpoint = AgentCheckpoint {
             conversation_id: "conv-1".to_string(),
-            messages_json: r#"{"schema_version":3,"messages":[]}"#.to_string(),
+            payload: crate::state::ManagedAgentCheckpointPayload {
+                schema_version: 4,
+                messages: Vec::new(),
+                transcript_projection: None,
+                pending_transcript_projection: None,
+            },
 
             active_skills: vec!["coding".to_string()],
             blocked_reason: None,
@@ -4653,7 +6416,12 @@ mod tests {
         ));
         let checkpoint = |runtime_state_id: &str| AgentCheckpoint {
             conversation_id: runtime_state_id.to_string(),
-            messages_json: r#"{"schema_version":3,"messages":[]}"#.to_string(),
+            payload: crate::state::ManagedAgentCheckpointPayload {
+                schema_version: 4,
+                messages: Vec::new(),
+                transcript_projection: None,
+                pending_transcript_projection: None,
+            },
 
             active_skills: Vec::new(),
             blocked_reason: None,
@@ -4739,15 +6507,12 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let store = SqliteRuntimeStateStore::new(&path)?;
+        store
+            .save_checkpoint(&checkpoint("corrupt", "original")?)
+            .await?;
         let connection = store.open_conn()?;
-        connection
-            .execute(
-                "INSERT INTO agent_checkpoints
-                 (conversation_id, messages_json, active_skills, blocked_reason, working_dir, timestamp)
-                 VALUES (?1, ?2, ?3, NULL, NULL, ?4)",
-                params!["corrupt", r#"{"schema_version":3,"messages":[]}"#, "not-json", "not-a-timestamp"],
-            )
-            .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+        connection.execute("UPDATE echo_agent_agent_checkpoints SET active_skills_json='not-json',timestamp='not-a-timestamp' WHERE conversation_id='corrupt'",[])
+            .map_err(|error|RuntimeStateError::Io(error.to_string()))?;
         drop(connection);
 
         let error =
@@ -4772,20 +6537,15 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let operation = tokio::spawn(async move {
             operation_store
-                .run_blocking(
-                    SqliteRuntimeStateStore::entity_scope("heartbeat"),
-                    move |_store| {
-                        let _ignored = entered_tx.send(());
-                        release_rx
-                            .recv_timeout(Duration::from_secs(2))
-                            .map_err(|error| {
-                                RuntimeStateError::Io(format!(
-                                    "blocking test release failed: {error}"
-                                ))
+                .run_blocking(move |_transaction| {
+                    let _ignored = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .map_err(|error| {
+                            RuntimeStateError::Io(format!("blocking test release failed: {error}"))
                                 .into()
-                            })
-                    },
-                )
+                        })
+                })
                 .await
         });
         entered_rx.await.map_err(|error| {

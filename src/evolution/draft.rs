@@ -325,7 +325,7 @@ fn yaml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evolution::{Curator, CuratorConfig, JsonlChangeLog};
+    use crate::evolution::{Curator, CuratorConfig};
     use chrono::Utc;
     use echo_core::memory::types::MemoryType;
 
@@ -349,9 +349,14 @@ mod tests {
 
     fn make_generator(root: PathBuf) -> Result<SkillDraftGenerator> {
         let curator = Curator::new(CuratorConfig::default(), root.join("curator_state.json"));
-        let authority = Arc::new(SkillMutationAuthority::open(
+        // Skill lifecycle history is a SQLite business table; the draft tests
+        // inject one in-memory evolution owner instead of a JSONL journal.
+        let (change_log, operations) =
+            crate::evolution::sqlite_audit::in_memory_evolution_owner("workspace-test")?;
+        let authority = Arc::new(SkillMutationAuthority::open_with_operations(
             curator,
-            Arc::new(JsonlChangeLog::new(root.join("draft-changes.jsonl"))?),
+            Arc::new(change_log),
+            operations,
         )?);
         Ok(SkillDraftGenerator::new(root, authority))
     }

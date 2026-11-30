@@ -167,6 +167,23 @@ pub(crate) async fn run_think(
     // below. Consumers can therefore reconstruct provider order without
     // guessing from text or from the legacy ThinkStart/ThinkEnd projection.
     let request_id = uuid::Uuid::new_v4().to_string();
+    let mut preview = snap
+        .assistant_preview
+        .as_ref()
+        .filter(|_| {
+            snap.guard
+                .guard_manager
+                .as_ref()
+                .is_none_or(|manager| manager.is_empty())
+        })
+        .filter(|_| {
+            !snap
+                .config
+                .response_format
+                .as_ref()
+                .is_some_and(crate::llm::ResponseFormat::is_json)
+        })
+        .and_then(|observer| observer.begin(request_id.clone(), snap.cancel_token.clone()));
     let mut output_timing = ModelOutputTiming::default();
     let mut block_sequence = 0_u64;
     yield_event_or!(
@@ -241,6 +258,9 @@ pub(crate) async fn run_think(
     let mut reported_usage = None;
     let mut finish_reason = None::<String>;
     let mut legacy_reasoning_open = false;
+    let cadence = super::super::preview::PREVIEW_CADENCE;
+    let mut preview_tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+    preview_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let next = tokio::select! {
@@ -251,6 +271,9 @@ pub(crate) async fn run_think(
                     None => std::future::pending().await,
                 }
             } => {
+                if let Some(preview) = preview.as_mut() {
+                    preview.reset(echo_core::agent::AssistantPreviewResetReason::Cancelled);
+                }
                 output_timing.finished = Some(elapsed_millis(llm_started));
                 observe_failed_model_usage(
                     snap, tx, last_usage.as_ref().or(reported_usage.as_ref()), provider_response.as_ref(), &request_id, (&output_timing, llm_started), crate::agent::ModelCallOutcome::Cancelled,
@@ -272,9 +295,16 @@ pub(crate) async fn run_think(
                     outcome: crate::agent::AgentSteerTurnOutcome::Cancelled,
                 });
             }
+            _ = preview_tick.tick(), if preview.as_ref().is_some_and(|preview| preview.has_pending()) => {
+                if let Some(preview) = preview.as_mut() { preview.flush_due(); }
+                continue;
+            }
             next = llm_stream.next() => next,
         };
         let Some(cr) = next else {
+            if let Some(preview) = preview.as_mut() {
+                preview.flush_pending();
+            }
             output_timing.finished = Some(elapsed_millis(llm_started));
             break;
         };
@@ -300,6 +330,9 @@ pub(crate) async fn run_think(
         let chunk = match cr {
             Ok(chunk) => chunk,
             Err(error) => {
+                if let Some(preview) = preview.as_mut() {
+                    preview.reset(echo_core::agent::AssistantPreviewResetReason::Failed);
+                }
                 output_timing.finished = Some(elapsed_millis(llm_started));
                 let cancelled_at_failure = snap
                     .cancel_token
@@ -457,6 +490,9 @@ pub(crate) async fn run_think(
             &mut reasoning_buffer,
             &mut tool_call_map,
         );
+        if let Some(preview) = preview.as_mut() {
+            preview.observe(&chunk);
+        }
     }
 
     match finish_reason.as_deref() {
@@ -770,6 +806,9 @@ pub(crate) async fn run_think(
         }
     );
 
+    if let Some(preview) = preview.as_mut() {
+        preview.hand_off();
+    }
     Ok(ThinkOutcome::Continue(Box::new(ThinkOutput {
         provider_response,
         content_buffer,

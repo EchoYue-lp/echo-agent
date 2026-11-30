@@ -147,6 +147,37 @@ pub struct ToolOutputArtifactIdentity {
     pub tool_name: String,
 }
 
+/// Keeps an existing task output scope alive for resources spanning tool calls.
+/// Uses the same owner registry and deferred cleanup as an active output writer.
+pub struct ToolOutputScopeLease {
+    writer: ToolOutputArtifactWriter,
+}
+
+impl ToolOutputScopeLease {
+    pub fn acquire(
+        config: ToolOutputArtifactConfig,
+        identity: ToolOutputArtifactIdentity,
+    ) -> io::Result<Self> {
+        let writer = ToolOutputArtifactWriter::new(config, identity);
+        if !writer.root_identity_valid {
+            return Err(io::Error::other("Cannot acquire tool output scope"));
+        }
+        Ok(Self { writer })
+    }
+
+    pub fn directory(&self) -> io::Result<PathBuf> {
+        self.writer
+            .root_identity
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Missing scope owner"))?
+            .verify()?;
+        if normalize_artifact_root(&self.writer.scope_dir)? != self.writer.scope_dir {
+            return Err(io::Error::other("Tool output scope identity changed"));
+        }
+        Ok(self.writer.scope_dir.clone())
+    }
+}
+
 impl ToolOutputArtifactIdentity {
     pub fn from_context(ctx: &ToolContext, tool_name: impl Into<String>) -> Self {
         Self {

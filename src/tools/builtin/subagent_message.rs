@@ -32,17 +32,30 @@ fn bounded_text(value: &str) -> String {
     value.chars().take(MAX_MESSAGE_CHARS).collect()
 }
 
-pub struct SubagentMessageTool;
+/// 原消息工具的实例级目标边界。默认实例保留独立图消费者的future-task
+/// 地址；不消费图的宿主可选择仅向父Agent和实际execution发消息。
+pub struct SubagentMessageTool {
+    allow_task_targets: bool,
+}
 
 impl SubagentMessageTool {
     pub fn new() -> Self {
-        Self
+        Self {
+            allow_task_targets: true,
+        }
+    }
+
+    /// 只允许原父Agent和已存在的execution地址，不改变消息队列/消费边界。
+    pub fn invocations_only() -> Self {
+        Self {
+            allow_task_targets: false,
+        }
     }
 }
 
 impl Default for SubagentMessageTool {
     fn default() -> Self {
-        Self
+        Self::new()
     }
 }
 
@@ -62,7 +75,7 @@ impl Tool for SubagentMessageTool {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "direction": {
@@ -90,7 +103,13 @@ impl Tool for SubagentMessageTool {
             },
             "required": ["direction", "text"],
             "additionalProperties": false
-        })
+        });
+        if !self.allow_task_targets
+            && let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        {
+            properties.remove("task_id");
+        }
+        schema
     }
 
     fn execute_with_context<'a>(
@@ -99,6 +118,14 @@ impl Tool for SubagentMessageTool {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, crate::error::Result<ToolResult>> {
         Box::pin(async move {
+            // 检查显式输入而非有效字符串，避免空值或混合地址重新走图分支。
+            // 这是宿主选择的能力合同，不是用户交互权限门控。
+            if !self.allow_task_targets && parameters.contains_key("task_id") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "this Subagent message instance does not support task-addressed delivery; use an actual execution_id",
+                ).into());
+            }
             let Some(lineage) = ctx.subagent_lineage.clone() else {
                 return Ok(ToolResult::error(
                     "subagent_message is only available inside a dispatched Subagent",
@@ -165,9 +192,11 @@ impl Tool for SubagentMessageTool {
                             echo_core::tools::SubagentPeerAddress::ByTaskId(task_id)
                         }
                         _ => {
-                            return Ok(ToolResult::error(
-                                "sibling direction requires exactly one of execution_id / task_id",
-                            ));
+                            return Ok(ToolResult::error(if self.allow_task_targets {
+                                "sibling direction requires exactly one of execution_id / task_id"
+                            } else {
+                                "sibling direction requires an actual execution_id"
+                            }));
                         }
                     };
                     SubagentUplinkTarget::Sibling { to, text }
@@ -292,5 +321,237 @@ mod tests {
         let tool = SubagentListTool::new(std::sync::Arc::new(SubagentRegistry::new()));
         let schema = tool.parameters();
         assert!(schema.get("required").is_none());
+    }
+
+    fn message_context(uplink: echo_core::tools::SubagentUplinkFn) -> ToolContext {
+        ToolContext {
+            subagent_lineage: Some(echo_core::tools::SubagentLineage {
+                agent_name: Some("sender".into()),
+                execution_id: Some("sender-execution".into()),
+                parent_agent: Some("coordinator".into()),
+                parent_execution_id: Some("parent-execution".into()),
+                agent_path: Some("root/sender".into()),
+                ..Default::default()
+            }),
+            uplink: Some(uplink),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn invocation_only_schema_keeps_live_targets_and_default_retains_graph_targets() {
+        for tool in [SubagentMessageTool::new(), SubagentMessageTool::default()] {
+            assert!(tool.parameters().pointer("/properties/task_id").is_some());
+        }
+        let schema = SubagentMessageTool::invocations_only().parameters();
+        assert!(schema.pointer("/properties/task_id").is_none());
+        for field in ["direction", "text", "intent", "execution_id"] {
+            assert!(
+                schema
+                    .get("properties")
+                    .and_then(|properties| properties.get(field))
+                    .is_some(),
+                "missing {field}"
+            );
+        }
+        assert_eq!(
+            schema.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn invocation_only_rejects_every_explicit_task_target_before_uplink()
+    -> crate::error::Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let uplink: echo_core::tools::SubagentUplinkFn = Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                echo_core::tools::SubagentUplinkReceipt {
+                    accepted: true,
+                    status: "must_not_queue".into(),
+                    detail: "".into(),
+                }
+            })
+        });
+        let context = message_context(uplink);
+        let tool = SubagentMessageTool::invocations_only();
+        for direction in ["parent", "sibling"] {
+            for value in [json!("pending-node"), json!(""), Value::Null, json!(7)] {
+                let parameters = [
+                    ("direction".into(), json!(direction)),
+                    ("text".into(), json!("do not enqueue this")),
+                    ("task_id".into(), value),
+                    ("execution_id".into(), json!("actual-execution")),
+                ]
+                .into_iter()
+                .collect();
+                let result = tool.execute_with_context(parameters, &context).await;
+                assert!(
+                    matches!(result,Err(crate::error::ReactError::Io(error)) if error.kind()==std::io::ErrorKind::Unsupported)
+                );
+            }
+        }
+        let context = ToolContext::default();
+        let parameters = [("task_id".into(), json!("absent-node"))]
+            .into_iter()
+            .collect();
+        assert!(
+            matches!(tool.execute_with_context(parameters,&context).await,Err(crate::error::ReactError::Io(error)) if error.kind()==std::io::ErrorKind::Unsupported)
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Unsupported addressing must not call an uplink or create a message"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invocation_only_parent_intents_and_live_execution_keep_original_queue_receipts()
+    -> crate::error::Result<()> {
+        use std::sync::{Arc, Mutex};
+        let messages = Arc::new(Mutex::new(Vec::<SubagentUplinkMessage>::new()));
+        let observed = Arc::clone(&messages);
+        let uplink: echo_core::tools::SubagentUplinkFn = Arc::new(move |message| {
+            observed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(message);
+            Box::pin(async {
+                echo_core::tools::SubagentUplinkReceipt {
+                    accepted: true,
+                    status: "queued_at_original_safe_boundary".into(),
+                    detail: "accepted is not read or completed".into(),
+                }
+            })
+        });
+        let context = message_context(uplink);
+        let tool = SubagentMessageTool::invocations_only();
+        for intent in ["report", "escalate"] {
+            let result = tool
+                .execute_with_context(
+                    [
+                        ("direction".into(), json!("parent")),
+                        ("intent".into(), json!(intent)),
+                        ("text".into(), json!("原消息🧭")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    &context,
+                )
+                .await?;
+            assert!(result.success);
+            let receipt: Value = serde_json::from_str(&result.output)?;
+            assert_eq!(receipt.get("accepted"), Some(&Value::Bool(true)));
+            assert_eq!(
+                receipt.get("status").and_then(Value::as_str),
+                Some("queued_at_original_safe_boundary")
+            );
+        }
+        let result = tool
+            .execute_with_context(
+                [
+                    ("direction".into(), json!("sibling")),
+                    ("execution_id".into(), json!("actual-peer")),
+                    ("text".into(), json!("原消息🧭")),
+                ]
+                .into_iter()
+                .collect(),
+                &context,
+            )
+            .await?;
+        assert!(result.success);
+        let messages = messages.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(
+            messages.len(),
+            3,
+            "each accepted tool call forwards its original message once"
+        );
+        assert!(
+            matches!(messages.first().map(|message|&message.target),Some(SubagentUplinkTarget::Parent {kind:SubagentUplinkKind::Report,text}) if text=="原消息🧭")
+        );
+        assert!(
+            matches!(messages.get(1).map(|message|&message.target),Some(SubagentUplinkTarget::Parent {kind:SubagentUplinkKind::Escalate,text}) if text=="原消息🧭")
+        );
+        assert!(
+            matches!(messages.get(2).map(|message|&message.target),Some(SubagentUplinkTarget::Sibling {to:echo_core::tools::SubagentPeerAddress::ByExecutionId(id),text}) if id=="actual-peer" && text=="原消息🧭")
+        );
+        assert!(messages.iter().all(|message|message.from==context.subagent_lineage.clone().unwrap_or_default()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_target_uses_original_guidance_and_cannot_consume_same_attempt_twice()
+    -> crate::error::Result<()> {
+        use crate::agent::subagent::{SubagentAttemptIdentity, SubagentStatus};
+        use std::sync::Arc;
+        let registry = Arc::new(SubagentRegistry::new());
+        let control = Arc::clone(registry.control_registry());
+        let queued = Arc::clone(&control);
+        let uplink: echo_core::tools::SubagentUplinkFn = Arc::new(move |message| {
+            let queued = Arc::clone(&queued);
+            Box::pin(async move {
+                let accepted = match message.target {
+                    SubagentUplinkTarget::Sibling {
+                        to: echo_core::tools::SubagentPeerAddress::ByTaskId(id),
+                        text,
+                    } => queued
+                        .queue_guidance_scoped("independent-graph", "run", &id, 1, text)
+                        .is_ok(),
+                    _ => false,
+                };
+                echo_core::tools::SubagentUplinkReceipt {
+                    accepted,
+                    status: "original_graph_queue".into(),
+                    detail: "queue only".into(),
+                }
+            })
+        });
+        let result = SubagentMessageTool::default()
+            .execute_with_context(
+                [
+                    ("direction".into(), json!("sibling")),
+                    ("task_id".into(), json!("future-node")),
+                    ("text".into(), json!("原图消息")),
+                ]
+                .into_iter()
+                .collect(),
+                &message_context(uplink),
+            )
+            .await?;
+        assert!(result.success);
+        let receipt: Value = serde_json::from_str(&result.output)?;
+        assert_eq!(receipt.get("accepted"), Some(&Value::Bool(true)));
+        let identity = SubagentAttemptIdentity::for_runtime_scope(
+            "independent-graph",
+            "run",
+            "future-node",
+            "actual-attempt",
+            1,
+        )
+        .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+        let admission = control
+            .admit(identity.clone(), echo_core::agent::CancellationToken::new())
+            .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+        assert_eq!(admission.guidance, vec!["原图消息".to_string()]);
+        assert!(
+            control
+                .admit(identity, echo_core::agent::CancellationToken::new())
+                .is_err(),
+            "the same attempt cannot reclaim the queued message"
+        );
+        assert!(
+            control
+                .queue_guidance_scoped("independent-graph", "run", "future-node", 1, "late")
+                .is_err()
+        );
+        admission.settle(SubagentStatus::Completed);
+        Ok(())
     }
 }

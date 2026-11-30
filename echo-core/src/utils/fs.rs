@@ -22,6 +22,18 @@ impl Drop for ExclusiveFileLease {
     }
 }
 
+/// Lifetime-held shared lease; exclusive retirement waits for every holder.
+#[derive(Debug)]
+pub struct SharedFileLease {
+    file: std::fs::File,
+}
+
+impl Drop for SharedFileLease {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Create a directory tree and durably publish every newly created ancestor.
 ///
 /// Creation proceeds from the nearest existing ancestor toward `path`. Each
@@ -198,6 +210,58 @@ fn create_dir_all_durable_with(
 pub fn try_exclusive_file_lease(authority_path: &Path) -> std::io::Result<ExclusiveFileLease> {
     use fs2::FileExt;
 
+    let (path, file) = open_authority_lease_file(authority_path)?;
+    file.try_lock_exclusive().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "file-backed authority {} is already open in another process: {error}",
+                authority_path.display()
+            ),
+        )
+    })?;
+    Ok(ExclusiveFileLease { file, path })
+}
+
+/// Allow concurrent users while excluding an authority's destructive cleanup.
+///
+/// The stable sidecar is shared with `try_exclusive_file_lease` and must never
+/// be unlinked during cleanup: existing holders and future openers must lock
+/// the same file. This is an advisory protocol for cooperating owners.
+pub fn try_shared_file_lease(authority_path: &Path) -> std::io::Result<SharedFileLease> {
+    let (_, file) = open_authority_lease_file(authority_path)?;
+    lock_shared_authority_file(authority_path, file)
+}
+
+/// Acquire the same shared lease without creating an absent parent directory.
+///
+/// Existing-file callers first bind their authority's physical file and retain
+/// that guard through admission. A concurrent directory removal must fail this
+/// open instead of recreating an empty authority namespace.
+pub fn try_shared_file_lease_existing_parent(
+    authority_path: &Path,
+) -> std::io::Result<SharedFileLease> {
+    let (_, file) = open_authority_lease_file_in_parent(authority_path)?;
+    lock_shared_authority_file(authority_path, file)
+}
+
+fn lock_shared_authority_file(
+    authority_path: &Path,
+    file: std::fs::File,
+) -> std::io::Result<SharedFileLease> {
+    fs2::FileExt::try_lock_shared(&file).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "authority {} has an active exclusive cleanup lease: {error}",
+                authority_path.display()
+            ),
+        )
+    })?;
+    Ok(SharedFileLease { file })
+}
+
+fn open_authority_lease_file(authority_path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let parent = authority_path.parent().ok_or_else(|| {
         std::io::Error::other(format!(
             "authority path has no parent: {}",
@@ -205,6 +269,18 @@ pub fn try_exclusive_file_lease(authority_path: &Path) -> std::io::Result<Exclus
         ))
     })?;
     std::fs::create_dir_all(parent)?;
+    open_authority_lease_file_in_parent(authority_path)
+}
+
+fn open_authority_lease_file_in_parent(
+    authority_path: &Path,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let parent = authority_path.parent().ok_or_else(|| {
+        std::io::Error::other(format!(
+            "authority path has no parent: {}",
+            authority_path.display()
+        ))
+    })?;
     let name = authority_path
         .file_name()
         .and_then(|value| value.to_str())
@@ -216,16 +292,7 @@ pub fn try_exclusive_file_lease(authority_path: &Path) -> std::io::Result<Exclus
         .read(true)
         .write(true)
         .open(&path)?;
-    file.try_lock_exclusive().map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "file-backed authority {} is already open in another process: {error}",
-                authority_path.display()
-            ),
-        )
-    })?;
-    Ok(ExclusiveFileLease { file, path })
+    Ok((path, file))
 }
 
 /// Validate an external identifier before using it as one filesystem segment.

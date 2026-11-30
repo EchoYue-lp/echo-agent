@@ -23,6 +23,18 @@ use std::sync::Arc;
 const TOOL_OUTPUT_PREVIEW_CHARS: usize = 500;
 const TOOL_OUTPUT_SPILL_FAILURE_FALLBACK_TOKENS: usize = 8_000;
 
+#[cfg(all(test, feature = "human-loop"))]
+#[path = "snapshot/hitl_scope_tests.rs"]
+mod hitl_scope_tests;
+
+#[cfg(test)]
+#[path = "snapshot/terminal_result_tests.rs"]
+mod terminal_result_tests;
+
+#[cfg(all(test, feature = "human-loop", feature = "sqlite"))]
+#[path = "snapshot/permission_scope_tests.rs"]
+mod permission_scope_tests;
+
 /// Result of applying the run-scoped output budget to one tool result.
 pub(crate) struct ProcessedToolOutput {
     pub output: String,
@@ -165,7 +177,7 @@ pub(crate) fn derive_context_view_checkpoint(
             "checkpoint recovery cannot overwrite pending projection",
         ));
     }
-    let cursor = if let Some(cursor) = payload.transcript_projection {
+    let cursor = if let Some(cursor) = payload.transcript_projection.clone() {
         let mut derived = TranscriptProjectionCursor::default();
         derived.restore(cursor);
         let projected = crate::memory::project_messages(
@@ -178,7 +190,7 @@ pub(crate) fn derive_context_view_checkpoint(
         None
     };
     let mut checkpoint = source.clone();
-    checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(messages, cursor)?;
+    checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(messages, cursor)?;
     checkpoint.restore_runtime_payload()?;
     Ok(checkpoint)
 }
@@ -805,9 +817,16 @@ pub struct AgentRunSnapshot {
     skill_activation: crate::skills::SkillActivationHandle,
     /// Guard / safety state.
     pub guard: Arc<GuardRuntime>,
+    /// Optional display-only observer of this exact invocation; never persisted
+    /// or copied from Agent configuration into classifiers/critics/Subagents.
+    pub(crate) assistant_preview: Option<Arc<crate::agent::react::run::preview::PreviewObserver>>,
     /// Snapshot manager (from memory subsystem).
     pub snapshot_manager: Arc<std::sync::RwLock<Option<SnapshotManager>>>,
     transcript_generation_id: Option<String>,
+    // New snapshot executions start unpinned; clones retain this exact
+    // producer-issued conversation/epoch authority through tool spawns.
+    permission_conversation_authority:
+        Arc<std::sync::Mutex<Option<crate::memory::ConversationProjectionAuthority>>>,
     transcript_projection_cursor: Arc<tokio::sync::Mutex<TranscriptProjectionCursor>>,
     runtime_state_version: Arc<tokio::sync::Mutex<Option<crate::state::RuntimeStateVersion>>>,
     runtime_state_hydration:
@@ -867,6 +886,20 @@ pub struct AgentRunSnapshot {
     pub external_uplink: Option<echo_core::tools::SubagentUplinkFn>,
     /// Opaque ownership tokens retained for this invocation and its tools.
     pub resource_guards: Vec<echo_core::tools::InvocationResourceGuard>,
+    pub delegation_scope: Option<Arc<dyn echo_core::tools::DelegationScope>>,
+    pub agent_session_id: Option<String>,
+    pub parent_conversation_id: Option<String>,
+    pub parent_turn_id: Option<String>,
+    pub parent_message_id: Option<String>,
+    /// 显式继续已有子会话；宿主必须核对原持久目标存在。
+    pub agent_session_resume: bool,
+    /// Captured only by this invocation; application task resources never live
+    /// on the shared Agent or in an opaque ownership token.
+    pub(crate) tool_execution_scope: Option<Arc<dyn echo_core::tools::ToolExecutionScope>>,
+    /// Invocation transport captured before any owned execution task is spawned.
+    /// The shared ToolManager and PermissionService are never its authority.
+    #[cfg(feature = "human-loop")]
+    pub(crate) approval_provider: Option<Arc<dyn crate::human_loop::HumanLoopProvider>>,
     /// Permission service (human-in-the-loop).
     #[cfg(feature = "human-loop")]
     pub permission_service: Option<Arc<crate::human_loop::PermissionService>>,
@@ -942,6 +975,7 @@ impl PreparedContextCompaction<'_> {
         temporary: Option<&dyn crate::compression::ContextCompressor>,
     ) -> crate::error::Result<()> {
         let snapshot = self.snapshot;
+        snapshot.require_window_runtime_identity(&self.hydration)?;
         let messages = self.context_mut()?.messages().to_vec();
         let managed = snapshot.conversation_store.is_some();
         let generation = snapshot.transcript_generation_id.as_deref();
@@ -1155,7 +1189,7 @@ impl<'a> AgentPersistenceCoordinator<'a> {
         conversation_id: &str,
     ) -> crate::error::Result<crate::memory::ConversationProjectionEpochReceipt> {
         let _stage = crate::state::PersistenceStage::new(self.call_context, "epoch");
-        tokio::time::timeout_at(
+        let receipt = tokio::time::timeout_at(
             self.deadline,
             store.ensure_projection_epoch_with_context(
                 self.call_context,
@@ -1171,7 +1205,18 @@ impl<'a> AgentPersistenceCoordinator<'a> {
             ),
         )
         .await
-        .map_err(|_| persistence_deadline_error("conversation epoch acquisition"))?
+        .map_err(|_| persistence_deadline_error("conversation epoch acquisition"))??;
+        if matches!(
+            receipt.status,
+            crate::memory::ConversationProjectionEpochStatus::Created
+                | crate::memory::ConversationProjectionEpochStatus::AdoptedLegacy
+                | crate::memory::ConversationProjectionEpochStatus::Existing
+                | crate::memory::ConversationProjectionEpochStatus::Recreated
+        ) {
+            self.snapshot
+                .pin_permission_conversation_authority(&receipt.authority)?;
+        }
+        Ok(receipt)
     }
 
     async fn current_runtime_state(
@@ -1262,7 +1307,20 @@ impl<'a> AgentPersistenceCoordinator<'a> {
         pending: Option<crate::state::PendingTranscriptProjection>,
     ) -> crate::error::Result<crate::state::AgentCheckpoint> {
         let freeze = crate::state::PersistenceStage::new(self.call_context, "freeze");
-        let messages = context.lock().await.messages().to_vec();
+        let window = context.lock().await;
+        let hydration = self
+            .snapshot
+            .runtime_state_hydration
+            .try_lock()
+            .map_err(|_| {
+                persistence_configuration_error(
+                    "runtime hydration is changing while freezing the window",
+                )
+            })?;
+        self.snapshot.require_window_runtime_identity(&hydration)?;
+        let messages = window.messages().to_vec();
+        drop(hydration);
+        drop(window);
         drop(freeze);
         self.build_frozen_checkpoint(messages, blocked_reason, cursor, pending)
     }
@@ -1281,11 +1339,11 @@ impl<'a> AgentPersistenceCoordinator<'a> {
             .as_ref()
             .ok_or_else(|| persistence_configuration_error("missing runtime-state identity"))?;
         let _stage = crate::state::PersistenceStage::new(self.call_context, "serialize");
-        let messages_json =
-            crate::state::AgentCheckpoint::serialize_managed_payload(messages, cursor, pending)?;
+        let payload =
+            crate::state::AgentCheckpoint::prepare_managed_payload(messages, cursor, pending)?;
         Ok(crate::state::AgentCheckpoint {
             conversation_id: runtime_state_id.clone(),
-            messages_json,
+            payload,
 
             active_skills: self.snapshot.active_skill_names(),
             blocked_reason,
@@ -1323,16 +1381,9 @@ impl<'a> AgentPersistenceCoordinator<'a> {
         &self,
         current: Option<&crate::state::ManagedRuntimeStateSnapshot>,
     ) -> crate::error::Result<()> {
-        if matches!(
-            *self.snapshot.runtime_state_hydration.lock().await,
-            crate::agent::react::subsystems::memory::RuntimeStateHydration::Hydrating(_)
-        ) {
-            return Err(
-                echo_core::error::RuntimeStateError::ManagedStateRequiresCas(
-                    "context transformation requires authoritative runtime hydration".to_string(),
-                )
-                .into(),
-            );
+        {
+            let hydration = self.snapshot.runtime_state_hydration.lock().await;
+            self.snapshot.require_window_runtime_identity(&hydration)?;
         }
         let durable = Self::authority_version(current);
         let mut hydrated = self.snapshot.runtime_state_version.lock().await;
@@ -1430,9 +1481,12 @@ impl<'a> AgentPersistenceCoordinator<'a> {
         let runtime_state_id = request.runtime_state_id.clone();
         let mut in_memory_cursor = self.snapshot.transcript_projection_cursor.lock().await;
         let mut version = self.snapshot.runtime_state_version.lock().await;
+        let hydration = self.snapshot.runtime_state_hydration.lock().await;
+        self.snapshot.require_window_runtime_identity(&hydration)?;
         let receipt = self.save_frozen_checkpoint(runtime_store, request).await?;
         in_memory_cursor.restore(cursor);
         *version = Some(receipt.version);
+        drop(hydration);
         drop(version);
         drop(in_memory_cursor);
         self.snapshot
@@ -1570,7 +1624,20 @@ impl<'a> AgentPersistenceCoordinator<'a> {
         self.require_hydrated_base(current.as_ref()).await?;
 
         let freeze = crate::state::PersistenceStage::new(self.call_context, "freeze");
-        let all_messages = context.lock().await.messages().to_vec();
+        let window = context.lock().await;
+        let hydration = self
+            .snapshot
+            .runtime_state_hydration
+            .try_lock()
+            .map_err(|_| {
+                persistence_configuration_error(
+                    "runtime hydration is changing while freezing the window",
+                )
+            })?;
+        self.snapshot.require_window_runtime_identity(&hydration)?;
+        let all_messages = window.messages().to_vec();
+        drop(hydration);
+        drop(window);
         drop(freeze);
         let project = crate::state::PersistenceStage::new(self.call_context, "project");
         let visible_messages = filter_user_visible_transcript(&all_messages);
@@ -1673,26 +1740,137 @@ impl<'a> AgentPersistenceCoordinator<'a> {
                 Some(cursor_before),
                 Some(pending.clone()),
             )?;
-            let prepare_stage =
-                crate::state::PersistenceStage::new(self.call_context, "prepare_cas");
-            let prepare_receipt = tokio::time::timeout_at(
+            let request = crate::state::RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: scope_id.to_string(),
+                runtime_state_id: runtime_state_id.to_string(),
+                conversation_epoch: Some(epoch.authority.epoch),
+                expected_scope_revision: scope_revision,
+                expected_state_version: expected.clone(),
+                checkpoint: checkpoint.clone(),
+            };
+            let joint_stage =
+                crate::state::PersistenceStage::new(self.call_context, "joint_commit");
+            let joint = tokio::time::timeout_at(
                 self.deadline,
-                runtime_store.compare_and_save_checkpoint_with_context(
+                runtime_store.commit_transcript_checkpoint_with_context(
                     self.call_context,
-                    crate::state::RuntimeCheckpointCasRequest {
-                        managed_import: None,
-                        scope_id: scope_id.to_string(),
-                        runtime_state_id: runtime_state_id.to_string(),
-                        conversation_epoch: Some(epoch.authority.epoch),
-                        expected_scope_revision: scope_revision,
-                        expected_state_version: expected.clone(),
-                        checkpoint: checkpoint.clone(),
-                    },
+                    conversation_store.as_ref(),
+                    &request,
                 ),
             )
             .await
-            .map_err(|_| persistence_deadline_error("pending checkpoint prepare"))??;
-            drop(prepare_stage);
+            .map_err(|_| persistence_deadline_error("joint transcript checkpoint"))??;
+            drop(joint_stage);
+            let prepare_receipt = match joint {
+                Some(crate::state::RuntimeTranscriptCommitOutcome::Committed {
+                    runtime,
+                    projection,
+                }) => {
+                    let expected_final_revision = pending.base_runtime_revision.checked_add(1);
+                    let expected_final_scope = scope_revision.checked_add(2);
+                    if !matches!(
+                        runtime.status,
+                        crate::state::RuntimeCheckpointCasStatus::Applied
+                            | crate::state::RuntimeCheckpointCasStatus::AlreadyCurrent
+                    ) || runtime.scope.scope_id != scope_id
+                        || runtime.runtime_state_id != runtime_state_id
+                        || runtime.scope.conversation_epoch != Some(epoch.authority.epoch)
+                        || runtime.scope.lifecycle != crate::state::RuntimeScopeLifecycle::Active
+                        || Some(runtime.scope.revision) != expected_final_scope
+                        || !matches!(runtime.version, crate::state::RuntimeStateVersion::Managed { revision } if Some(revision) == expected_final_revision)
+                        || projection.operation_id != batch.operation_id
+                        || projection.payload_digest != batch.payload_digest
+                        || projection.authority.conversation_id != scope_id
+                        || projection.authority.epoch != epoch.authority.epoch
+                        || projection.authority.lifecycle
+                            != crate::memory::ConversationProjectionLifecycle::Live
+                        || !matches!(
+                            projection.status,
+                            crate::memory::TranscriptProjectionApplyStatus::Applied
+                                | crate::memory::TranscriptProjectionApplyStatus::AlreadyApplied
+                        )
+                    {
+                        return Err(persistence_configuration_error(
+                            "joint commit receipt does not match the frozen request",
+                        ));
+                    }
+                    self.snapshot
+                        .transcript_projection_cursor
+                        .lock()
+                        .await
+                        .restore(pending.cursor_after.clone());
+                    *self.snapshot.runtime_state_version.lock().await = Some(runtime.version);
+                    self.snapshot
+                        .record_checkpoint_event(runtime_state_id)
+                        .await;
+                    return Ok(settlement(
+                        crate::memory::TranscriptProjectionSettlementStatus::Settled,
+                        Some(batch.operation_id),
+                        Some(scope_id.to_string()),
+                        Some(generation_id.to_string()),
+                        prepare_attempt,
+                        None,
+                        None,
+                    ));
+                }
+                Some(crate::state::RuntimeTranscriptCommitOutcome::RuntimeRejected(receipt)) => {
+                    if receipt.scope.scope_id != scope_id
+                        || receipt.runtime_state_id != runtime_state_id
+                        || matches!(
+                            receipt.status,
+                            crate::state::RuntimeCheckpointCasStatus::Applied
+                                | crate::state::RuntimeCheckpointCasStatus::AlreadyCurrent
+                        )
+                    {
+                        return Err(persistence_configuration_error(
+                            "joint rejection contains an invalid runtime receipt",
+                        ));
+                    }
+                    receipt
+                }
+                Some(crate::state::RuntimeTranscriptCommitOutcome::ProjectionRejected(receipt)) => {
+                    if receipt.operation_id != batch.operation_id
+                        || receipt.payload_digest != batch.payload_digest
+                        || receipt.authority.conversation_id != scope_id
+                        || matches!(
+                            receipt.status,
+                            crate::memory::TranscriptProjectionApplyStatus::Applied
+                                | crate::memory::TranscriptProjectionApplyStatus::AlreadyApplied
+                        )
+                    {
+                        return Err(persistence_configuration_error(
+                            "joint rejection contains an invalid projection receipt",
+                        ));
+                    }
+                    *self.snapshot.runtime_state_version.lock().await = None;
+                    return Ok(settlement(
+                        crate::memory::TranscriptProjectionSettlementStatus::Conflict,
+                        Some(batch.operation_id),
+                        Some(scope_id.to_string()),
+                        Some(generation_id.to_string()),
+                        prepare_attempt,
+                        Some(crate::memory::TranscriptProjectionErrorClass::SemanticConflict),
+                        Some(format!(
+                            "joint transcript checkpoint rejected: {:?}",
+                            receipt.status
+                        )),
+                    ));
+                }
+                None => {
+                    let prepare_stage =
+                        crate::state::PersistenceStage::new(self.call_context, "prepare_cas");
+                    let receipt = tokio::time::timeout_at(
+                        self.deadline,
+                        runtime_store
+                            .compare_and_save_checkpoint_with_context(self.call_context, request),
+                    )
+                    .await
+                    .map_err(|_| persistence_deadline_error("pending checkpoint prepare"))??;
+                    drop(prepare_stage);
+                    receipt
+                }
+            };
             match prepare_receipt.status {
                 crate::state::RuntimeCheckpointCasStatus::Applied
                 | crate::state::RuntimeCheckpointCasStatus::AlreadyCurrent => {
@@ -1887,7 +2065,7 @@ impl<'a> AgentPersistenceCoordinator<'a> {
         let Some(checkpoint) = state.checkpoint.as_ref() else {
             return Ok((None, None));
         };
-        let payload = checkpoint.restore_managed_runtime_payload()?;
+        let payload = checkpoint.restore_managed_runtime_payload()?.clone();
         if payload.pending_transcript_projection.is_none() {
             let checkpoint = state
                 .checkpoint
@@ -1963,8 +2141,7 @@ impl<'a> AgentPersistenceCoordinator<'a> {
                 // runtime-only恢复亦保留原cursor lineage；新view沿既有context-only派生，
                 // 不把未投递到ConversationStore的内容伪造为耐久transcript事实。
                 let messages = checkpoint.restore_messages()?;
-                checkpoint.messages_json =
-                    derive_context_view_checkpoint(current, messages)?.messages_json;
+                checkpoint.payload = derive_context_view_checkpoint(current, messages)?.payload;
             }
             let receipt = self
                 .save_frozen_checkpoint_observed(
@@ -2023,6 +2200,40 @@ fn settlement(
 }
 
 impl AgentRunSnapshot {
+    fn pin_permission_conversation_authority(
+        &self,
+        authority: &crate::memory::ConversationProjectionAuthority,
+    ) -> crate::error::Result<()> {
+        if self.config.conversation_id.as_deref() != Some(authority.conversation_id.as_str())
+            || authority.epoch == 0
+            || authority.lifecycle != crate::memory::ConversationProjectionLifecycle::Live
+        {
+            return Err(persistence_configuration_error(
+                "permission session authority differs from the original live conversation",
+            ));
+        }
+        let mut pinned = self.permission_conversation_authority.lock().map_err(|_| {
+            persistence_configuration_error("permission session authority lock is poisoned")
+        })?;
+        if let Some(original) = pinned.as_ref() {
+            // Revision is a mutable transcript coordinate, not a session boundary.
+            if original.conversation_id != authority.conversation_id
+                || original.epoch != authority.epoch
+                || original.lifecycle != authority.lifecycle
+            {
+                return Err(persistence_configuration_error(
+                    "permission session conversation or epoch changed during execution",
+                ));
+            }
+        } else {
+            if let Some(scope) = self.tool_execution_scope.as_ref() {
+                scope.pin_conversation_authority(authority)?;
+            }
+            *pinned = Some(authority.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_transcript_settlement_observed(&self) {
         self.transcript_settlement_observed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -2109,8 +2320,10 @@ impl AgentRunSnapshot {
             context: agent.memory.context.clone(),
             tools: Arc::new(tools),
             guard: Arc::new(GuardRuntime::from_agent(agent)),
+            assistant_preview: None,
             snapshot_manager: agent.memory.snapshot_manager.clone(),
             transcript_generation_id,
+            permission_conversation_authority: Arc::new(std::sync::Mutex::new(None)),
             transcript_projection_cursor: Arc::clone(&agent.memory.transcript_projection_cursor),
             runtime_state_version: Arc::clone(&agent.memory.runtime_state_version),
             runtime_state_hydration: Arc::clone(&agent.memory.runtime_state_hydration),
@@ -2145,6 +2358,13 @@ impl AgentRunSnapshot {
             external_delegation_policy,
             subagent_lineage: runtime.and_then(|context| context.subagent_lineage.clone()),
             external_uplink: runtime.and_then(|context| context.uplink.clone()),
+            delegation_scope: runtime.and_then(|context| context.delegation_scope.clone()),
+            agent_session_id: runtime.and_then(|context| context.agent_session_id.clone()),
+            parent_conversation_id: runtime
+                .and_then(|context| context.parent_conversation_id.clone()),
+            parent_turn_id: runtime.and_then(|context| context.parent_turn_id.clone()),
+            parent_message_id: runtime.and_then(|context| context.parent_message_id.clone()),
+            agent_session_resume: runtime.is_some_and(|context| context.agent_session_resume),
             resource_guards: {
                 let mut guards = runtime
                     .map(|runtime| runtime.resource_guards.clone())
@@ -2152,6 +2372,13 @@ impl AgentRunSnapshot {
                 guards.extend(invocation.resource_guards.iter().cloned());
                 guards
             },
+            tool_execution_scope: invocation.tool_execution_scope.clone(),
+            #[cfg(feature = "human-loop")]
+            approval_provider: agent
+                .approval
+                .invocation_provider
+                .clone()
+                .or_else(crate::human_loop::invocation_provider),
             #[cfg(feature = "human-loop")]
             permission_service: agent.approval.permission_service.clone(),
             #[cfg(feature = "human-loop")]
@@ -2645,6 +2872,75 @@ impl AgentRunSnapshot {
         Ok(settlement)
     }
 
+    fn require_window_runtime_identity(
+        &self,
+        hydration: &crate::agent::react::subsystems::memory::RuntimeStateHydration,
+    ) -> crate::error::Result<()> {
+        use crate::agent::react::subsystems::memory::RuntimeStateHydration;
+        match hydration {
+            RuntimeStateHydration::Hydrating(_) => Err(
+                echo_core::error::RuntimeStateError::ManagedStateRequiresCas(
+                    "context transformation requires authoritative runtime hydration".into(),
+                ).into(),
+            ),
+            RuntimeStateHydration::Hydrated(original)
+                if original.as_deref() != self.config.runtime_state_id.as_deref() => {
+                Err(echo_core::error::RuntimeStateError::ManagedStateRequiresCas(
+                    "in-memory window belongs to another runtime identity; restore it before saving".into(),
+                ).into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Called under the original execution mutex before manual hooks or saves.
+    /// A typed load proves the hydrated generation belongs to the requested
+    /// scope; equal numeric revisions alone do not establish this identity.
+    pub(crate) async fn validate_manual_compaction_identity(&self) -> crate::error::Result<()> {
+        use crate::agent::react::subsystems::memory::RuntimeStateHydration;
+        let coordinator = AgentPersistenceCoordinator::new(self)?;
+        let (scope, runtime, _) = coordinator.identities()?;
+        if runtime.trim().is_empty() || scope.trim().is_empty() {
+            return Err(persistence_configuration_error(
+                "manual persistence identity is empty",
+            ));
+        }
+        {
+            let hydration = self.runtime_state_hydration.lock().await;
+            if !matches!(&*hydration, RuntimeStateHydration::Hydrated(Some(id)) if id == runtime) {
+                return Err(persistence_configuration_error(
+                    "explicit manual compression requires the selected runtime to be restored first",
+                ));
+            }
+        }
+        let store = self.state_store.as_ref().ok_or_else(|| {
+            persistence_configuration_error(
+                "explicit manual compression requires runtime authority",
+            )
+        })?;
+        let (_, _, current) = coordinator
+            .current_runtime_state(store.as_ref(), scope, runtime)
+            .await?;
+        let current = current.ok_or_else(|| {
+            persistence_configuration_error(
+                "explicit manual compression has no hydrated runtime checkpoint",
+            )
+        })?;
+        if current.scope.scope_id != scope
+            || current.runtime_state_id != runtime
+            || current.scope.lifecycle != crate::state::RuntimeScopeLifecycle::Active
+            || current
+                .checkpoint
+                .as_ref()
+                .is_none_or(|checkpoint| checkpoint.conversation_id != runtime)
+        {
+            return Err(persistence_configuration_error(
+                "manual runtime authority does not match its original scope",
+            ));
+        }
+        coordinator.require_hydrated_base(Some(&current)).await
+    }
+
     /// Manual compression shares the same durable pre-compaction safe point.
     pub(crate) async fn prepare_manual_context_compaction(
         &self,
@@ -2668,6 +2964,7 @@ impl AgentRunSnapshot {
         let cursor = self.transcript_projection_cursor.lock().await;
         let version = self.runtime_state_version.lock().await;
         let hydration = self.runtime_state_hydration.lock().await;
+        self.require_window_runtime_identity(&hydration)?;
         if self.conversation_store.is_some() {
             let generation = self
                 .transcript_generation_id
@@ -2764,6 +3061,35 @@ impl AgentRunSnapshot {
         Option<echo_orchestration::human_loop::PermissionCheck>,
         echo_core::error::ReactError,
     > {
+        let host_permission_scope = if let Some(scope) = self.tool_execution_scope.as_ref() {
+            let authority = self
+                .permission_conversation_authority
+                .lock()
+                .map_err(|_| {
+                    persistence_configuration_error("permission session authority lock is poisoned")
+                })?
+                .clone();
+            if authority.as_ref().is_some_and(|authority| {
+                self.config.conversation_id.as_deref() != Some(authority.conversation_id.as_str())
+            }) {
+                return Err(persistence_configuration_error(
+                    "permission session conversation changed after the producer pin",
+                ));
+            }
+            let context = self.unstarted_tool_context(request_id, tool_name, input);
+            let identity = scope.permission_scope_id(&context, authority.as_ref())?;
+            if identity
+                .as_ref()
+                .is_some_and(|identity| identity.trim().is_empty())
+            {
+                return Err(crate::error::ReactError::Other(
+                    "host permission session identity must not be empty".into(),
+                ));
+            }
+            identity
+        } else {
+            None
+        };
         if let Some(ref service) = self.permission_service {
             let pending = {
                 let mut rules = self.pending_permission_rules.lock().await;
@@ -2806,12 +3132,18 @@ impl AgentRunSnapshot {
                 }
                 context
             };
-            let permission_scope_id = self
-                .config
-                .conversation_id
-                .as_deref()
-                .or(self.config.session_id.as_deref())
-                .map(|session| format!("{}:{}", self.config.agent_name, session));
+            let permission_scope_id = match host_permission_scope.as_deref() {
+                Some(scope) => Some(serde_json::to_string(&(
+                    self.config.agent_name.as_str(),
+                    scope,
+                ))?),
+                None => self
+                    .config
+                    .conversation_id
+                    .as_deref()
+                    .or(self.config.session_id.as_deref())
+                    .map(|session| format!("{}:{}", self.config.agent_name, session)),
+            };
             let permission_context = echo_orchestration::human_loop::PermissionInvocationContext {
                 scope_id: permission_scope_id,
                 request_id: Some(request_id.to_string()),
@@ -2858,6 +3190,7 @@ impl AgentRunSnapshot {
                         .await
                 }
             };
+            let check = self.with_approval_provider(check);
             tokio::pin!(check);
             let decision = if let Some(cancel) = self.cancel_token.as_ref() {
                 tokio::select! {
@@ -3432,6 +3765,95 @@ impl AgentRunSnapshot {
 
     // ── Tool execution (full pipeline) ───────────────────────────────
 
+    /// Rebuild routing from the snapshot value at the actual await boundary.
+    /// Tokio task-local state alone does not survive owned execution spawns.
+    async fn with_approval_provider<F: std::future::Future>(&self, future: F) -> F::Output {
+        #[cfg(feature = "human-loop")]
+        {
+            crate::human_loop::with_optional_invocation_provider(
+                self.approval_provider.clone(),
+                future,
+            )
+            .await
+        }
+        #[cfg(not(feature = "human-loop"))]
+        {
+            future.await
+        }
+    }
+
+    fn initial_tool_execution_context(
+        &self,
+        call_id: String,
+        tool_name: &str,
+        params: &crate::tools::ToolParameters,
+        input: &serde_json::Value,
+        stream_tx: Option<
+            tokio::sync::mpsc::Sender<crate::agent::react::run::pipeline::ToolPipelineEvent>,
+        >,
+    ) -> crate::agent::react::run::pipeline::ToolExecutionContext {
+        crate::agent::react::run::pipeline::ToolExecutionContext {
+            call_id,
+            requested_tool_name: tool_name.to_string(),
+            requested_input: input.clone(),
+            tool_name: tool_name.to_string(),
+            params: params.clone(),
+            input: input.clone(),
+            hook_messages: crate::agent::react::run::context::HookMessageBatches::default(),
+            result: None,
+            output: None,
+            audit_error_output: None,
+            blocked: false,
+            block_reason: None,
+            block_failure: None,
+            duration_ms: 0,
+            plan_mode: self.config.plan_mode,
+            permission_decision: None,
+            approval_receipt: None,
+            authorized_tool: None,
+            permission_mode_override: None,
+            rewrites: Vec::new(),
+            invocation_emitted: false,
+            callback_started: false,
+            execution_started: false,
+            interrupted_execution_error: None,
+            stream_tx,
+        }
+    }
+
+    /// Only the original wave's admission record can establish this boundary.
+    /// Policy callers must instead use their final rewritten context.
+    pub(crate) fn unstarted_tool_context(
+        &self,
+        call_id: &str,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> echo_core::tools::ToolContext {
+        let params = if let serde_json::Value::Object(args) = input {
+            args.clone().into_iter().collect()
+        } else {
+            crate::tools::ToolParameters::new()
+        };
+        let initial =
+            self.initial_tool_execution_context(call_id.to_owned(), name, &params, input, None);
+        crate::agent::react::run::pipeline::invocation_tool_context(&initial, self)
+    }
+
+    pub(crate) async fn save_logical_tool_result(
+        &self,
+        context: &echo_core::tools::ToolContext,
+        result: &ToolResult,
+    ) -> crate::error::Result<()> {
+        if let Some(scope) = self.tool_execution_scope.as_ref() {
+            scope.terminal_result(context, result).await.map_err(|error| {
+                crate::error::ReactError::Other(format!(
+                    "tool terminal result was not saved; original effects must not be retried automatically: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Execute a single tool call with the full policy pipeline:
     /// PreToolUse hooks → read-before-edit guard → execute → PostToolUse hooks → audit.
     ///
@@ -3460,35 +3882,13 @@ impl AgentRunSnapshot {
                     )
                 });
 
-            let mut ctx = crate::agent::react::run::pipeline::ToolExecutionContext {
-                call_id,
-                requested_tool_name: tool_name.to_string(),
-                requested_input: input.clone(),
-                tool_name: tool_name.to_string(),
-                params: params.clone(),
-                input: input.clone(),
-                hook_messages: crate::agent::react::run::context::HookMessageBatches::default(),
-                result: None,
-                output: None,
-                audit_error_output: None,
-                blocked: false,
-                block_reason: None,
-                block_failure: None,
-                duration_ms: 0,
-                plan_mode: self.config.plan_mode,
-                permission_decision: None,
-                approval_receipt: None,
-                authorized_tool: None,
-                permission_mode_override: None,
-                rewrites: Vec::new(),
-                invocation_emitted: false,
-                callback_started: false,
-                execution_started: false,
-                interrupted_execution_error: None,
-                stream_tx,
-            };
+            let mut ctx =
+                self.initial_tool_execution_context(call_id, tool_name, params, input, stream_tx);
 
-            let pipeline_result = match pipeline.run(&mut ctx, self).await {
+            let pipeline_result = match self
+                .with_approval_provider(pipeline.run(&mut ctx, self))
+                .await
+            {
                 Err(error @ crate::error::ReactError::ExecutionNotSettled { .. }) => {
                     return Err(ToolCallFailure {
                         name: ctx.tool_name,
@@ -3514,149 +3914,174 @@ impl AgentRunSnapshot {
                 }
             }
 
-            match pipeline_result {
-                Ok(()) => {
-                    // Check if execution was blocked
-                    if ctx.blocked {
-                        let reason = ctx
-                            .block_reason
-                            .unwrap_or_else(|| format!("Tool {} blocked", tool_name));
-                        let failure = ctx.block_failure.unwrap_or_else(|| {
-                            ToolFailure::new(crate::tools::ToolFailureCategory::Permanent)
-                        });
-                        let mut result = ctx.result.unwrap_or_else(|| {
-                            ToolResult::failure(failure.category, reason.clone())
-                                .with_failure(failure)
-                        });
-                        if let Some(output) = ctx.output {
-                            result.output = output;
-                        }
-                        self.record_skill_telemetry(
-                            tool_name,
-                            ctx.duration_ms,
-                            false,
-                            Some(reason.as_str()),
-                        );
-                        return Err(ToolCallFailure {
-                            name: ctx.tool_name.clone(),
-                            error: crate::error::ToolError::ExecutionFailed {
-                                tool: ctx.tool_name.clone(),
-                                message: reason,
+            let terminal_context =
+                crate::agent::react::run::pipeline::invocation_tool_context(&ctx, self);
+            let outcome = async {
+                match pipeline_result {
+                    Ok(()) => {
+                        // Check if execution was blocked
+                        if ctx.blocked {
+                            let reason = ctx
+                                .block_reason
+                                .unwrap_or_else(|| format!("Tool {} blocked", tool_name));
+                            let failure = ctx.block_failure.unwrap_or_else(|| {
+                                ToolFailure::new(crate::tools::ToolFailureCategory::Permanent)
+                            });
+                            let mut result = ctx.result.unwrap_or_else(|| {
+                                ToolResult::failure(failure.category, reason.clone())
+                                    .with_failure(failure)
+                            });
+                            if let Some(output) = ctx.output {
+                                result.output = output;
                             }
-                            .into(),
-                            result: Some(result),
-                        });
-                    }
-
-                    // Return the complete result after guard and output budgeting.
-                    if let Some(mut result) = ctx.result {
-                        if let Some(output) = ctx.output {
-                            result.output = output;
+                            self.record_skill_telemetry(
+                                tool_name,
+                                ctx.duration_ms,
+                                false,
+                                Some(reason.as_str()),
+                            );
+                            return Err(ToolCallFailure {
+                                name: ctx.tool_name.clone(),
+                                error: crate::error::ToolError::ExecutionFailed {
+                                    tool: ctx.tool_name.clone(),
+                                    message: reason,
+                                }
+                                .into(),
+                                result: Some(result),
+                            });
                         }
-                        if result.success {
+
+                        // Return the complete result after guard and output budgeting.
+                        if let Some(mut result) = ctx.result {
+                            if let Some(output) = ctx.output {
+                                result.output = output;
+                            }
+                            if result.success {
+                                let telemetry_tool_name = ctx.tool_name.clone();
+                                self.record_skill_telemetry(
+                                    &telemetry_tool_name,
+                                    ctx.duration_ms,
+                                    true,
+                                    None,
+                                );
+                                return Ok(ToolCallSuccess {
+                                    name: ctx.tool_name,
+                                    result,
+                                });
+                            }
+                            let message = result
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| result.output.clone());
+                            let failure = result.failure.clone().unwrap_or_else(|| {
+                                ToolFailure::new(crate::tools::ToolFailureCategory::Permanent)
+                            });
+                            result.error = Some(message.clone());
+                            result.failure = Some(failure);
                             let telemetry_tool_name = ctx.tool_name.clone();
                             self.record_skill_telemetry(
                                 &telemetry_tool_name,
                                 ctx.duration_ms,
-                                true,
-                                None,
+                                false,
+                                Some(message.as_str()),
                             );
-                            return Ok(ToolCallSuccess {
-                                name: ctx.tool_name,
-                                result,
+                            return Err(ToolCallFailure {
+                                name: ctx.tool_name.clone(),
+                                error: crate::error::ToolError::ExecutionFailed {
+                                    tool: ctx.tool_name.clone(),
+                                    message,
+                                }
+                                .into(),
+                                result: Some(result),
                             });
                         }
-                        let message = result
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| result.output.clone());
-                        let failure = result.failure.clone().unwrap_or_else(|| {
-                            ToolFailure::new(crate::tools::ToolFailureCategory::Permanent)
-                        });
-                        result.error = Some(message.clone());
-                        result.failure = Some(failure);
+                        let message = "Pipeline completed without result".to_string();
+                        self.record_skill_telemetry(
+                            tool_name,
+                            ctx.duration_ms,
+                            false,
+                            Some(message.as_str()),
+                        );
+                        Err(ToolCallFailure {
+                            name: ctx.tool_name,
+                            error: crate::error::ReactError::Other(message.clone()),
+                            result: Some(ToolResult::failure(
+                                crate::tools::ToolFailureCategory::Permanent,
+                                message,
+                            )),
+                        })
+                    }
+                    Err(error) => {
+                        let may_have_side_effects = self
+                            .tools
+                            .tool_manager
+                            .get_tool(tool_name)
+                            .is_none_or(|tool| {
+                                tool.risk_level() != crate::tools::ToolRiskLevel::ReadOnly
+                            });
+                        let failure = ToolFailure::from_error(&error, may_have_side_effects);
+                        let error_message = error.to_string();
+                        let result = if !ctx.callback_started
+                            && ctx.result.is_none()
+                            && !ctx.execution_started
+                            && self
+                                .cancel_token
+                                .as_ref()
+                                .is_some_and(|cancel| cancel.is_cancelled())
+                        {
+                            // The retained pre-execution owner has now really ended.
+                            // It never reached execution/trace stages, so use the
+                            // original interruption projector exactly once. Typed
+                            // unknown was already refused above, before this branch.
+                            self.settle_interrupted_tool_call(
+                                &ctx.call_id,
+                                &ctx.tool_name,
+                                &ctx.input,
+                                failure.category,
+                                &error_message,
+                                true,
+                            )
+                            .await
+                        } else {
+                            ToolResult::failure(failure.category, error_message.clone())
+                                .with_failure(failure)
+                        };
                         let telemetry_tool_name = ctx.tool_name.clone();
                         self.record_skill_telemetry(
                             &telemetry_tool_name,
                             ctx.duration_ms,
                             false,
-                            Some(message.as_str()),
+                            Some(error_message.as_str()),
                         );
-                        return Err(ToolCallFailure {
-                            name: ctx.tool_name.clone(),
-                            error: crate::error::ToolError::ExecutionFailed {
-                                tool: ctx.tool_name.clone(),
-                                message,
-                            }
-                            .into(),
+                        Err(ToolCallFailure {
+                            name: ctx.tool_name,
                             result: Some(result),
-                        });
+                            error,
+                        })
                     }
-                    let message = "Pipeline completed without result".to_string();
-                    self.record_skill_telemetry(
-                        tool_name,
-                        ctx.duration_ms,
-                        false,
-                        Some(message.as_str()),
-                    );
-                    Err(ToolCallFailure {
-                        name: ctx.tool_name,
-                        error: crate::error::ReactError::Other(message.clone()),
-                        result: Some(ToolResult::failure(
-                            crate::tools::ToolFailureCategory::Permanent,
-                            message,
-                        )),
-                    })
-                }
-                Err(error) => {
-                    let may_have_side_effects = self
-                        .tools
-                        .tool_manager
-                        .get_tool(tool_name)
-                        .is_none_or(|tool| {
-                            tool.risk_level() != crate::tools::ToolRiskLevel::ReadOnly
-                        });
-                    let failure = ToolFailure::from_error(&error, may_have_side_effects);
-                    let error_message = error.to_string();
-                    let result = if !ctx.callback_started
-                        && ctx.result.is_none()
-                        && !ctx.execution_started
-                        && self
-                            .cancel_token
-                            .as_ref()
-                            .is_some_and(|cancel| cancel.is_cancelled())
-                    {
-                        // The retained pre-execution owner has now really ended.
-                        // It never reached execution/trace stages, so use the
-                        // original interruption projector exactly once. Typed
-                        // unknown was already refused above, before this branch.
-                        self.settle_interrupted_tool_call(
-                            &ctx.call_id,
-                            &ctx.tool_name,
-                            &ctx.input,
-                            failure.category,
-                            &error_message,
-                            true,
-                        )
-                        .await
-                    } else {
-                        ToolResult::failure(failure.category, error_message.clone())
-                            .with_failure(failure)
-                    };
-                    let telemetry_tool_name = ctx.tool_name.clone();
-                    self.record_skill_telemetry(
-                        &telemetry_tool_name,
-                        ctx.duration_ms,
-                        false,
-                        Some(error_message.as_str()),
-                    );
-                    Err(ToolCallFailure {
-                        name: ctx.tool_name,
-                        result: Some(result),
-                        error,
-                    })
                 }
             }
+            .await;
+            let result = match &outcome {
+                Ok(success) => Some(&success.result),
+                Err(failure) => failure.result.as_ref(),
+            };
+            if let Some(result) = result
+                && let Err(error) = self
+                    .save_logical_tool_result(&terminal_context, result)
+                    .await
+            {
+                let name = match &outcome {
+                    Ok(success) => success.name.clone(),
+                    Err(failure) => failure.name.clone(),
+                };
+                return Err(ToolCallFailure {
+                    name,
+                    error,
+                    result: None,
+                });
+            }
+            outcome
         })
     }
 }
@@ -3818,6 +4243,13 @@ mod transcript_filter_tests {
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime_state_id: Some("runtime-incarnation".to_string()),
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: Some("product-conversation".to_string()),
                 run_id: None,
                 turn_id: None,
@@ -3915,6 +4347,203 @@ mod transcript_filter_tests {
         Ok(())
     }
 
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_coordinator_joint_save_cannot_publish_pending_without_transcript() -> Result<()>
+    {
+        use crate::memory::ConversationStore;
+        use crate::state::RuntimeStateStore;
+        let database = echo_state::sqlite::SqliteDatabase::open_in_memory(
+            echo_state::sqlite::DatabaseKind::Workspace,
+            "coordinator-test",
+            Some("workspace"),
+        )?;
+        let conversations = Arc::new(crate::memory::SqliteConversationStore::from_database(
+            database.clone(),
+        )?);
+        let runtime = Arc::new(crate::state::SqliteRuntimeStateStore::from_database(
+            database.clone(),
+        )?);
+        // A deferred FK is checked at physical COMMIT, not at savepoint release.
+        // It rejects the old prepare-only commit while allowing a joint append.
+        database.transaction_blocking(None, |connection| {
+            connection.execute_batch(
+                "CREATE TABLE echo_agent_joint_commit_probe (
+                    runtime_id TEXT PRIMARY KEY,
+                    expected_message_id INTEGER NOT NULL REFERENCES echo_agent_message(id)
+                        DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER echo_agent_joint_probe_insert AFTER INSERT ON echo_agent_agent_checkpoints
+                 WHEN NEW.conversation_id='joint-agent' AND NEW.pending_projection_content_id IS NOT NULL
+                 BEGIN
+                    INSERT INTO echo_agent_joint_commit_probe VALUES(NEW.conversation_id,
+                        COALESCE((SELECT seq FROM sqlite_sequence WHERE name='echo_agent_message'),0)+1)
+                    ON CONFLICT(runtime_id) DO UPDATE SET expected_message_id=excluded.expected_message_id;
+                 END;
+                 CREATE TRIGGER echo_agent_joint_probe_update AFTER UPDATE ON echo_agent_agent_checkpoints
+                 WHEN NEW.conversation_id='joint-agent' AND NEW.pending_projection_content_id IS NOT NULL
+                 BEGIN
+                    INSERT INTO echo_agent_joint_commit_probe VALUES(NEW.conversation_id,
+                        COALESCE((SELECT seq FROM sqlite_sequence WHERE name='echo_agent_message'),0)+1)
+                    ON CONFLICT(runtime_id) DO UPDATE SET expected_message_id=excluded.expected_message_id;
+                 END;"
+            ).map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        let id = "joint-agent";
+        conversations
+            .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+                conversation: crate::memory::NewConversation {
+                    conversation_id: id.into(),
+                    user_id: "default".into(),
+                    agent_type: None,
+                    title: None,
+                },
+                expected_tombstone_epoch: None,
+            })
+            .await?;
+        let control_messages = vec![Message::user("prepare control".into())];
+        let batch = crate::memory::TranscriptProjectionBatch::prepare(
+            id,
+            1,
+            id,
+            0,
+            crate::memory::project_messages(id, &control_messages)?,
+        )?;
+        let before = crate::state::TranscriptProjectionCheckpoint {
+            generation_id: id.into(),
+            next_ordinal: 0,
+            projected: Vec::new(),
+            context_only: None,
+        };
+        let after = crate::state::TranscriptProjectionCheckpoint {
+            generation_id: id.into(),
+            next_ordinal: 1,
+            context_only: None,
+            projected: vec![crate::state::TranscriptProjectionMessage {
+                ordinal: 0,
+                digest: crate::memory::transcript_projection_message_digest(
+                    &batch
+                        .items
+                        .first()
+                        .ok_or_else(|| {
+                            crate::error::ReactError::Other("control item missing".into())
+                        })?
+                        .message,
+                )?,
+            }],
+        };
+        let mut prepared = crate::state::AgentCheckpoint::new(id);
+        prepared.payload = crate::state::AgentCheckpoint::prepare_managed_payload(
+            control_messages,
+            Some(before.clone()),
+            Some(crate::state::PendingTranscriptProjection {
+                batch,
+                cursor_before: before,
+                cursor_after: after,
+                base_runtime_revision: 1,
+                prepared_at: chrono::Utc::now(),
+                attempt: 1,
+                last_attempt_class: None,
+                last_error: None,
+            }),
+        )?;
+        let rejected_prepare = runtime
+            .compare_and_save_checkpoint(crate::state::RuntimeCheckpointCasRequest {
+                managed_import: None,
+                scope_id: id.into(),
+                runtime_state_id: id.into(),
+                conversation_epoch: Some(1),
+                expected_scope_revision: 0,
+                expected_state_version: crate::state::RuntimeStateExpectedVersion::Absent,
+                checkpoint: prepared,
+            })
+            .await
+            .err()
+            .ok_or_else(|| {
+                crate::error::ReactError::Other(
+                    "prepare-only control unexpectedly committed".into(),
+                )
+            })?;
+        assert!(
+            rejected_prepare.to_string().contains("FOREIGN KEY"),
+            "{rejected_prepare}"
+        );
+        assert!(runtime.load_runtime_state(id, id).await?.is_none());
+        let mut agent = crate::agent::ReactAgent::new(
+            crate::agent::AgentConfig::new("test-model", "agent", "system").conversation_id(id),
+        );
+        agent.set_conversation_store(conversations.clone());
+        agent.set_state_store(runtime.clone());
+        let invocation = echo_core::agent::AgentInvocationContext {
+            runtime_state_id: Some(id.into()),
+            transcript_generation_id: Some(id.into()),
+            runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
+                conversation_id: Some(id.into()),
+                run_id: None,
+                turn_id: None,
+                execution_id: None,
+                isolation_id: None,
+                message_id: None,
+                cancel: None,
+                trace_sink: None,
+                delegation_policy: None,
+                resource_guards: Vec::new(),
+                subagent_lineage: None,
+                uplink: None,
+            }),
+            ..Default::default()
+        };
+        let snapshot = AgentRunSnapshot::from_agent_with_invocation(&agent, &invocation);
+        for (index, text) in ["first", "second"].into_iter().enumerate() {
+            agent
+                .memory
+                .context
+                .lock()
+                .await
+                .push(Message::user(text.into()));
+            let result = snapshot
+                .save_transcript_projection(&agent.memory.context, None)
+                .await?;
+            assert_eq!(
+                result.status,
+                crate::memory::TranscriptProjectionSettlementStatus::Settled
+            );
+            let expected = i64::try_from(index + 1)
+                .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
+            let witness: i64 = database.read_blocking(None, |connection| {
+                connection.query_row("SELECT expected_message_id FROM echo_agent_joint_commit_probe WHERE runtime_id='joint-agent'", [], |row| row.get(0))
+                    .map_err(|error| crate::error::ReactError::Other(error.to_string()))
+            })?;
+            assert_eq!(witness, expected);
+        }
+        assert_eq!(conversations.get_messages(id).await?.len(), 2);
+        let current = runtime
+            .load_runtime_state(id, id)
+            .await?
+            .ok_or_else(|| crate::error::ReactError::Other("coordinator state missing".into()))?;
+        assert_eq!(
+            current.version,
+            crate::state::RuntimeStateVersion::Managed { revision: 4 }
+        );
+        assert!(
+            current
+                .checkpoint
+                .ok_or_else(|| crate::error::ReactError::Other("checkpoint missing".into()))?
+                .payload
+                .pending_transcript_projection
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn checkpoint_save_indexes_product_scope_and_exact_reset_reclaims_runtime() -> Result<()>
     {
@@ -3936,6 +4565,13 @@ mod transcript_filter_tests {
             runtime_state_id: Some("runtime-incarnation".to_string()),
             transcript_generation_id: Some("runtime-incarnation".to_string()),
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: Some("product-conversation".to_string()),
                 run_id: None,
                 turn_id: None,
@@ -4020,6 +4656,13 @@ mod transcript_filter_tests {
         ));
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: Some("shared-identity".to_string()),
                 run_id: None,
                 turn_id: None,
@@ -4222,6 +4865,13 @@ mod transcript_filter_tests {
             runtime_state_id: None,
             transcript_generation_id: None,
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("run-atomic".to_string()),
                 turn_id: None,
@@ -4252,6 +4902,7 @@ mod transcript_filter_tests {
             resource_guards: vec![echo_core::tools::InvocationResourceGuard::new(
                 "invocation-guard".to_string(),
             )],
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
 

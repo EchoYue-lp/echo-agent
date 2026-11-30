@@ -199,6 +199,7 @@ impl Drop for ReactStreamTurnOwner {
 }
 
 struct ManagedAgentEventStream {
+    preview: Option<Arc<super::preview::PreviewObserver>>,
     receiver: tokio_stream::wrappers::ReceiverStream<Result<AgentEvent>>,
     cancel: crate::agent::CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -384,6 +385,9 @@ impl Stream for ManagedAgentEventStream {
 
 impl Drop for ManagedAgentEventStream {
     fn drop(&mut self) {
+        if let Some(preview) = self.preview.as_ref() {
+            preview.close(echo_core::agent::AssistantPreviewResetReason::ConsumerClosed);
+        }
         let Some(task) = self.task.take() else {
             return;
         };
@@ -408,10 +412,20 @@ impl Drop for ManagedAgentEventStream {
 
 impl ReactAgent {
     /// Channel-based streaming entry point. Returns `BoxStream<'static>`.
-    pub(crate) async fn run_stream_channel(
+    pub(crate) fn run_stream_channel(
         &self,
         init: StreamInit,
         mode: StreamMode,
+    ) -> impl Future<Output = Result<futures::stream::BoxStream<'static, Result<AgentEvent>>>> + '_
+    {
+        self.run_stream_channel_with_preview(init, mode, None)
+    }
+
+    pub(crate) async fn run_stream_channel_with_preview(
+        &self,
+        init: StreamInit,
+        mode: StreamMode,
+        preview: Option<echo_core::agent::AssistantPreviewSink>,
     ) -> Result<futures::stream::BoxStream<'static, Result<AgentEvent>>> {
         let buffer = self.config.stream_buffer_size;
         let (tx, rx) = mpsc::channel::<Result<AgentEvent>>(buffer);
@@ -794,6 +808,22 @@ impl ReactAgent {
         }
 
         let mut snap = AgentSnapshot::from_agent_with_invocation(self, &invocation);
+        let preview = preview
+            .filter(|_| {
+                snap.guard
+                    .guard_manager
+                    .as_ref()
+                    .is_none_or(|manager| manager.is_empty())
+            })
+            .filter(|_| {
+                !snap
+                    .config
+                    .response_format
+                    .as_ref()
+                    .is_some_and(crate::llm::ResponseFormat::is_json)
+            })
+            .map(super::preview::PreviewObserver::new);
+        snap.assistant_preview = preview.clone();
         snap.current_turn_id = Some(turn_id.clone());
         if snap.current_execution_id.is_none() {
             snap.current_execution_id = Some(format!("execution:{}", uuid::Uuid::new_v4()));
@@ -831,11 +861,17 @@ impl ReactAgent {
         preparation_owner.execution_id = observation_execution_id.clone();
         preparation_owner.resource_guards = snap.resource_guards.clone();
         let mut physical_owner = preparation_owner;
+        let preview_guard = preview.as_ref().map(|preview| preview.producer_guard());
+        // The invocation value crosses the same spawn boundary as the snapshot.
+        // Host task-locals are installed inside the producer, never rediscovered
+        // from a shared Agent or a parent task's ambient state.
+        let host_runtime = invocation.runtime.clone();
         let task = runtime.spawn(async move {
             // The same original resources survive either an explicit unknown
             // result or producer unwind; no parked replacement task is made.
-            match snap
-                .run_core_loop(
+            match crate::agent::host_scope::scope_host_execution(
+                host_runtime.as_ref(),
+                snap.run_core_loop(
                     context,
                     text,
                     message,
@@ -844,10 +880,16 @@ impl ReactAgent {
                     recalled,
                     true,
                     tx.clone(),
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(outcome) => physical_owner.settle(outcome),
+                Ok(outcome) => {
+                    if let Some(preview) = preview_guard.as_ref() {
+                        preview.finish(outcome);
+                    }
+                    physical_owner.settle(outcome);
+                }
                 Err(error) => {
                     if let crate::error::ReactError::ExecutionNotSettled {
                         run_id,
@@ -865,6 +907,9 @@ impl ReactAgent {
                     } else {
                         crate::agent::AgentSteerTurnOutcome::Failed
                     };
+                    if let Some(preview) = preview_guard.as_ref() {
+                        preview.finish(outcome);
+                    }
                     let settlement_already_observed =
                         failure_snapshot.transcript_settlement_was_observed();
                     if failure_snapshot.conversation_store.is_some() && !settlement_already_observed
@@ -892,6 +937,7 @@ impl ReactAgent {
         });
 
         Ok(Box::pin(ManagedAgentEventStream {
+            preview,
             receiver: tokio_stream::wrappers::ReceiverStream::new(rx),
             cancel: consumer_cancel,
             task: Some(task),
@@ -1784,6 +1830,7 @@ mod tests {
             producer_release.notified().await;
         });
         let mut stream = ManagedAgentEventStream {
+            preview: None,
             receiver: tokio_stream::wrappers::ReceiverStream::new(rx),
             cancel: crate::agent::CancellationToken::new(),
             task: Some(task),
@@ -1845,6 +1892,7 @@ mod tests {
         });
         let abort = task.abort_handle();
         let mut stream = ManagedAgentEventStream {
+            preview: None,
             receiver: tokio_stream::wrappers::ReceiverStream::new(rx),
             cancel: crate::agent::CancellationToken::new(),
             task: Some(task),
@@ -2502,7 +2550,7 @@ mod tests {
             runtime_root.path(),
         )?);
         let mut checkpoint = crate::state::AgentCheckpoint::new("unbound-generation");
-        checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_managed_payload(
+        checkpoint.payload = crate::state::AgentCheckpoint::prepare_managed_payload(
             vec![Message::system("system".to_string())],
             None,
             None,
@@ -2649,6 +2697,13 @@ mod tests {
         agent.set_run_store(store.clone());
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: Some("blocked-conversation".to_string()),
                 run_id: Some("blocked-parent".to_string()),
                 turn_id: Some("blocked-turn".to_string()),
@@ -3041,6 +3096,411 @@ mod tests {
             .expect("agent builds")
     }
 
+    mod tool_execution_scope_tests {
+        use super::*;
+        use echo_core::tools::{Tool, ToolContext, ToolExecutionScope, ToolParameters, ToolResult};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // This is the injected scope's own binding. The test caller never
+        // installs it; the Framework producer/tool runs in its original spawn.
+        tokio::task_local! { static SCOPE_VALUE: String; }
+
+        struct ProbeScope {
+            label: String,
+            calls: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for ProbeScope {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl ToolExecutionScope for ProbeScope {
+            fn scope<'a>(
+                &'a self,
+                context: &'a ToolContext,
+                future: BoxFuture<'a, Result<ToolResult>>,
+            ) -> BoxFuture<'a, Result<ToolResult>> {
+                Box::pin(async move {
+                    assert!(context.tool_execution_scope.is_some());
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    SCOPE_VALUE.scope(self.label.clone(), future).await
+                })
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct ObservedToolScope {
+            scope: Option<String>,
+            conversation: Option<String>,
+            run: Option<String>,
+            execution: Option<String>,
+            call: Option<String>,
+        }
+
+        struct ContextProbeTool {
+            observations: Arc<Mutex<Vec<ObservedToolScope>>>,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Tool for ContextProbeTool {
+            fn name(&self) -> &str {
+                "scope_value_probe"
+            }
+            fn description(&self) -> &str {
+                "Observe the original invocation resource scope"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object","properties":{}})
+            }
+            fn execute_with_context<'a>(
+                &'a self,
+                _parameters: ToolParameters,
+                context: &'a ToolContext,
+            ) -> BoxFuture<'a, Result<ToolResult>> {
+                let body: BoxFuture<'a, Result<ToolResult>> = Box::pin(async move {
+                    let initial = SCOPE_VALUE.try_with(Clone::clone).ok();
+                    tokio::task::yield_now().await;
+                    if context.execution_id.as_deref() == Some("scope-execution-a") {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    }
+                    let after = SCOPE_VALUE.try_with(Clone::clone).ok();
+                    assert_eq!(
+                        initial, after,
+                        "the original scope must span the whole tool future"
+                    );
+                    self.observations
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(ObservedToolScope {
+                            scope: after,
+                            conversation: context.conversation_id.clone(),
+                            run: context.run_id.clone(),
+                            execution: context.execution_id.clone(),
+                            call: context.call_id.clone(),
+                        });
+                    Ok(ToolResult::success("scope body settled"))
+                });
+                // Match the selective application consumers: the pipeline
+                // supplies the value and does not wrap the whole ToolManager.
+                if let Some(scope) = context.tool_execution_scope.as_ref() {
+                    scope.scope(context, body)
+                } else {
+                    body
+                }
+            }
+            fn risk_level(&self) -> crate::tools::ToolRiskLevel {
+                crate::tools::ToolRiskLevel::ReadOnly
+            }
+            fn allows_parallel_batch_execution(&self) -> bool {
+                false
+            }
+        }
+
+        fn invocation(
+            label: &str,
+            scope: Option<Arc<dyn ToolExecutionScope>>,
+        ) -> echo_core::agent::AgentInvocationContext {
+            echo_core::agent::AgentInvocationContext {
+                runtime: Some(echo_core::tools::ExternalRunContext {
+                    conversation_id: Some(format!("scope-conversation-{label}")),
+                    run_id: Some(format!("scope-run-{label}")),
+                    turn_id: Some(format!("scope-turn-{label}")),
+                    message_id: Some(format!("scope-message-{label}")),
+                    execution_id: Some(format!("scope-execution-{label}")),
+                    ..Default::default()
+                }),
+                tool_execution_scope: scope,
+                ..Default::default()
+            }
+        }
+
+        async fn consume(
+            agent: Arc<ReactAgent>,
+            invocation: echo_core::agent::AgentInvocationContext,
+        ) -> Result<()> {
+            let mut stream = agent
+                .execute_stream_message_with_invocation_context(
+                    Message::user("execute the original scoped tool".into()),
+                    crate::agent::CancellationToken::new(),
+                    invocation,
+                )
+                .await?;
+            let mut settled = false;
+            let mut result = false;
+            while let Some(event) = stream.next().await {
+                match event? {
+                    AgentEvent::ExecutionStatus(status) => {
+                        settled |= status.status == echo_core::agent::ExecutionStatusKind::Settled
+                    }
+                    AgentEvent::ToolResult {
+                        result: tool_result,
+                        ..
+                    } => {
+                        assert!(tool_result.success);
+                        result = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                settled && result,
+                "the real tool and original Agent must both settle"
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn spawned_tool_scope_survives_await_and_queued_same_agent_calls_remain_isolated()
+        -> Result<()> {
+            let llm = Arc::new(
+                MockLlmClient::new()
+                    .then_tool_call("call-a", "scope_value_probe", "{}")
+                    .with_response("A settled")
+                    .then_tool_call("call-b", "scope_value_probe", "{}")
+                    .with_response("B settled")
+                    .then_tool_call("call-none", "scope_value_probe", "{}")
+                    .with_response("plain settled"),
+            );
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let agent = Arc::new(
+                ReactAgentBuilder::new()
+                    .llm_client(llm.clone())
+                    .auto_project_rules(false)
+                    .tool(Box::new(ContextProbeTool {
+                        observations: observations.clone(),
+                        entered: entered.clone(),
+                        release: release.clone(),
+                    }))
+                    .max_iterations(3)
+                    .build()?,
+            );
+            let calls_a = Arc::new(AtomicUsize::new(0));
+            let drops_a = Arc::new(AtomicUsize::new(0));
+            let calls_b = Arc::new(AtomicUsize::new(0));
+            let drops_b = Arc::new(AtomicUsize::new(0));
+            let scope_a = Arc::new(ProbeScope {
+                label: "A".into(),
+                calls: calls_a.clone(),
+                drops: drops_a.clone(),
+            });
+            let weak_a = Arc::downgrade(&scope_a);
+            let input_a = invocation("a", Some(scope_a));
+            let first_agent = agent.clone();
+            let first = tokio::spawn(async move { consume(first_agent, input_a).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+                .await
+                .map_err(|_| {
+                    ReactError::Other("scope A did not reach the actual tool body".into())
+                })?;
+            assert!(
+                SCOPE_VALUE.try_with(|_| ()).is_err(),
+                "caller task-local must not supply the value"
+            );
+            assert!(weak_a.upgrade().is_some());
+            assert_eq!(drops_a.load(Ordering::SeqCst), 0);
+            let scope_b = Arc::new(ProbeScope {
+                label: "B".into(),
+                calls: calls_b.clone(),
+                drops: drops_b.clone(),
+            });
+            let input_b = invocation("b", Some(scope_b));
+            let second_agent = agent.clone();
+            let mut second = Box::pin(consume(second_agent, input_b));
+            std::future::poll_fn(|context| match second.as_mut().poll(context) {
+                std::task::Poll::Pending => std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(Err(ReactError::Other(
+                    format!("queued B bypassed original A tool barrier: {result:?}"),
+                ))),
+            })
+            .await?;
+            assert_eq!(calls_b.load(Ordering::SeqCst), 0);
+            release.notify_one();
+            first
+                .await
+                .map_err(|error| ReactError::Other(error.to_string()))??;
+            second.await?;
+            consume(agent.clone(), invocation("none", None)).await?;
+            assert_eq!(
+                calls_a.load(Ordering::SeqCst),
+                1,
+                "scope cannot be wrapped twice"
+            );
+            assert_eq!(
+                calls_b.load(Ordering::SeqCst),
+                1,
+                "scope cannot be wrapped twice"
+            );
+            assert_eq!(drops_a.load(Ordering::SeqCst), 1);
+            assert_eq!(drops_b.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *observations
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+                vec![
+                    ObservedToolScope {
+                        scope: Some("A".into()),
+                        conversation: Some("scope-conversation-a".into()),
+                        run: Some("scope-run-a".into()),
+                        execution: Some("scope-execution-a".into()),
+                        call: Some("call-a".into())
+                    },
+                    ObservedToolScope {
+                        scope: Some("B".into()),
+                        conversation: Some("scope-conversation-b".into()),
+                        run: Some("scope-run-b".into()),
+                        execution: Some("scope-execution-b".into()),
+                        call: Some("call-b".into())
+                    },
+                    ObservedToolScope {
+                        scope: None,
+                        conversation: Some("scope-conversation-none".into()),
+                        run: Some("scope-run-none".into()),
+                        execution: Some("scope-execution-none".into()),
+                        call: Some("call-none".into())
+                    },
+                ]
+            );
+            assert_eq!(llm.call_count(), 6);
+            agent.close().await?;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn unrelated_tools_receive_scope_value_without_the_pipeline_polling_it() -> Result<()>
+        {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let scope = Arc::new(ProbeScope {
+                label: "must-remain-unpolled".into(),
+                calls: calls.clone(),
+                drops: drops.clone(),
+            });
+            let agent = Arc::new(
+                ReactAgentBuilder::new()
+                    .llm_client(Arc::new(
+                        MockLlmClient::new()
+                            .then_tool_call("ordinary-call", "ordinary-tool", "{}")
+                            .with_response("ordinary settled"),
+                    ))
+                    .tool(Box::new(
+                        MockTool::new("ordinary-tool").with_response("unwrapped"),
+                    ))
+                    .auto_project_rules(false)
+                    .max_iterations(3)
+                    .build()?,
+            );
+            consume(agent.clone(), invocation("ordinary", Some(scope))).await?;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "only the selected consumer may poll the scope"
+            );
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            agent.close().await?;
+            Ok(())
+        }
+
+        struct UnscopedAuxiliary {
+            calls: Arc<AtomicUsize>,
+        }
+        impl IntentClassifier for UnscopedAuxiliary {
+            fn classify<'a>(
+                &'a self,
+                _input: &'a str,
+                _context: &'a [Message],
+            ) -> BoxFuture<'a, Intent> {
+                Box::pin(async move {
+                    assert!(
+                        SCOPE_VALUE.try_with(|_| ()).is_err(),
+                        "classifier cannot inherit foreground tool resources"
+                    );
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Intent::Fallback
+                })
+            }
+        }
+        impl echo_core::agent::Critic for UnscopedAuxiliary {
+            fn critique<'a>(
+                &'a self,
+                _task: &'a str,
+                _answer: &'a str,
+                _context: &'a str,
+            ) -> BoxFuture<'a, Result<echo_core::agent::Critique>> {
+                Box::pin(async move {
+                    assert!(
+                        SCOPE_VALUE.try_with(|_| ()).is_err(),
+                        "critic cannot inherit foreground tool resources"
+                    );
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(echo_core::agent::Critique {
+                        score: 10.0,
+                        passed: true,
+                        feedback: "independent auxiliary".into(),
+                        suggestions: vec![],
+                    })
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn classifier_and_critic_stay_unscoped_while_actual_tool_uses_captured_scope()
+        -> Result<()> {
+            let classifier_calls = Arc::new(AtomicUsize::new(0));
+            let critic_calls = Arc::new(AtomicUsize::new(0));
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let mut concrete = ReactAgentBuilder::new()
+                .llm_client(Arc::new(
+                    MockLlmClient::new()
+                        .then_tool_call("aux-tool", "scope_value_probe", "{}")
+                        .with_response("approved final"),
+                ))
+                .tool(Box::new(ContextProbeTool {
+                    observations: observations.clone(),
+                    entered: Arc::new(tokio::sync::Notify::new()),
+                    release: Arc::new(tokio::sync::Notify::new()),
+                }))
+                .auto_project_rules(false)
+                .max_iterations(3)
+                .build()?;
+            concrete.set_intent_router(IntentRouter::new(
+                Box::new(UnscopedAuxiliary {
+                    calls: classifier_calls.clone(),
+                }),
+                IntentRouterConfig::default(),
+            ));
+            concrete.config_mut().verifier_enabled = true;
+            concrete.set_critic(Arc::new(UnscopedAuxiliary {
+                calls: critic_calls.clone(),
+            }));
+            let scope_calls = Arc::new(AtomicUsize::new(0));
+            let scope = Arc::new(ProbeScope {
+                label: "tool-only".into(),
+                calls: scope_calls.clone(),
+                drops: Arc::new(AtomicUsize::new(0)),
+            });
+            let agent = Arc::new(concrete);
+            consume(agent.clone(), invocation("aux", Some(scope))).await?;
+            assert_eq!(classifier_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(critic_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(scope_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                observations
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .first()
+                    .and_then(|entry| entry.scope.as_deref()),
+                Some("tool-only")
+            );
+            agent.close().await?;
+            Ok(())
+        }
+    }
+
     struct RejectingRunStore;
 
     #[async_trait::async_trait]
@@ -3209,7 +3669,7 @@ mod tests {
             let root = tempfile::tempdir().map_err(|error| ReactError::Other(error.to_string()))?;
             let state = Arc::new(crate::state::FileRuntimeStateStore::new(root.path())?);
             let mut checkpoint = crate::state::AgentCheckpoint::new("current-trace-state");
-            checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+            checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
                 vec![
                     Message::system("system".into()),
                     Message::user("historical-current-input".into()),
@@ -3347,6 +3807,13 @@ mod tests {
         agent.set_pre_model_context_projector(Some(projector.clone()));
         let invocation_a = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("run-a".to_string()),
                 turn_id: None,
@@ -3375,6 +3842,7 @@ mod tests {
             run_budget: None,
             history: None,
             resource_guards: Vec::new(),
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
         let first_stream = agent
@@ -3396,6 +3864,13 @@ mod tests {
         assert_eq!(agent.current_run_id().as_deref(), Some("run-a"));
         let invocation_b = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("run-b".to_string()),
                 turn_id: None,
@@ -3424,6 +3899,7 @@ mod tests {
             run_budget: None,
             history: None,
             resource_guards: Vec::new(),
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
         let mut queued = Box::pin(agent.execute_stream_with_invocation_context(
@@ -4008,6 +4484,13 @@ mod tests {
         agent.set_run_store(Arc::new(crate::trace::InMemoryRunStore::new()));
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("value-run".to_string()),
                 turn_id: None,
@@ -4032,6 +4515,7 @@ mod tests {
             run_budget: None,
             history: None,
             resource_guards: Vec::new(),
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
 
@@ -4076,6 +4560,13 @@ mod tests {
         agent.set_run_store(store.clone());
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("value-direct-run".to_string()),
                 turn_id: None,
@@ -4100,6 +4591,7 @@ mod tests {
             run_budget: None,
             history: None,
             resource_guards: Vec::new(),
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
 
@@ -4966,8 +5458,8 @@ mod tests {
             ),
         ];
         let mut checkpoint = crate::state::AgentCheckpoint::new("resume-conversation");
-        checkpoint.messages_json =
-            crate::state::AgentCheckpoint::serialize_payload(checkpoint_messages, None)
+        checkpoint.payload =
+            crate::state::AgentCheckpoint::prepare_payload(checkpoint_messages, None)
                 .map_err(|error| crate::error::ReactError::Other(error.to_string()))?;
         store.save_checkpoint(&checkpoint).await?;
 
@@ -5096,7 +5588,7 @@ mod tests {
         let store = Arc::new(crate::state::FileRuntimeStateStore::new(root.path())?);
 
         let mut configured = crate::state::AgentCheckpoint::new("configured-state");
-        configured.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        configured.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("configured checkpoint marker".to_string()),
@@ -5107,7 +5599,7 @@ mod tests {
         store.save_checkpoint(&configured).await?;
 
         let mut invocation_checkpoint = crate::state::AgentCheckpoint::new("runtime-incarnation");
-        invocation_checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        invocation_checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("invocation checkpoint marker".to_string()),
@@ -5128,6 +5620,13 @@ mod tests {
             .build()?;
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: Some("product-conversation".to_string()),
                 run_id: Some("run-new".to_string()),
                 turn_id: Some("turn-new".to_string()),
@@ -5183,7 +5682,7 @@ mod tests {
             .get_checkpoint("configured-state")
             .await?
             .ok_or_else(|| ReactError::Other("configured checkpoint disappeared".to_string()))?;
-        assert_eq!(configured_after.messages_json, configured.messages_json);
+        assert_eq!(configured_after.payload, configured.payload);
         let invocation_after = store
             .get_checkpoint("runtime-incarnation")
             .await?
@@ -5208,7 +5707,7 @@ mod tests {
         let store = Arc::new(crate::state::FileRuntimeStateStore::new(root.path())?);
 
         let mut configured = crate::state::AgentCheckpoint::new("configured-state");
-        configured.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        configured.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("configured checkpoint marker".to_string()),
@@ -5219,7 +5718,7 @@ mod tests {
         store.save_checkpoint(&configured).await?;
 
         let mut invocation = crate::state::AgentCheckpoint::new("invocation-runtime");
-        invocation.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        invocation.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("invocation checkpoint marker".to_string()),
@@ -5260,7 +5759,7 @@ mod tests {
             .get_checkpoint("configured-state")
             .await?
             .ok_or_else(|| ReactError::Other("configured checkpoint disappeared".to_string()))?;
-        assert_eq!(configured_after.messages_json, configured.messages_json);
+        assert_eq!(configured_after.payload, configured.payload);
         let invocation_after = store
             .get_checkpoint("invocation-runtime")
             .await?
@@ -5374,7 +5873,7 @@ mod tests {
         let root = tempfile::tempdir().map_err(|error| ReactError::Other(error.to_string()))?;
         let store = Arc::new(crate::state::FileRuntimeStateStore::new(root.path())?);
         let mut configured = crate::state::AgentCheckpoint::new("configured-state");
-        configured.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        configured.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("configured-only-marker".to_string()),
@@ -5402,6 +5901,13 @@ mod tests {
         let invocation =
             |runtime_state_id: &str, turn_id: &str| echo_core::agent::AgentInvocationContext {
                 runtime: Some(echo_core::tools::ExternalRunContext {
+                    delegation_scope: None,
+                    agent_session_id: None,
+                    parent_conversation_id: None,
+                    parent_turn_id: None,
+                    parent_message_id: None,
+                    agent_session_resume: false,
+
                     conversation_id: Some("product-conversation".to_string()),
                     run_id: Some(turn_id.to_string()),
                     turn_id: Some(turn_id.to_string()),
@@ -5542,7 +6048,7 @@ mod tests {
         let store = Arc::new(crate::state::FileRuntimeStateStore::new(root.path())?);
         let mut runtime_b = crate::state::AgentCheckpoint::new("runtime-b");
 
-        runtime_b.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        runtime_b.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("runtime-b-checkpoint-marker".to_string()),
@@ -5568,6 +6074,13 @@ mod tests {
         let invocation =
             |runtime_state_id: &str, turn_id: &str| echo_core::agent::AgentInvocationContext {
                 runtime: Some(echo_core::tools::ExternalRunContext {
+                    delegation_scope: None,
+                    agent_session_id: None,
+                    parent_conversation_id: None,
+                    parent_turn_id: None,
+                    parent_message_id: None,
+                    agent_session_resume: false,
+
                     conversation_id: Some("product-conversation".to_string()),
                     run_id: Some(turn_id.to_string()),
                     turn_id: Some(turn_id.to_string()),
@@ -5662,7 +6175,7 @@ mod tests {
         let retained = store.get_checkpoint("runtime-b").await?.ok_or_else(|| {
             ReactError::Other("runtime B checkpoint missing after cancellation".to_string())
         })?;
-        assert_eq!(retained.messages_json, runtime_b.messages_json);
+        assert_eq!(retained.payload, runtime_b.payload);
 
         // Caller abort is not a physical receipt for an admitted preparation.
         // Preserve the original atomic-hydration assertions without admitting
@@ -5710,7 +6223,7 @@ mod tests {
         let root = tempfile::tempdir().map_err(|error| ReactError::Other(error.to_string()))?;
         let store = Arc::new(crate::state::FileRuntimeStateStore::new(root.path())?);
         let mut configured = crate::state::AgentCheckpoint::new("configured-a");
-        configured.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        configured.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("configured-a-marker".to_string()),
@@ -5720,7 +6233,7 @@ mod tests {
         .map_err(|error| ReactError::Other(error.to_string()))?;
         store.save_checkpoint(&configured).await?;
         let mut invocation = crate::state::AgentCheckpoint::new("invocation-b");
-        invocation.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+        invocation.payload = crate::state::AgentCheckpoint::prepare_payload(
             vec![
                 Message::system("system".to_string()),
                 Message::user("invocation-b-marker".to_string()),
@@ -5739,6 +6252,13 @@ mod tests {
             .build()?;
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: Some("invocation-b".to_string()),
                 run_id: Some("invocation-run".to_string()),
                 turn_id: Some("invocation-turn".to_string()),
@@ -5787,7 +6307,7 @@ mod tests {
             .get_checkpoint("configured-a")
             .await?
             .ok_or_else(|| ReactError::Other("configured checkpoint missing".to_string()))?;
-        assert_eq!(configured_after.messages_json, configured.messages_json);
+        assert_eq!(configured_after.payload, configured.payload);
         let invocation_after = store
             .get_checkpoint("invocation-b")
             .await?
@@ -7597,6 +8117,13 @@ mod tests {
         agent.config_mut().max_iterations = 4;
         let invocation = echo_core::agent::AgentInvocationContext {
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("turn-steer-1".to_string()),
                 turn_id: Some("turn-steer-1".to_string()),
@@ -7621,6 +8148,7 @@ mod tests {
             run_budget: None,
             history: None,
             resource_guards: Vec::new(),
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
         let stream = agent
@@ -7743,6 +8271,13 @@ mod tests {
             runtime_state_id: None,
             transcript_generation_id: None,
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("tracked-provider-failure".to_string()),
                 turn_id: Some("tracked-provider-failure".to_string()),
@@ -7765,6 +8300,7 @@ mod tests {
             run_budget: None,
             history: None,
             resource_guards: Vec::new(),
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
         let stream = agent
@@ -7861,8 +8397,7 @@ mod tests {
         );
         assert_eq!(receipt.state(), crate::agent::AgentSteerState::Drained);
         let mut checkpoint = crate::state::AgentCheckpoint::new("branch");
-        checkpoint.messages_json =
-            crate::state::AgentCheckpoint::serialize_payload(messages, None)?;
+        checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(messages, None)?;
         let recovered = checkpoint.restore_messages()?;
         assert!(
             recovered
@@ -7893,6 +8428,13 @@ mod tests {
             runtime_state_id: None,
             transcript_generation_id: None,
             runtime: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some("tracked-cancel".to_string()),
                 turn_id: Some("tracked-cancel".to_string()),
@@ -7915,6 +8457,7 @@ mod tests {
             run_budget: None,
             history: None,
             resource_guards: Vec::new(),
+            tool_execution_scope: None,
             input_lifecycle: None,
         };
         let stream = agent
@@ -9171,3 +9714,7 @@ mod tests {
         assert_eq!(partial, "Partial answer that never finished");
     }
 }
+
+#[cfg(test)]
+#[path = "host_scope_tests.rs"]
+mod host_scope_tests;

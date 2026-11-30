@@ -355,6 +355,16 @@ pub enum ToolEffect {
 /// the tool call has returned (for example, a background Subagent dispatch).
 pub type ToolEffectSinkFn = Arc<dyn Fn(ToolEffect) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// One original, verified application reference resolved into a read-only
+/// package path. `root` bounds the reader; `path` is relative to that root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactReadResolution {
+    pub root: std::path::PathBuf,
+    pub path: std::path::PathBuf,
+    pub byte_length: u64,
+    pub sha256: String,
+}
+
 impl std::fmt::Debug for ToolResultContent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1039,6 +1049,12 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// 此工具只接纳并监督已有执行器。等待子执行时不占物理工具并发槽；
+    /// 子工具仍走同一原准入。此标志不改变风险、权限、计数或保活责任。
+    fn is_execution_supervisor(&self) -> bool {
+        false
+    }
+
     /// Whether this tool is exempt from the parallel batch timeout.
     ///
     /// Long-running tools (subagent dispatch such as `agent_tool` /
@@ -1403,6 +1419,9 @@ pub struct SubagentLineage {
     /// itself a dispatched Subagent. Lets the default uplink steer the
     /// parent's active turn instead of only emitting an event.
     pub parent_execution_id: Option<String>,
+    /// 原派发工具调用的call_id，由实际ToolContext直接传递；与展示event_id
+    /// 独立。独立嵌入/正式图没有该来源时保持None，不能从全局索引猜测。
+    pub parent_tool_call_id: Option<String>,
     /// Stable framework event id of the parent tool-start event that created
     /// this child dispatch, when the parent is itself envelope-observed.
     pub parent_event_id: Option<String>,
@@ -1493,8 +1512,74 @@ pub type SubagentUplinkFn = std::sync::Arc<
         + Sync,
 >;
 
+/// 本次宿主调用绑定的委派行为。实现捕获原业务 owner；框架只消费合同，
+/// 不读取产品表、全局焦点或保活 guard 中的服务。
+///
+/// `definition` 是实际选中 registration 的完整定义。准入在 factory、隔离和
+/// 模型副作用前执行，返回子调用自己的绑定。后台接纳不表示执行已结算。
+pub trait DelegationScope: Send + Sync {
+    fn admit<'a>(
+        &'a self,
+        definition: &'a serde_json::Value,
+        child: &'a ExternalRunContext,
+    ) -> BoxFuture<'a, Result<Arc<dyn DelegationScope>>>;
+
+    /// 在原future创建实际模型/工具工作前安装本调用的HITL等宿主作用域。
+    /// 默认透传；具体执行结果由调用者以原类型保留，不经JSON转换。
+    fn scope_execution<'a>(
+        &'a self,
+        _child: &'a ExternalRunContext,
+        future: BoxFuture<'a, Result<()>>,
+    ) -> BoxFuture<'a, Result<()>> {
+        future
+    }
+
+    /// 子调用的工具作用域；不借用父前台的 task-local/responder。
+    fn tool_execution_scope(&self) -> Option<Arc<dyn ToolExecutionScope>> {
+        None
+    }
+
+    /// 暴露实际执行 Agent 的中立调用能力。宿主若保留它应使用 Weak，
+    /// 避免子 Agent 的工具 scope 与其原 Agent 形成保活循环。
+    fn agent_ready<'a>(
+        &'a self,
+        _child: &'a ExternalRunContext,
+        _agent: &'a Arc<dyn crate::agent::Agent>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// 保存实际调用输入。成功后即使 factory 未启动模型，也必须有失败结算。
+    fn started<'a>(
+        &'a self,
+        _child: &'a ExternalRunContext,
+        _input: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// 原物理执行结算后保存调用结果。失败必须保留，不能制造成功。
+    fn settled<'a>(
+        &'a self,
+        _child: &'a ExternalRunContext,
+        _outcome: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ExternalRunContext {
+    /// 只属于这次调用的宿主委派绑定，不是可读服务容器。
+    pub delegation_scope: Option<Arc<dyn DelegationScope>>,
+    /// 可继续工作的子 Agent 会话身份，与每次 execution 身份分开。
+    pub agent_session_id: Option<String>,
+    /// 子会话的原父上下文；不随 GUI 焦点变化。
+    pub parent_conversation_id: Option<String>,
+    pub parent_turn_id: Option<String>,
+    pub parent_message_id: Option<String>,
+    /// 显式继续已有子会话；宿主必须核对原持久目标存在。
+    pub agent_session_resume: bool,
     /// 当前会话标识，跨主 agent/subagent 保持稳定。
     pub conversation_id: Option<String>,
     /// 当前应用层正式 run 标识。普通对话 turn 尚未创建任务 run 时为 None。
@@ -1534,6 +1619,8 @@ pub struct ExternalRunContext {
 impl std::fmt::Debug for ExternalRunContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExternalRunContext")
+            .field("has_delegation_scope", &self.delegation_scope.is_some())
+            .field("agent_session_id", &self.agent_session_id)
             .field("conversation_id", &self.conversation_id)
             .field("run_id", &self.run_id)
             .field("turn_id", &self.turn_id)
@@ -1554,6 +1641,96 @@ impl std::fmt::Debug for ExternalRunContext {
     }
 }
 
+/// Optional host scope around a selected tool's original lazy execution.
+///
+/// The scope is a value of one invocation, not a service registry. It may
+/// validate that invocation and install host task-local state only while the
+/// original future is polled. It grants no new execution or approval authority.
+pub trait ToolExecutionScope: Send + Sync {
+    /// Receive the original managed transcript producer's live session identity.
+    fn pin_conversation_authority(
+        &self,
+        _authority: &crate::memory::ConversationProjectionAuthority,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Return this invocation's stable host-owned permission session identity.
+    /// The authority is pinned by the framework's original successful managed
+    /// transcript producer. This synchronous callback must not perform I/O or
+    /// infer services from opaque guards. None preserves standalone behavior;
+    /// errors and empty explicit identities reject before permission effects.
+    fn permission_scope_id(
+        &self,
+        _context: &ToolContext,
+        _authority: Option<&crate::memory::ConversationProjectionAuthority>,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Resolve an artifact reference for a bounded read through this exact
+    /// invocation owner. `None` preserves independent-host behavior; a host
+    /// with an active verified package should return an error for an unknown
+    /// path so the caller cannot fall back to a stale source location.
+    fn resolve_artifact<'a>(
+        &'a self,
+        _context: &'a ToolContext,
+        _original_path: &'a std::path::Path,
+        _expected_sha256: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<ArtifactReadResolution>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Observe one original tool stream chunk before the framework publishes
+    /// it to other consumers. Persistence errors are observation failures:
+    /// the host must preserve its own incomplete-capture fact, while the
+    /// framework continues to supervise the physical tool and its real result.
+    fn stream_output<'a>(
+        &'a self,
+        _context: &'a ToolContext,
+        _channel: ToolOutputChannel,
+        _chunk: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Await the host's durable admission for this final invocation before a
+    /// physical attempt can call the selected tool. The manager has already
+    /// validated input, permissions and permits; cached results do not enter
+    /// this callback. Independent hosts keep their original behavior.
+    fn before_effect<'a>(
+        &'a self,
+        _context: &'a ToolContext,
+        _invocation: &'a crate::agent::ToolInvocation,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Save the final logical tool result through this invocation's original
+    /// host owner before the Agent consumes it or publishes its notification.
+    /// This runs after policy, retries, hooks, guards and output budgeting,
+    /// including cached and rejected calls that never entered `before_effect`.
+    /// The context carries the final requested/effective invocation. A physical
+    /// execution whose closure remains unknown does not enter this callback.
+    ///
+    /// Returning an error stops result delivery; it does not authorize another
+    /// tool attempt or roll back external effects. Independent hosts retain
+    /// their existing behavior through this no-op default.
+    fn terminal_result<'a>(
+        &'a self,
+        _context: &'a ToolContext,
+        _result: &'a ToolResult,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn scope<'a>(
+        &'a self,
+        context: &'a ToolContext,
+        future: BoxFuture<'a, Result<ToolResult>>,
+    ) -> BoxFuture<'a, Result<ToolResult>>;
+}
+
 /// 运行时上下文，工具执行时由 ExecuteStage 注入。
 ///
 /// 可选字段的 `None` 保留原行为；能力上界只收窄，资源 guard 继续持有原生命周期。
@@ -1564,6 +1741,22 @@ impl std::fmt::Debug for ExternalRunContext {
 /// spawn 断裂的 task_local）。
 #[derive(Clone, Default)]
 pub struct ToolContext {
+    /// 只属于这次调用的宿主委派绑定，不是可读服务容器。
+    pub delegation_scope: Option<Arc<dyn DelegationScope>>,
+    /// 可继续工作的子 Agent 会话身份，与每次 execution 身份分开。
+    pub agent_session_id: Option<String>,
+    /// 子会话的原父上下文；不随 GUI 焦点变化。
+    pub parent_conversation_id: Option<String>,
+    pub parent_turn_id: Option<String>,
+    pub parent_message_id: Option<String>,
+    /// 显式继续已有子会话；宿主必须核对原持久目标存在。
+    pub agent_session_resume: bool,
+    /// Host-selected scope for the original invocation. Independent tools may
+    /// ignore it; scoped host tools explicitly wrap their own execution future.
+    pub tool_execution_scope: Option<Arc<dyn ToolExecutionScope>>,
+    /// Final invocation after policy/HITL rewrites. This belongs only to the
+    /// current tool call; child invocations build their own canonical value.
+    pub canonical_invocation: Option<Arc<crate::agent::ToolInvocation>>,
     /// 会话绑定的默认工作目录（通常是 worktree 路径）。
     /// None = 回退进程 `current_dir`。
     pub working_dir: Option<std::path::PathBuf>,
@@ -1628,6 +1821,16 @@ pub struct ToolContext {
 impl std::fmt::Debug for ToolContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolContext")
+            .field(
+                "has_canonical_invocation",
+                &self.canonical_invocation.is_some(),
+            )
+            .field("has_delegation_scope", &self.delegation_scope.is_some())
+            .field("agent_session_id", &self.agent_session_id)
+            .field(
+                "has_tool_execution_scope",
+                &self.tool_execution_scope.is_some(),
+            )
             .field("working_dir", &self.working_dir)
             .field("conversation_id", &self.conversation_id)
             .field("run_id", &self.run_id)
@@ -1795,6 +1998,30 @@ impl ToolVisibilityState {
 }
 
 impl ToolContext {
+    /// 从当前工具调用复制原中立运行身份；不重新选择 owner 或读取保活资源。
+    pub fn external_run_context(&self) -> ExternalRunContext {
+        ExternalRunContext {
+            delegation_scope: self.delegation_scope.clone(),
+            agent_session_id: self.agent_session_id.clone(),
+            parent_conversation_id: self.parent_conversation_id.clone(),
+            parent_turn_id: self.parent_turn_id.clone(),
+            parent_message_id: self.parent_message_id.clone(),
+            agent_session_resume: self.agent_session_resume,
+            conversation_id: self.conversation_id.clone(),
+            run_id: self.run_id.clone(),
+            turn_id: self.turn_id.clone(),
+            execution_id: self.execution_id.clone(),
+            isolation_id: None,
+            message_id: self.message_id.clone(),
+            cancel: self.cancel.clone(),
+            trace_sink: self.trace_sink.clone(),
+            delegation_policy: self.delegation_policy,
+            resource_guards: self.resource_guards.clone(),
+            subagent_lineage: self.subagent_lineage.clone(),
+            uplink: self.uplink.clone(),
+        }
+    }
+
     /// 解析路径：有绑定且为相对路径则 join；绝对路径或无绑定则原样返回。
     pub fn resolve_path<'a>(
         &self,
@@ -1963,6 +2190,13 @@ mod tool_context_tests {
     #[test]
     fn external_run_context_constructs_without_cache_user_id() {
         let _ctx = ExternalRunContext {
+            delegation_scope: None,
+            agent_session_id: None,
+            parent_conversation_id: None,
+            parent_turn_id: None,
+            parent_message_id: None,
+            agent_session_resume: false,
+
             conversation_id: Some("conv-1".to_string()),
             run_id: Some("run-1".to_string()),
             turn_id: Some("turn-1".to_string()),
@@ -1982,6 +2216,15 @@ mod tool_context_tests {
     #[test]
     fn tool_context_constructs_without_cache_user_id() {
         let _ctx = ToolContext {
+            delegation_scope: None,
+            agent_session_id: None,
+            parent_conversation_id: None,
+            parent_turn_id: None,
+            parent_message_id: None,
+            agent_session_resume: false,
+
+            tool_execution_scope: None,
+            canonical_invocation: None,
             working_dir: None,
             conversation_id: None,
             run_id: None,

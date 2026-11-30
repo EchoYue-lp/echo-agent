@@ -258,6 +258,14 @@ pub enum SubagentEvent {
 /// adding application-owned workspace metadata to the framework.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentInvocationIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_message_id: Option<String>,
     pub parent_agent: String,
     pub agent_name: String,
     pub parent_execution_id: Option<String>,
@@ -318,6 +326,10 @@ impl SubagentInvocationIdentity {
             }
         }
         Ok(Self {
+            agent_session_id: None,
+            child_conversation_id: None,
+            child_turn_id: None,
+            child_message_id: None,
             parent_execution_id: lineage.and_then(|value| value.parent_execution_id.clone()),
             agent_path: lineage.and_then(|value| value.agent_path.clone()),
             task_id: lineage.and_then(|value| value.task_id.clone()),
@@ -434,12 +446,22 @@ impl SubagentEventPublisher {
         agent_name: impl Into<String>,
         lineage: Option<&SubagentLineage>,
     ) -> crate::error::Result<()> {
-        let identity = SubagentInvocationIdentity::from_lineage(
+        let current = self
+            .inner
+            .invocation_identity
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut identity = SubagentInvocationIdentity::from_lineage(
             parent_agent,
             agent_name,
             &self.inner.transport_identity,
             lineage,
         )?;
+        identity.agent_session_id = current.agent_session_id;
+        identity.child_conversation_id = current.child_conversation_id;
+        identity.child_turn_id = current.child_turn_id;
+        identity.child_message_id = current.child_message_id;
         self.retarget(identity)
     }
 
@@ -576,6 +598,14 @@ impl SubagentEventPublisher {
             self.inner.bus.retire_publisher(self);
         }
         Ok(envelope)
+    }
+
+    pub(super) fn terminal_emitted(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal_emitted
     }
 
     pub fn stream_id(&self) -> &StreamId {
@@ -1454,6 +1484,10 @@ mod tests {
         bus.publisher(
             transport,
             SubagentInvocationIdentity {
+                agent_session_id: None,
+                child_conversation_id: None,
+                child_turn_id: None,
+                child_message_id: None,
                 parent_agent: "root".to_string(),
                 agent_name: "explorer".to_string(),
                 parent_execution_id: None,
@@ -1877,6 +1911,10 @@ mod tests {
         let legacy = bus.publisher(
             EventIdentity::new("stream-legacy", "turn-legacy")?,
             SubagentInvocationIdentity {
+                agent_session_id: None,
+                child_conversation_id: None,
+                child_turn_id: None,
+                child_message_id: None,
                 parent_agent: "root".to_string(),
                 agent_name: "legacy".to_string(),
                 parent_execution_id: None,

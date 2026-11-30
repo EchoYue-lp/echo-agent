@@ -624,6 +624,35 @@ impl ChangeEntryBuilder {
     }
 }
 
+/// Shared-ownership adapter so one durable `ChangeLog` can serve several
+/// owners (for example a database-backed log used by the layer manager, the
+/// skill authority and the rule promoter) without re-opening a destination.
+impl ChangeLog for std::sync::Arc<dyn ChangeLog> {
+    fn durable_destination_identity(&self) -> Result<Option<String>> {
+        (**self).durable_destination_identity()
+    }
+
+    fn record(&self, entry: ChangeEntry) -> Result<()> {
+        (**self).record(entry)
+    }
+
+    fn record_idempotent(&self, entry: ChangeEntry) -> Result<ChangeRecordOutcome> {
+        (**self).record_idempotent(entry)
+    }
+
+    fn query(&self, filter: &ChangeFilter) -> Result<Vec<ChangeEntry>> {
+        (**self).query(filter)
+    }
+
+    fn latest_for(&self, entity_type: EntityType, entity_key: &str) -> Result<Option<ChangeEntry>> {
+        (**self).latest_for(entity_type, entity_key)
+    }
+
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+}
+
 // ── Shared test/mock implementations ──────────────────────────────────
 
 /// A no-op `ChangeLog` for tests and feature-disabled builds. Use this

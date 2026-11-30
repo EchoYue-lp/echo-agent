@@ -110,6 +110,28 @@ impl Default for PermissionServiceConfig {
 
 // ── 权限服务 ────────────────────────────────────────────────────────────────────
 
+/// 拒绝历史属于调用携带的原 scope；None 保留独立嵌入的旧共享历史。
+struct ScopedDenialTrackers {
+    max_consecutive: u32,
+    trackers: std::collections::HashMap<Option<String>, DenialTracker>,
+}
+
+impl ScopedDenialTrackers {
+    fn new(max_consecutive: u32) -> Self {
+        Self {
+            max_consecutive,
+            trackers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn for_scope(&mut self, scope_id: Option<&str>) -> &mut DenialTracker {
+        let max_consecutive = self.max_consecutive;
+        self.trackers
+            .entry(scope_id.map(str::to_owned))
+            .or_insert_with(|| DenialTracker::with_max_consecutive(max_consecutive))
+    }
+}
+
 /// 权限服务 - 统一的权限检查入口
 ///
 /// 审批管线：
@@ -132,8 +154,8 @@ pub struct PermissionService {
     rules: RwLock<RuleRegistry>,
     /// 会话级审批缓存
     cache: SessionApprovalCache,
-    /// 连续拒绝跟踪器
-    denial_tracker: tokio::sync::Mutex<DenialTracker>,
+    /// 原调用 scope 的连续/累计拒绝历史；阈值政策仍由服务共用。
+    denial_trackers: tokio::sync::Mutex<ScopedDenialTrackers>,
     /// Classifier（auto 模式）
     classifier: Option<Arc<dyn Classifier>>,
     /// 权限请求处理器（可原地替换，避免重建整个服务导致配置丢失）
@@ -254,9 +276,7 @@ impl PermissionService {
             mode: AtomicU8::new(Self::mode_code(PermissionMode::Default)),
             rules: RwLock::new(RuleRegistry::new()),
             cache,
-            denial_tracker: tokio::sync::Mutex::new(DenialTracker::with_max_consecutive(
-                max_denials,
-            )),
+            denial_trackers: tokio::sync::Mutex::new(ScopedDenialTrackers::new(max_denials)),
             classifier: None,
             request_handler: Arc::new(std::sync::RwLock::new(Arc::new(
                 NullPermissionRequestHandler,
@@ -335,7 +355,7 @@ impl PermissionService {
         if let Ok(mut config) = self.config.try_write() {
             config.max_consecutive_denials = max;
         }
-        self.denial_tracker = tokio::sync::Mutex::new(DenialTracker::with_max_consecutive(max));
+        self.denial_trackers = tokio::sync::Mutex::new(ScopedDenialTrackers::new(max));
         self
     }
 
@@ -730,7 +750,10 @@ impl PermissionService {
             check,
             audited,
             start,
-            "explicit_approval",
+            (
+                "explicit_approval",
+                invocation.and_then(|context| context.scope_id.as_deref()),
+            ),
         )
         .await
     }
@@ -838,9 +861,9 @@ impl PermissionService {
 
         // 6. DenialTracker 检查 — 连续拒绝过多则升级为人工审批
         {
-            let tracker = self.denial_tracker.lock().await;
-            if tracker.should_fallback() {
-                drop(tracker);
+            let mut trackers = self.denial_trackers.lock().await;
+            if trackers.for_scope(scope_id).should_fallback() {
+                drop(trackers);
                 if self.has_real_handler() {
                     return self
                         .check_with_handler(tool_name, tool_input, permissions, invocation)
@@ -959,7 +982,7 @@ impl PermissionService {
             check,
             protected_path_audited,
             pipeline_start,
-            "mode_dispatch",
+            ("mode_dispatch", scope_id),
         )
         .await
     }
@@ -980,19 +1003,19 @@ impl PermissionService {
         check: PermissionCheck,
         protected_path_audited: bool,
         pipeline_start: std::time::Instant,
-        source: &str,
+        (source, scope_id): (&str, Option<&str>),
     ) -> Result<PermissionCheck> {
         let decision = &check.decision;
 
         // 7. 结果后处理
         match decision {
             PermissionDecision::Allow => {
-                let mut tracker = self.denial_tracker.lock().await;
-                tracker.reset();
+                let mut trackers = self.denial_trackers.lock().await;
+                trackers.for_scope(scope_id).reset();
             }
             PermissionDecision::Deny { .. } => {
-                let mut tracker = self.denial_tracker.lock().await;
-                tracker.record_denial();
+                let mut trackers = self.denial_trackers.lock().await;
+                trackers.for_scope(scope_id).record_denial();
             }
             _ => {}
         }
@@ -1250,7 +1273,8 @@ impl PermissionRequestHandler for DynProviderHandler {
         let tool_name = request.tool_name.clone();
         let req = request.into_human_loop_request();
 
-        match self.provider.request(req).await? {
+        let provider = super::invocation_provider().unwrap_or_else(|| self.provider.clone());
+        match provider.request(req).await? {
             HumanLoopResponse::Approved => Ok(PermissionResponse::allowed()),
             HumanLoopResponse::ApprovedWithScope { scope } => {
                 Ok(response_with_scope(&tool_name, scope))
@@ -1356,9 +1380,7 @@ impl PermissionServiceBuilder {
             mode: AtomicU8::new(PermissionService::mode_code(mode)),
             rules: RwLock::new(self.rules),
             cache: SessionApprovalCache::new(),
-            denial_tracker: tokio::sync::Mutex::new(DenialTracker::with_max_consecutive(
-                max_denials,
-            )),
+            denial_trackers: tokio::sync::Mutex::new(ScopedDenialTrackers::new(max_denials)),
             classifier: self.classifier,
             request_handler: Arc::new(std::sync::RwLock::new(
                 self.request_handler
@@ -1828,6 +1850,204 @@ mod tests {
             .await?;
 
         assert!(decision.is_allowed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_default_denials_do_not_change_another_conversation_read_policy() -> EchoResult<()>
+    {
+        let count = Arc::new(AtomicUsize::new(0));
+        let service = PermissionService::new()
+            .with_mode(PermissionMode::Default)
+            .with_request_handler(Arc::new(CountingAllowHandler {
+                count: count.clone(),
+                response: PermissionResponse::denied(Some("conversation A execute denied".into())),
+            }));
+        let conversation_a = invocation("workspace-a:agent:conversation-a");
+        let conversation_b = invocation("workspace-a:agent:conversation-b");
+
+        let before = service
+            .check_with_permissions_result_in_mode_and_context(
+                "Read",
+                &serde_json::json!({"path":"conversation-b-before.txt"}),
+                &[ToolPermission::Read],
+                None,
+                Some(&conversation_b),
+            )
+            .await?;
+        assert!(before.decision.is_allowed());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        // Only actual public handler denials advance the original default threshold.
+        for expected_calls in 1..=3 {
+            let denied = service
+                .check_with_permissions_result_in_mode_and_context(
+                    "Bash",
+                    &serde_json::json!({"command":format!("echo denied-{expected_calls}")}),
+                    &[ToolPermission::Execute],
+                    None,
+                    Some(&conversation_a),
+                )
+                .await?;
+            assert!(denied.decision.is_denied(), "{denied:?}");
+            assert_eq!(count.load(Ordering::SeqCst), expected_calls);
+        }
+
+        let after = service
+            .check_with_permissions_result_in_mode_and_context(
+                "Read",
+                &serde_json::json!({"path":"conversation-b-after.txt"}),
+                &[ToolPermission::Read],
+                None,
+                Some(&conversation_b),
+            )
+            .await?;
+        assert!(
+            after.decision.is_allowed(),
+            "another conversation's denials changed Default Read: {after:?}; handler calls={}",
+            count.load(Ordering::SeqCst)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unscoped_denials_keep_legacy_fallback_separate_from_empty_scope() -> EchoResult<()> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let service =
+            PermissionService::new().with_request_handler(Arc::new(CountingAllowHandler {
+                count: count.clone(),
+                response: PermissionResponse::denied(Some("original unscoped denial".into())),
+            }));
+        let no_scope = PermissionInvocationContext::default();
+        let empty_scope = invocation("");
+        for expected_calls in 1..=3 {
+            let context = if expected_calls == 2 {
+                Some(&no_scope)
+            } else {
+                None
+            };
+            let denied = service
+                .check_with_permissions_result_in_mode_and_context(
+                    "Bash",
+                    &serde_json::json!({"command":"original unscoped request"}),
+                    &[ToolPermission::Execute],
+                    None,
+                    context,
+                )
+                .await?;
+            assert!(denied.decision.is_denied());
+            assert_eq!(count.load(Ordering::SeqCst), expected_calls);
+        }
+        let independent = service
+            .check_with_permissions_result_in_mode_and_context(
+                "Read",
+                &serde_json::json!({"path":"explicit-empty-scope.txt"}),
+                &[ToolPermission::Read],
+                None,
+                Some(&empty_scope),
+            )
+            .await?;
+        assert!(independent.decision.is_allowed());
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        let legacy = service
+            .check_with_permissions_result_in_mode(
+                "Read",
+                &serde_json::json!({"path":"legacy-scope.txt"}),
+                &[ToolPermission::Read],
+                None,
+            )
+            .await?;
+        assert!(legacy.decision.is_denied());
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_denial_limit_applies_on_first_check_for_every_scope_and_constructor()
+    -> EchoResult<()> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(CountingAllowHandler {
+            count: count.clone(),
+            response: PermissionResponse::denied(Some("original zero-limit fallback".into())),
+        });
+        let services = [
+            PermissionService::new()
+                .with_max_consecutive_denials(0)
+                .with_request_handler(handler.clone()),
+            PermissionServiceBuilder::new()
+                .max_consecutive_denials(0)
+                .request_handler(handler)
+                .build(),
+        ];
+        let empty_scope = invocation("");
+        let named_scope = invocation("workspace:agent:original-conversation");
+        let mut expected_calls = 0;
+        for service in services {
+            for context in [None, Some(&empty_scope), Some(&named_scope)] {
+                let denied = service
+                    .check_with_permissions_result_in_mode_and_context(
+                        "Read",
+                        &serde_json::json!({"path":"first-zero-limit-read.txt"}),
+                        &[ToolPermission::Read],
+                        None,
+                        context,
+                    )
+                    .await?;
+                expected_calls += 1;
+                assert!(denied.decision.is_denied());
+                assert_eq!(count.load(Ordering::SeqCst), expected_calls);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_approval_denials_keep_the_original_conversation_history() -> EchoResult<()> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let service =
+            PermissionService::new().with_request_handler(Arc::new(CountingAllowHandler {
+                count: count.clone(),
+                response: PermissionResponse::denied(Some("original explicit refusal".into())),
+            }));
+        let original = invocation("workspace:agent:original-conversation");
+        let other = invocation("workspace:agent:other-conversation");
+        for expected_calls in 1..=3 {
+            let denied = service
+                .request_approval_with_context(
+                    "Read",
+                    &serde_json::json!({"path":"explicit-original-read.txt"}),
+                    &[ToolPermission::Read],
+                    None,
+                    Some(&original),
+                    &[],
+                )
+                .await?;
+            assert!(denied.decision.is_denied());
+            assert_eq!(count.load(Ordering::SeqCst), expected_calls);
+        }
+        let independent = service
+            .check_with_permissions_result_in_mode_and_context(
+                "Read",
+                &serde_json::json!({"path":"other-conversation-read.txt"}),
+                &[ToolPermission::Read],
+                None,
+                Some(&other),
+            )
+            .await?;
+        assert!(independent.decision.is_allowed());
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        let original_fallback = service
+            .check_with_permissions_result_in_mode_and_context(
+                "Read",
+                &serde_json::json!({"path":"original-next-run-read.txt"}),
+                &[ToolPermission::Read],
+                None,
+                Some(&original),
+            )
+            .await?;
+        assert!(original_fallback.decision.is_denied());
+        assert_eq!(count.load(Ordering::SeqCst), 4);
         Ok(())
     }
 

@@ -65,10 +65,10 @@ async fn completed_tool_ids_can_be_reused_in_current_history_and_original_model_
             ));
         }
         let mut checkpoint = AgentCheckpoint::new("current-reused-id-runtime");
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(history.clone(), None)?;
-        let original_payload = checkpoint.messages_json.clone();
+        checkpoint.payload = AgentCheckpoint::prepare_payload(history.clone(), None)?;
+        let original_payload = checkpoint.payload.clone();
         let restored = checkpoint.restore_runtime_payload()?;
-        assert_eq!(checkpoint.messages_json, original_payload);
+        assert_eq!(checkpoint.payload, original_payload);
         assert_eq!(
             serde_json::to_value(&restored.messages)?,
             serde_json::to_value(&history)?
@@ -194,7 +194,7 @@ fn current_checkpoint(messages: Vec<Message>) -> Result<AgentCheckpoint> {
         context_only: Some(Vec::new()),
     };
     let mut checkpoint = AgentCheckpoint::new(RUNTIME);
-    checkpoint.messages_json = AgentCheckpoint::serialize_payload(messages, Some(cursor))?;
+    checkpoint.payload = AgentCheckpoint::prepare_payload(messages, Some(cursor))?;
     checkpoint.restore_runtime_payload()?;
     Ok(checkpoint)
 }
@@ -242,18 +242,17 @@ fn current_unpaired_tool_cannot_bypass_strict_restore_or_become_final() -> Resul
         },
     };
     let mut checkpoint = AgentCheckpoint::new(RUNTIME);
-    checkpoint.messages_json = AgentCheckpoint::serialize_payload(
-        vec![
-            Message::user("当前请求".to_string()),
-            Message::assistant_with_tools(vec![call]),
-        ],
-        None,
-    )?;
-    let original = checkpoint.messages_json.clone();
+    let unpaired = vec![
+        Message::user("当前请求".to_string()),
+        Message::assistant_with_tools(vec![call]),
+    ];
+    assert!(AgentCheckpoint::prepare_payload(unpaired.clone(), None).is_err());
+    checkpoint.payload.messages = unpaired;
+    let original = checkpoint.payload.clone();
     assert!(checkpoint.restore_managed_runtime_payload().is_err());
     assert!(checkpoint.restore_runtime_payload().is_err());
     assert_eq!(
-        checkpoint.messages_json, original,
+        checkpoint.payload, original,
         "严格恢复不补结果、不改历史、更不执行副作用"
     );
     Ok(())
@@ -307,11 +306,9 @@ async fn current_managed_cursor_corruption_is_rejected_without_owner_rewrite() -
     let checkpoint = owner
         .get_mut("checkpoint")
         .ok_or_else(|| fixture_error("checkpoint missing"))?;
-    let encoded = checkpoint
-        .get("messages_json")
-        .and_then(serde_json::Value::as_str)
+    let payload = checkpoint
+        .get_mut("payload")
         .ok_or_else(|| fixture_error("payload missing"))?;
-    let mut payload: serde_json::Value = serde_json::from_str(encoded)?;
     let digest = payload
         .get_mut("transcript_projection")
         .and_then(|cursor| cursor.get_mut("projected"))
@@ -320,10 +317,6 @@ async fn current_managed_cursor_corruption_is_rejected_without_owner_rewrite() -
         .and_then(|fact| fact.get_mut("digest"))
         .ok_or_else(|| fixture_error("digest missing"))?;
     *digest = serde_json::json!("0".repeat(64));
-    let encoded = checkpoint
-        .get_mut("messages_json")
-        .ok_or_else(|| fixture_error("payload missing"))?;
-    *encoded = serde_json::json!(payload.to_string());
     let corrupted = serde_json::to_vec(&owner)?;
     std::fs::write(&path, &corrupted)?;
     assert!(store.load_runtime_state(SCOPE, RUNTIME).await.is_err());
@@ -344,7 +337,7 @@ async fn current_cas_replay_and_stale_hydration_preserve_revision_and_epoch() ->
             .llm_client(Arc::new(crate::testing::MockLlmClient::new()))
             .build()?;
         agent
-            .resume_from_state_store_scope(SCOPE, RUNTIME, None)
+            .resume_from_state_store_scope(SCOPE, RUNTIME, None, true)
             .await?;
         let snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent_with_invocation(
             &agent,
@@ -674,7 +667,7 @@ async fn runtime_only_deadline_waits_for_actual_scope_load_runtime_load_and_cas_
             .build()?;
         assert!(
             agent
-                .resume_from_state_store_scope(SCOPE, RUNTIME, None)
+                .resume_from_state_store_scope(SCOPE, RUNTIME, None, true)
                 .await?
                 .is_some()
         );
@@ -779,8 +772,8 @@ fn transcript_pending_checkpoint(epoch: u64) -> Result<AgentCheckpoint> {
         last_error: None,
     };
     let mut checkpoint = AgentCheckpoint::new(RUNTIME);
-    checkpoint.messages_json =
-        AgentCheckpoint::serialize_managed_payload(vec![fact], Some(cursor_before), Some(pending))?;
+    checkpoint.payload =
+        AgentCheckpoint::prepare_managed_payload(vec![fact], Some(cursor_before), Some(pending))?;
     Ok(checkpoint)
 }
 
@@ -912,7 +905,8 @@ async fn transcript_ack_replays_same_request_after_effect_deadline_and_settles()
         .checkpoint
         .as_ref()
         .ok_or_else(|| fixture_error("settled runtime checkpoint missing"))?
-        .restore_managed_runtime_payload()?;
+        .restore_managed_runtime_payload()?
+        .clone();
     assert!(
         payload.pending_transcript_projection.is_none(),
         "成功 ACK 必须清除 pending marker"
@@ -1005,7 +999,8 @@ async fn transcript_ack_replay_timeout_stays_deferred_and_records_durable_failur
         .checkpoint
         .as_ref()
         .ok_or_else(|| fixture_error("deferred runtime checkpoint missing"))?
-        .restore_managed_runtime_payload()?;
+        .restore_managed_runtime_payload()?
+        .clone();
     let pending = payload
         .pending_transcript_projection
         .ok_or_else(|| fixture_error("deferred pending marker was cleared"))?;
@@ -1663,7 +1658,7 @@ async fn managed_resume_reuses_one_validated_runtime_load() -> Result<()> {
         .epoch;
     let inner = FileRuntimeStateStore::new(root.path())?;
     let mut checkpoint = AgentCheckpoint::new(&id);
-    checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+    checkpoint.payload = AgentCheckpoint::prepare_payload(
         vec![
             Message::user("原现场 🧭".into()),
             Message::assistant("原回答".into()),

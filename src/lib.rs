@@ -78,6 +78,13 @@ pub mod scheduler;
 pub mod security;
 pub mod skills;
 pub mod state;
+/// Shared SQLite owner, content references and driver types for consumers.
+#[cfg(feature = "sqlite")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
+pub mod sqlite {
+    pub use echo_state::sqlite::*;
+    pub use rusqlite;
+}
 /// Skill execution telemetry contracts and store.
 pub mod skill_telemetry {
     pub use echo_state::skill_telemetry::*;

@@ -391,6 +391,12 @@ impl MockAgent {
 }
 
 impl Agent for MockAgent {
+    fn fork_task_execution<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Arc<dyn Agent>>> {
+        // This fixture has no model history. Cloned script/observation handles
+        // record real calls without replaying or sharing a mutable window.
+        Box::pin(async move { Ok(Arc::new(self.clone()) as Arc<dyn Agent>) })
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -588,6 +594,20 @@ impl FailingMockAgent {
 }
 
 impl Agent for FailingMockAgent {
+    fn fork_task_execution<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Arc<dyn Agent>>> {
+        Box::pin(async move {
+            Ok(Arc::new(Self {
+                name: self.name.clone(),
+                error_message: self.error_message.clone(),
+                failure: self.failure,
+                event_scripts: Arc::clone(&self.event_scripts),
+                calls: Arc::clone(&self.calls),
+                messages: Arc::clone(&self.messages),
+                invocation_contexts: Arc::clone(&self.invocation_contexts),
+            }) as Arc<dyn Agent>)
+        })
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

@@ -52,6 +52,7 @@ mod audit;
 mod batch;
 mod classifier;
 mod console;
+mod invocation;
 mod pattern;
 pub mod permission;
 pub mod policy;
@@ -72,6 +73,9 @@ pub use classifier::{
     LlmClassifier, RiskContext, RuleClassifier,
 };
 pub use console::ConsoleHumanLoopProvider;
+pub use invocation::{
+    invocation_provider, with_invocation_provider, with_optional_invocation_provider,
+};
 pub use permission::{
     DefaultPermissionRequestHandler, PermissionContext, PermissionRequest,
     PermissionRequestHandler, PermissionResponse, PermissionResponseDecision, PermissionUpdate,

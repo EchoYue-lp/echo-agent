@@ -820,7 +820,49 @@ impl PipelineStage for InvocationStage {
     }
 }
 
-fn invocation_tool_context(
+/// The output guard owns approval of the complete value. Physical admission,
+/// resource installation and artifact reads retain the original host contract;
+/// raw chunks are neither persisted nor published before that approval.
+struct GuardedToolExecutionScope(std::sync::Arc<dyn echo_core::tools::ToolExecutionScope>);
+
+impl echo_core::tools::ToolExecutionScope for GuardedToolExecutionScope {
+    fn before_effect<'a>(
+        &'a self,
+        context: &'a echo_core::tools::ToolContext,
+        invocation: &'a ToolInvocation,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        self.0.before_effect(context, invocation)
+    }
+
+    fn terminal_result<'a>(
+        &'a self,
+        context: &'a echo_core::tools::ToolContext,
+        result: &'a ToolResult,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        self.0.terminal_result(context, result)
+    }
+
+    fn resolve_artifact<'a>(
+        &'a self,
+        context: &'a echo_core::tools::ToolContext,
+        path: &'a std::path::Path,
+        expected_sha256: Option<&'a str>,
+    ) -> futures::future::BoxFuture<'a, Result<Option<echo_core::tools::ArtifactReadResolution>>>
+    {
+        self.0.resolve_artifact(context, path, expected_sha256)
+    }
+
+    fn scope<'a>(
+        &'a self,
+        context: &'a echo_core::tools::ToolContext,
+        future: futures::future::BoxFuture<'a, Result<ToolResult>>,
+    ) -> futures::future::BoxFuture<'a, Result<ToolResult>> {
+        self.0.scope(context, future)
+    }
+    // stream_output intentionally keeps its no-op default for raw chunks.
+}
+
+pub(crate) fn invocation_tool_context(
     ctx: &ToolExecutionContext,
     snapshot: &crate::agent::snapshot::AgentRunSnapshot,
 ) -> echo_core::tools::ToolContext {
@@ -868,6 +910,20 @@ fn invocation_tool_context(
         trace_sink: snapshot.external_trace_sink.clone(),
         delegation_policy: snapshot.external_delegation_policy,
         resource_guards: snapshot.resource_guards.clone(),
+        delegation_scope: snapshot.delegation_scope.clone(),
+        agent_session_id: snapshot.agent_session_id.clone(),
+        parent_conversation_id: snapshot.parent_conversation_id.clone(),
+        parent_turn_id: snapshot.parent_turn_id.clone(),
+        parent_message_id: snapshot.parent_message_id.clone(),
+        agent_session_resume: snapshot.agent_session_resume,
+        tool_execution_scope: snapshot.tool_execution_scope.clone(),
+        canonical_invocation: Some(std::sync::Arc::new(ToolInvocation {
+            requested_name: ctx.requested_tool_name.clone(),
+            requested_args: ctx.requested_input.clone(),
+            name: ctx.tool_name.clone(),
+            args: ctx.input.clone(),
+            rewrites: ctx.rewrites.clone(),
+        })),
         subagent_lineage: snapshot.subagent_lineage.clone(),
         uplink: snapshot.external_uplink.clone(),
     }
@@ -917,7 +973,13 @@ impl PipelineStage for ExecuteStage {
         // Build a per-agent ToolContext from the snapshot's RuntimeConfig so
         // the (shared, stateless) ToolManager receives the correct working_dir
         // for THIS agent/session — avoiding cross-session cwd contamination.
-        let tool_ctx = invocation_tool_context(ctx, snapshot);
+        let mut tool_ctx = invocation_tool_context(ctx, snapshot);
+        if snapshot.guard.guard_manager.is_some() {
+            tool_ctx.tool_execution_scope = tool_ctx.tool_execution_scope.take().map(|scope| {
+                std::sync::Arc::new(GuardedToolExecutionScope(scope))
+                    as std::sync::Arc<dyn echo_core::tools::ToolExecutionScope>
+            });
+        }
 
         let call_plan_mode =
             ctx.plan_mode || ctx.permission_mode_override == Some(PermissionMode::Plan);
@@ -2459,6 +2521,40 @@ mod tests {
     }
 
     #[cfg(feature = "human-loop")]
+    #[derive(Default)]
+    struct BeforeEffectObservation {
+        calls: std::sync::Mutex<Vec<(Option<String>, ToolInvocation, bool)>>,
+    }
+
+    #[cfg(feature = "human-loop")]
+    impl echo_core::tools::ToolExecutionScope for BeforeEffectObservation {
+        fn before_effect<'a>(
+            &'a self,
+            context: &'a ToolContext,
+            invocation: &'a ToolInvocation,
+        ) -> futures::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push((
+                    context.call_id.clone(),
+                    invocation.clone(),
+                    context
+                        .approval_receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.matches(&invocation.name, &invocation.args)),
+                ));
+                Ok(())
+            })
+        }
+        fn scope<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            future: futures::future::BoxFuture<'a, Result<ToolResult>>,
+        ) -> futures::future::BoxFuture<'a, Result<ToolResult>> {
+            future
+        }
+    }
+
+    #[cfg(feature = "human-loop")]
     struct ObservedApprovalProvider {
         requests: mpsc::UnboundedSender<(
             crate::human_loop::HumanLoopRequest,
@@ -2554,7 +2650,9 @@ mod tests {
                             Arc::new(|_| Box::pin(async { echo_core::hooks::HookResult::allow() })),
                         );
                     }
-                    let snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+                    let mut snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+                    let before_effect = Arc::new(BeforeEffectObservation::default());
+                    snapshot.tool_execution_scope = Some(before_effect.clone());
                     let params = ToolParameters::new();
                     let call = snapshot.execute_tool_with_policy(
                         "forced-probe".into(),
@@ -2572,6 +2670,10 @@ mod tests {
                         .map_err(|_| ReactError::Other(format!("hook approval skipped: {policy}")))?
                         .ok_or_else(|| ReactError::Other("approval channel closed".into()))?;
                         assert_eq!(executions.load(Ordering::SeqCst), 0);
+                        assert!(
+                            before_effect.calls.lock().unwrap().is_empty(),
+                            "host pre-effect admission must wait for the original HITL decision"
+                        );
                         assert_eq!(request.request_id.as_deref(), Some("forced-probe"));
                         assert_eq!(request.session_id.as_deref(), Some("probe-conversation"));
                         assert_eq!(request.agent_name.as_deref(), Some("probe-agent"));
@@ -2592,6 +2694,14 @@ mod tests {
                     answered?;
                     assert!(outcome.is_ok(), "approved probe failed: {policy}");
                     assert_eq!(executions.load(Ordering::SeqCst), 1);
+                    let admitted = before_effect.calls.lock().unwrap();
+                    assert_eq!(admitted.len(), 1);
+                    assert_eq!(admitted[0].0.as_deref(), Some("forced-probe"));
+                    assert_eq!(admitted[0].1.name, "hook_approval_probe");
+                    assert!(
+                        admitted[0].2,
+                        "the original approval receipt must bind final args"
+                    );
                 }
             }
         }
@@ -2654,7 +2764,13 @@ mod tests {
                     }),
                 );
             }
-            let snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+            let mut snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+            let before_effect = Arc::new(BeforeEffectObservation::default());
+            snapshot.tool_execution_scope = Some(before_effect.clone());
+            let expected_final_args = match &response {
+                HumanLoopResponse::ModifiedArgs { args, .. } => args.clone(),
+                _ => serde_json::json!({}),
+            };
             let params = ToolParameters::new();
             let input = serde_json::json!({});
             let run = snapshot.execute_tool_with_policy(
@@ -2671,6 +2787,10 @@ mod tests {
                         .map_err(|_| ReactError::Other("provider never entered".into()))?
                         .ok_or_else(|| ReactError::Other("provider channel closed".into()))?;
                 assert_eq!(executions.load(Ordering::SeqCst), 0);
+                assert!(
+                    before_effect.calls.lock().unwrap().is_empty(),
+                    "HITL must finish before durable effect admission"
+                );
                 let labels: Vec<_> = request
                     .suggestions
                     .iter()
@@ -2689,6 +2809,21 @@ mod tests {
             answered?;
             assert_eq!(result.is_ok(), allowed);
             assert_eq!(executions.load(Ordering::SeqCst), usize::from(allowed));
+            let admitted = before_effect.calls.lock().unwrap();
+            assert_eq!(
+                admitted.len(),
+                usize::from(allowed),
+                "denied/deferred/timeout approval must not enter host effect admission"
+            );
+            if allowed {
+                assert_eq!(admitted[0].0.as_deref(), Some("response-probe"));
+                assert_eq!(admitted[0].1.requested_args, serde_json::json!({}));
+                assert_eq!(admitted[0].1.args, expected_final_args);
+                assert!(
+                    admitted[0].2,
+                    "modified HITL args need their own final approval receipt"
+                );
+            }
         }
         Ok(())
     }
@@ -3129,7 +3264,9 @@ mod tests {
                 })
             }),
         );
-        let snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+        let mut snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+        let before_effect = Arc::new(BeforeEffectObservation::default());
+        snapshot.tool_execution_scope = Some(before_effect.clone());
         let input = serde_json::json!({"command": "echo original"});
         let params = ToolParameters::from([(
             "command".to_string(),
@@ -3148,6 +3285,18 @@ mod tests {
             .map_err(|failure| ReactError::Other(failure.error.to_string()))?;
         assert!(result.result.output.contains("Python"));
         assert!(!result.result.output.contains("original"));
+        let admitted = before_effect.calls.lock().unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].0.as_deref(), Some("hook-rewrite-shell"));
+        assert_eq!(admitted[0].1.requested_args, input);
+        assert_eq!(
+            admitted[0].1.args,
+            serde_json::json!({"command":"python3 --version"})
+        );
+        assert!(
+            admitted[0].2,
+            "host admission sees the exact final approved invocation"
+        );
         Ok(())
     }
 

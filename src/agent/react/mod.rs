@@ -58,6 +58,41 @@ impl Drop for HookSubagentCancelGuard {
     }
 }
 
+#[cfg(all(feature = "subagent", test))]
+fn unified_hook_executor(
+    hook_registry: &Arc<tokio::sync::RwLock<HookRegistry>>,
+) -> crate::skills::hooks::UnifiedHookExecutorFn {
+    // HookRegistry owns the hook Subagent executor, whose configuration owns
+    // this callback. A strong callback capture would keep both registries and
+    // every registered Subagent resource alive after the Agent is retired.
+    let weak_registry = Arc::downgrade(hook_registry);
+    Arc::new(move |context| {
+        // Admission is the callback invocation, not the future's first poll.
+        // Retain an already accepted hook even if its Agent is dropped before
+        // the runtime starts polling this future.
+        let registry = weak_registry.upgrade();
+        run_unified_hook(registry, context)
+    })
+}
+
+#[cfg(feature = "subagent")]
+fn run_unified_hook(
+    registry: Option<Arc<tokio::sync::RwLock<HookRegistry>>>,
+    context: crate::skills::hooks::HookContext,
+) -> BoxFuture<'static, crate::skills::hooks::HookResult> {
+    Box::pin(async move {
+        let Some(registry) = registry else {
+            let reason = "hook registry owner has retired".to_string();
+            tracing::error!(event = %context.event.as_str(), "{reason}");
+            let mut result = crate::skills::hooks::HookResult::deny(reason.clone());
+            result.messages.push(reason);
+            return result;
+        };
+        let hooks = registry.read().await.clone();
+        hooks.run_lifecycle_hooks(&context).await
+    })
+}
+
 #[cfg(feature = "human-loop")]
 use crate::agent::react::subsystems::approval::ApprovalSubsystem;
 use crate::agent::react::subsystems::guard::GuardSubsystem;
@@ -78,8 +113,12 @@ pub mod run;
 mod store_authority_tests;
 pub mod structured;
 pub(crate) mod subsystems;
+mod task_execution;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "sqlite"))]
+mod runtime_identity_tests;
 /// Returns `true` if the LLM error is worth retrying (network, timeout, rate-limit, server 5xx).
 pub(crate) fn is_retryable_llm_error(err: &ReactError) -> bool {
     match err {
@@ -140,6 +179,7 @@ pub(crate) fn merge_model_profile_resolution(
 /// - **Skill system**: Code-based and file-based skill management
 /// - **Hook system**: Tool-call interception and modification
 pub struct ReactAgent {
+    pub(crate) owns_shared_services: bool,
     pub(crate) config: AgentConfig,
     /// Runtime-mutable system prompt override (set via `set_system_prompt` trait method).
     /// When set, this overrides `config.system_prompt` for subsequent turns.
@@ -496,15 +536,15 @@ impl ReactAgent {
         let hook_registry = Arc::new(tokio::sync::RwLock::new(HookRegistry::new()));
 
         #[cfg(feature = "subagent")]
+        let dispatch_hook_registry =
+            Arc::new(std::sync::RwLock::new(Arc::downgrade(&hook_registry)));
+        #[cfg(feature = "subagent")]
         let subagent_executor = {
-            let hr_clone = hook_registry.clone();
+            let registry = dispatch_hook_registry.clone();
             let unified_executor: crate::skills::hooks::UnifiedHookExecutorFn =
-                Arc::new(move |ctx: crate::skills::hooks::HookContext| {
-                    let hr = hr_clone.clone();
-                    Box::pin(async move {
-                        let registry = hr.read().await.clone();
-                        registry.run_lifecycle_hooks(&ctx).await
-                    })
+                Arc::new(move |context| {
+                    let registry = registry.read().unwrap_or_else(|error| error.into_inner());
+                    run_unified_hook(registry.upgrade(), context)
                 });
             Arc::new(SubagentExecutor::new(
                 subagent_registry.clone(),
@@ -648,7 +688,13 @@ impl ReactAgent {
             .ok()
             .and_then(|working_dir| working_dir.clone());
 
+        #[cfg(feature = "subagent")]
+        let agent_dispatch_registration = tool_manager
+            .get_tool("agent_tool")
+            .map(|tool| Arc::downgrade(&tool));
+
         Self {
+            owns_shared_services: true,
             config,
             tools: ToolExecutionSubsystem {
                 tool_manager: tool_manager.clone(),
@@ -657,6 +703,10 @@ impl ReactAgent {
                 subagent_registry,
                 #[cfg(feature = "subagent")]
                 subagent_executor,
+                #[cfg(feature = "subagent")]
+                agent_dispatch_registration,
+                #[cfg(feature = "subagent")]
+                dispatch_hook_registry,
                 skill_registry: SkillRegistry::new(),
                 default_skill_source: None,
                 progressive_skill_registry: None,
@@ -691,6 +741,7 @@ impl ReactAgent {
             #[cfg(feature = "human-loop")]
             approval: ApprovalSubsystem {
                 approval_provider,
+                invocation_provider: None,
                 permission_service: None,
                 pending_permission_rules: std::sync::Mutex::new(Vec::new()),
             },
@@ -1751,6 +1802,60 @@ impl ReactAgent {
         self.tools.tool_manager = tm;
     }
 
+    /// Return this Agent's built-in dispatcher if it is still registered.
+    #[cfg(feature = "subagent")]
+    pub fn builtin_agent_dispatch_tool(&self) -> Option<Arc<dyn echo_core::tools::Tool>> {
+        self.tools
+            .agent_dispatch_registration
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .zip(self.tools.tool_manager.get_tool("agent_tool"))
+            .filter(|(registered, active)| Arc::ptr_eq(registered, active))
+            .map(|(_, active)| active)
+    }
+
+    /// Share the host tool catalog while keeping the built-in dispatcher bound
+    /// to this Agent's execution context and registry.
+    #[cfg(feature = "subagent")]
+    pub fn share_tool_manager(
+        &mut self,
+        shared: Arc<ToolManager>,
+        original: Option<Arc<dyn echo_core::tools::Tool>>,
+    ) {
+        let Some(original) = original.filter(|_| self.builtin_agent_dispatch_tool().is_some())
+        else {
+            self.set_tool_manager(shared);
+            return;
+        };
+
+        // The context factory reads the live host catalog. The local
+        // registration itself uses this Agent's executor and context.
+        let context = Arc::new(
+            crate::tools::builtin::agent_dispatch::ParentContextFactory {
+                tool_manager: shared.clone(),
+                context: self.memory.context.clone(),
+                store: self.memory.store.clone(),
+            },
+        );
+        let dispatch = if self.config.readonly_tools {
+            AgentDispatchTool::read_only(
+                self.tools.subagent_executor.clone(),
+                self.config.agent_name.clone(),
+                CancellationToken::new(),
+            )
+        } else {
+            AgentDispatchTool::new(
+                self.tools.subagent_executor.clone(),
+                self.config.agent_name.clone(),
+                CancellationToken::new(),
+            )
+        };
+        let local: Arc<dyn echo_core::tools::Tool> =
+            Arc::new(dispatch.with_parent_context(context));
+        self.tools.agent_dispatch_registration = Some(Arc::downgrade(&local));
+        self.tools.tool_manager = Arc::new(shared.with_local_registration(original, local));
+    }
+
     /// Task revision authority shared by the in-conversation task tools and
     /// host-side surfaces (SDK task RPC). Replacing the service through
     /// [`crate::tasks::register_task_tools`] keeps this accessor in sync.
@@ -1798,6 +1903,14 @@ impl ReactAgent {
         &mut self,
         hr: Arc<tokio::sync::RwLock<crate::skills::hooks::HookRegistry>>,
     ) {
+        #[cfg(feature = "subagent")]
+        {
+            *self
+                .tools
+                .dispatch_hook_registry
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = Arc::downgrade(&hr);
+        }
         self.tools.hook_registry = hr;
     }
 
@@ -1955,6 +2068,7 @@ impl ReactAgent {
     /// stale approvals from the old provider don't carry over.
     pub fn set_human_loop_provider(&mut self, provider: Arc<dyn HumanLoopProvider>) {
         self.approval.approval_provider = provider.clone();
+        self.approval.invocation_provider = Some(provider.clone());
         // 原地替换 PermissionService 的 handler，不重建整个服务——
         // 避免丢失 mode/bypass_disabled/classifier/audit_sink 等配置。
         #[cfg(feature = "human-loop")]
@@ -1980,6 +2094,7 @@ impl ReactAgent {
         provider: Arc<dyn HumanLoopProvider>,
     ) {
         self.approval.approval_provider = provider.clone();
+        self.approval.invocation_provider = Some(provider.clone());
         if let Some(ref service) = self.approval.permission_service {
             service.replace_provider_preserving_cache(provider.clone());
         }
@@ -2110,11 +2225,36 @@ impl ReactAgent {
     /// Returns checkpoint metadata if a checkpoint was found and restored, or
     /// `None` if no state store is configured or no checkpoint exists.
     pub async fn resume_from_state_store(&self) -> Result<Option<crate::state::AgentCheckpoint>> {
+        self.resume_from_state_store_inner(None).await
+    }
+
+    /// Restore one checkpoint generation under this Agent's original product
+    /// conversation. This is load-only and keeps the original close/execution
+    /// owner; it neither accepts input nor starts a model or tool call.
+    pub async fn resume_from_state_store_for_runtime(
+        &self,
+        runtime_state_id: &str,
+    ) -> Result<Option<crate::state::AgentCheckpoint>> {
+        if runtime_state_id.trim().is_empty() {
+            return Err(ReactError::Other(
+                "runtime state identity must not be empty".into(),
+            ));
+        }
+        self.resume_from_state_store_inner(Some(runtime_state_id))
+            .await
+    }
+
+    async fn resume_from_state_store_inner(
+        &self,
+        runtime_state_id: Option<&str>,
+    ) -> Result<Option<crate::state::AgentCheckpoint>> {
         self.validate_persistence_configuration()?;
         // 此操作首次真实admission；未有业务run也保原lease/锁/资源，不捏造run id。
         let (mut lease, cancel) = self.close_authority.admit(None)?;
         let invocation = echo_core::agent::AgentInvocationContext {
             cancel: Some(cancel.clone()),
+            runtime_state_id: runtime_state_id.map(str::to_string),
+            transcript_generation_id: runtime_state_id.map(str::to_string),
             ..Default::default()
         };
         let execution = self.execution_mutex.clone().lock_owned().await;
@@ -2138,9 +2278,11 @@ impl ReactAgent {
             )
             .await;
         let result = async {
-            let (settlement, recovered) = snapshot
-                .reconcile_pending_transcript_projection_for_recovery()
-                .await?;
+            // Recovery can run below the desktop history command's own async
+            // frames. Keep the persistence and hydration futures off that stack
+            // while the original execution owner continues to await them.
+            let (settlement, recovered) =
+                Box::pin(snapshot.reconcile_pending_transcript_projection_for_recovery()).await?;
             if let Some(settlement) = settlement
                 && settlement.status != crate::memory::TranscriptProjectionSettlementStatus::Settled
             {
@@ -2148,34 +2290,44 @@ impl ReactAgent {
                     crate::agent::snapshot::transcript_settlement_admission_error(&settlement),
                 );
             }
-            let Some(runtime_state_id) = self.config.conversation_id.clone() else {
-                tracing::debug!("resume_from_state_store: no conversation_id configured");
+            let Some(runtime_state_id) = snapshot.config.runtime_state_id.clone() else {
+                tracing::debug!("resume_from_state_store: no runtime identity configured");
                 return Ok(None);
             };
+            let scope_id = snapshot
+                .config
+                .conversation_id
+                .as_deref()
+                .unwrap_or(runtime_state_id.as_str());
             let previous_hydration = self
                 .begin_runtime_state_hydration(Some(&runtime_state_id))
                 .await;
-            self.clear_runtime_snapshots();
             let checkpoint = if let Some(recovered) = recovered {
-                self.restore_loaded_checkpoint(
+                Box::pin(self.restore_loaded_checkpoint(
                     &runtime_state_id,
                     Some(recovered.checkpoint),
                     Some(recovered.version),
                     Some(recovered.restored),
                     Some(&snapshot),
-                )
-                .await?
+                ))
+                .await
             } else {
-                self.resume_from_state_store_id(&runtime_state_id, &snapshot)
-                    .await?
+                Box::pin(self.resume_from_state_store_scope(
+                    scope_id,
+                    &runtime_state_id,
+                    Some(&snapshot),
+                    false,
+                ))
+                .await
             };
-            if checkpoint.is_some() {
+            if matches!(&checkpoint, Ok(Some(_))) {
+                self.clear_runtime_snapshots();
                 self.commit_runtime_state_hydration(Some(&runtime_state_id))
                     .await;
             } else {
                 *self.memory.runtime_state_hydration.lock().await = previous_hydration;
             }
-            Ok(checkpoint)
+            checkpoint
         }
         .await;
         if !matches!(
@@ -2198,25 +2350,12 @@ impl ReactAgent {
         result
     }
 
-    pub(crate) async fn resume_from_state_store_id(
-        &self,
-        runtime_state_id: &str,
-        snapshot: &crate::agent::snapshot::AgentRunSnapshot,
-    ) -> Result<Option<crate::state::AgentCheckpoint>> {
-        let scope_id = self
-            .config
-            .conversation_id
-            .as_deref()
-            .unwrap_or(runtime_state_id);
-        self.resume_from_state_store_scope(scope_id, runtime_state_id, Some(snapshot))
-            .await
-    }
-
     pub(crate) async fn resume_from_state_store_scope(
         &self,
         scope_id: &str,
         runtime_state_id: &str,
         trace_snapshot: Option<&crate::agent::snapshot::AgentRunSnapshot>,
+        initialize_empty_window: bool,
     ) -> Result<Option<crate::state::AgentCheckpoint>> {
         self.validate_persistence_configuration()?;
         let Some(ref store) = self.memory.state_store else {
@@ -2241,6 +2380,9 @@ impl ReactAgent {
         } else {
             (store.get_checkpoint(runtime_state_id).await?, None)
         };
+        if checkpoint.is_none() && !initialize_empty_window {
+            return Ok(None);
+        }
         self.restore_loaded_checkpoint(
             runtime_state_id,
             checkpoint,
@@ -2384,14 +2526,26 @@ impl ReactAgent {
 
     /// Entry point for multimodal streaming: build `StreamInit` and delegate
     /// to `run_stream_channel`. (`clear_read_files` is done in prepare.)
-    async fn run_stream_message_entry(
+    fn run_stream_message_entry(
         &self,
         message: crate::llm::types::Message,
         mode: run::StreamMode,
         invocation: Option<echo_core::agent::AgentInvocationContext>,
+    ) -> impl std::future::Future<
+        Output = Result<futures::stream::BoxStream<'static, Result<AgentEvent>>>,
+    > + '_ {
+        self.run_stream_message_entry_with_preview(message, mode, invocation, None)
+    }
+
+    async fn run_stream_message_entry_with_preview(
+        &self,
+        message: crate::llm::types::Message,
+        mode: run::StreamMode,
+        invocation: Option<echo_core::agent::AgentInvocationContext>,
+        preview: Option<echo_core::agent::AssistantPreviewSink>,
     ) -> Result<futures::stream::BoxStream<'static, Result<AgentEvent>>> {
         let text = message.content.as_text().unwrap_or_default();
-        self.run_stream_channel(
+        self.run_stream_channel_with_preview(
             run::types::StreamInit {
                 text,
                 message: Some(message),
@@ -2399,6 +2553,7 @@ impl ReactAgent {
                 invocation,
             },
             mode,
+            preview,
         )
         .await
     }
@@ -3226,6 +3381,18 @@ impl ReactAgent {
 // ── impl Agent for ReactAgent ────────────────────────────────────────────────
 
 impl Agent for ReactAgent {
+    fn fork_task_execution<'a>(
+        &'a self,
+        runtime_state_id: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn Agent>>> {
+        Box::pin(async move {
+            Ok(
+                Arc::new(ReactAgent::fork_task_execution(self, runtime_state_id).await?)
+                    as Arc<dyn Agent>,
+            )
+        })
+    }
+
     fn name(&self) -> &str {
         &self.config.agent_name
     }
@@ -3406,6 +3573,25 @@ impl Agent for ReactAgent {
         )
     }
 
+    fn chat_stream_message_with_preview<'a>(
+        &'a self,
+        message: crate::llm::types::Message,
+        cancel: CancellationToken,
+        mut invocation: echo_core::agent::AgentInvocationContext,
+        preview: Option<echo_core::agent::AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        invocation.cancel = Some(cancel);
+        Box::pin(async move {
+            self.run_stream_message_entry_with_preview(
+                message,
+                run::StreamMode::Chat,
+                Some(invocation),
+                preview,
+            )
+            .await
+        })
+    }
+
     fn execute_stream_with_cancel<'a>(
         &'a self,
         task: &'a str,
@@ -3494,6 +3680,25 @@ impl Agent for ReactAgent {
         )
     }
 
+    fn execute_stream_message_with_preview<'a>(
+        &'a self,
+        message: crate::llm::types::Message,
+        cancel: CancellationToken,
+        mut invocation: echo_core::agent::AgentInvocationContext,
+        preview: Option<echo_core::agent::AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        invocation.cancel = Some(cancel);
+        Box::pin(async move {
+            self.run_stream_message_entry_with_preview(
+                message,
+                run::StreamMode::Execute,
+                Some(invocation),
+                preview,
+            )
+            .await
+        })
+    }
+
     fn reset(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             self.reset_messages().await;
@@ -3559,6 +3764,9 @@ impl Agent for ReactAgent {
         Box::pin(async move {
             self.close_authority.begin_close();
             self.close_authority.wait_until_idle().await?;
+            if !self.owns_shared_services {
+                return Ok(());
+            }
             #[cfg(feature = "mcp")]
             let mcp_close = {
                 let previous = self.tools.mcp_manager.get_clients_by_id();

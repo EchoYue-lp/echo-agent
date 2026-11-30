@@ -3,6 +3,7 @@
 //! The executor receives a [`DispatchRequest`] and routes it to the appropriate
 //! execution strategy based on the definition's [`ExecutionMode`].
 
+use crate::agent::host_scope::scope_host_execution;
 use crate::error::{AgentError, ReactError, Result};
 use echo_core::agent::{
     Agent, AgentEvent, AgentInvocationContext, CancellationToken, EventIdentity,
@@ -33,11 +34,20 @@ use super::types::{
     ExecutionMode, ObservedIsolation, SubagentArtifact, SubagentEvidence, SubagentEvidenceSource,
     SubagentOutcome, SubagentResult, SubagentStatus,
 };
+
+#[cfg(all(test, feature = "human-loop"))]
+#[path = "executor/hitl_scope_tests.rs"]
+mod hitl_scope_tests;
 use crate::tasks::{
     NestedDelegationPolicy, RuntimeAttemptControlCleanupReceipt,
     RuntimeTaskAttemptInterruptDisposition, RuntimeTaskAttemptInterruptProjectionError, Task,
     TaskClaim, TaskSubagentContext,
 };
+
+/// 只保护原子会话的可变模型上下文；子委派保留业务资源，另取自己的执行锁。
+pub(crate) struct SubagentSessionLease {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
 
 // ── Dispatch Request ──────────────────────────────────────────────────────────
 
@@ -113,6 +123,36 @@ impl DispatchRequest {
     }
 }
 
+async fn settle_host_result(
+    runtime: Option<&echo_core::tools::ExternalRunContext>,
+    result: &Result<SubagentResult>,
+) -> Result<()> {
+    if !matches!(result, Err(ReactError::ExecutionNotSettled { .. }))
+        && let Some(runtime) = runtime
+        && let Some(scope) = runtime.delegation_scope.as_ref()
+    {
+        let outcome = match result {
+            Ok(result) => serde_json::to_value(&result.outcome)?,
+            Err(error) => serde_json::to_value(SubagentOutcome::terminal(
+                subagent_status_from_error(error)?,
+                error.to_string(),
+                vec![error.to_string()],
+            ))?,
+        };
+        scope.settled(runtime, &outcome).await?;
+    }
+    Ok(())
+}
+
+async fn bind_host_agent(req: &DispatchRequest, agent: &Arc<dyn Agent>) -> Result<()> {
+    if let Some(runtime) = req.runtime_context.as_ref()
+        && let Some(scope) = runtime.delegation_scope.as_ref()
+    {
+        scope.agent_ready(runtime, agent).await?;
+    }
+    Ok(())
+}
+
 fn apply_subagent_invocation_scope(
     invocation: &mut AgentInvocationContext,
     agent: &dyn Agent,
@@ -120,6 +160,33 @@ fn apply_subagent_invocation_scope(
     tool_access: Option<echo_core::tools::ToolAccess>,
     target_policy: NestedDelegationPolicy,
 ) {
+    // Foreground task tools belong to their original invocation. A dispatched
+    // child receives its own run context; it cannot borrow its parent's app
+    // resource scope. Preserve all other original cancellation/ownership data.
+    // Serialization belongs to the original physical supervisor, not model
+    // context. A diagnostic Agent may retain an invocation snapshot after EOF;
+    // that snapshot must not prevent the next turn in the same child session.
+    if let Some(runtime) = invocation.runtime.as_mut() {
+        if let Some(cancel) = invocation.cancel.as_ref() {
+            runtime.cancel = Some(Arc::new(cancel.clone()));
+        }
+        runtime
+            .resource_guards
+            .retain(|guard| !guard.retains::<SubagentSessionLease>());
+    }
+    invocation.tool_execution_scope = invocation
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.delegation_scope.as_ref())
+        .and_then(|scope| scope.tool_execution_scope());
+    if let Some(session_id) = invocation
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.agent_session_id.clone())
+    {
+        invocation.transcript_generation_id = Some(session_id.clone());
+        invocation.runtime_state_id = Some(session_id);
+    }
     // The request already names this exact actor. Advancing child_policy here
     // would count the same dispatch edge again; copying parent runtime policy
     // would let a child masquerade as its parent on the next dispatch.
@@ -378,6 +445,38 @@ pub fn merge_observed_evidence(
     }
     super::types::normalize_outcome(outcome);
     outcome.refresh_derived_views();
+}
+
+/// 隔离provider完成原FS/namespace验证后，才绑定这次实际执行的产物来源。
+/// 模型报告不经过此入口；无外部execution时也不臆造生产者身份。
+fn merge_finalized_isolation(
+    result: &mut SubagentResult,
+    mut finalized: super::isolation::IsolationOutcome,
+    execution_id: Option<&str>,
+) -> Result<()> {
+    let execution_id = execution_id.filter(|value| !value.trim().is_empty());
+    for artifact in &mut finalized.artifacts {
+        if let Some(producer) = artifact.producer_execution_id.as_deref() {
+            if Some(producer) != execution_id {
+                return Err(ReactError::Other(format!(
+                    "Isolation artifact '{}' belongs to producer '{}', not the bound execution '{}'",
+                    bounded_detail(&artifact.path),
+                    bounded_detail(producer),
+                    execution_id.unwrap_or("unbound")
+                )));
+            }
+        } else if artifact.available {
+            artifact.producer_execution_id = execution_id.map(str::to_owned);
+        }
+    }
+    if !finalized.summary.trim().is_empty() {
+        result.output = format!(
+            "{}\n\n--- isolation outcome ---\n{}",
+            result.output, finalized.summary
+        );
+    }
+    merge_observed_evidence(&mut result.outcome, finalized.evidence, finalized.artifacts);
+    Ok(())
 }
 
 // ── Teammate Handle ───────────────────────────────────────────────────────────
@@ -1219,6 +1318,61 @@ impl SubagentExecutor {
         }))
     }
 
+    async fn bind_session_request(
+        &self,
+        req: &mut DispatchRequest,
+        registration: SubagentRegistration,
+    ) -> Result<SubagentRegistration> {
+        if req.cancel.is_cancelled() {
+            return Err(ReactError::Agent(Box::new(AgentError::Interrupted)));
+        }
+        let session_id = req
+            .runtime_context
+            .as_ref()
+            .and_then(|runtime| runtime.agent_session_id.clone());
+        let registration = self
+            .registry
+            .bind_session(registration, session_id.as_deref())
+            .await?;
+        let already_owned = session_id.as_ref().is_some_and(|session_id| {
+            req.runtime_context.as_ref().is_some_and(|runtime| {
+                runtime.resource_guards.iter().any(|guard| {
+                    guard.retains::<SubagentSessionLease>() && guard.matches_identity(session_id)
+                })
+            })
+        });
+        if !already_owned && let Some(execution) = registration.session_execution() {
+            let timeout_secs = if registration.definition.timeout_secs > 0 {
+                registration.definition.timeout_secs
+            } else {
+                self.config.default_timeout_secs
+            };
+            let guard = tokio::select! {
+                biased;
+                _ = req.cancel.cancelled() => return Err(ReactError::Agent(Box::new(AgentError::Interrupted))),
+                _ = async { if timeout_secs > 0 { tokio::time::sleep(Duration::from_secs(timeout_secs)).await } else { std::future::pending().await } } =>
+                    return Err(ReactError::Agent(Box::new(AgentError::Timeout("Subagent session is busy".into())))),
+                guard = execution.lock_owned() => guard,
+            };
+            if let Some(runtime) = req.runtime_context.as_mut() {
+                // The original physical owner retains this lock through EOF;
+                // UNKNOWN keeps the same resource debt instead of reopening it.
+                runtime.resource_guards.push(
+                    echo_core::tools::InvocationResourceGuard::new_identified(
+                        SubagentSessionLease { _guard: guard },
+                        session_id.clone().unwrap_or_default(),
+                    ),
+                );
+            }
+        }
+        if registration.session_has_context()
+            && let Some(parent) = req.parent_context.as_mut()
+        {
+            parent.messages.clear();
+        }
+        Ok(registration)
+    }
+
     /// Main dispatch entry point.
     ///
     /// Routes to the appropriate mode based on the definition or override.
@@ -1250,6 +1404,27 @@ impl SubagentExecutor {
         .await
     }
 
+    fn admit_ordinary_control(
+        &self,
+        req: &DispatchRequest,
+    ) -> Result<Option<super::control::SubagentAttemptAdmission>> {
+        let Some(execution_id) = req
+            .runtime_context
+            .as_ref()
+            .filter(|runtime| runtime.agent_session_id.is_some())
+            .and_then(|runtime| runtime.execution_id.as_ref())
+        else {
+            return Ok(None);
+        };
+        // Invocation-only in-memory address; no PlanTask/claim is created.
+        let identity = SubagentAttemptIdentity::new(execution_id, execution_id, 1)
+            .map_err(Self::control_react_error)?;
+        self.control_registry
+            .admit(identity, req.cancel.clone())
+            .map(Some)
+            .map_err(Self::control_react_error)
+    }
+
     async fn dispatch_owned(
         &self,
         req: DispatchRequest,
@@ -1263,7 +1438,11 @@ impl SubagentExecutor {
             }
         }
         let _observer = CancelObservation(req.cancel.clone());
-        let owner = self.clone_for_spawn();
+        let owner = self.retain_dispatch_owner()?;
+        let admission = match admission {
+            Some(admission) => Some(admission),
+            None => self.admit_ordinary_control(&req)?,
+        };
         let observation_execution = admission
             .as_ref()
             .map(|admission| admission.binding.identity().execution_id.clone())
@@ -1284,7 +1463,9 @@ impl SubagentExecutor {
             .unwrap_or_else(|| format!("subagent-owner:{}", uuid::Uuid::new_v4()));
         // Admission, stream, permits and lifecycle publication are all inside
         // this same original owner, independent of a dropped caller's wait.
-        tokio::spawn(async move {
+        #[cfg(feature = "human-loop")]
+        let approval_provider = crate::human_loop::invocation_provider();
+        let owned_execution = async move {
             let binding = admission
                 .as_ref()
                 .map(|admission| admission.binding.clone());
@@ -1297,7 +1478,13 @@ impl SubagentExecutor {
                 admission.settle(status);
             }
             result
-        })
+        };
+        #[cfg(feature = "human-loop")]
+        let owned_execution = crate::human_loop::with_optional_invocation_provider(
+            approval_provider,
+            owned_execution,
+        );
+        tokio::spawn(owned_execution)
         .await
         .map_err(|error| {
             tracing::error!(run_id=%observation_run, panic=error.is_panic(), cancelled=error.is_cancelled(), error=%error,
@@ -1483,7 +1670,23 @@ impl SubagentExecutor {
 
     fn event_publisher(&self, req: &DispatchRequest) -> Result<SubagentEventPublisher> {
         let runtime = req.runtime_context.as_ref();
-        let transport_identity = EventIdentity::from_runtime_context(runtime)?;
+        let addressing = runtime.map(|runtime| {
+            let mut addressing = runtime.clone();
+            addressing.conversation_id = runtime
+                .parent_conversation_id
+                .clone()
+                .or_else(|| runtime.conversation_id.clone());
+            addressing.turn_id = runtime
+                .parent_turn_id
+                .clone()
+                .or_else(|| runtime.turn_id.clone());
+            addressing.message_id = runtime
+                .parent_message_id
+                .clone()
+                .or_else(|| runtime.message_id.clone());
+            addressing
+        });
+        let transport_identity = EventIdentity::from_runtime_context(addressing.as_ref())?;
         let invocation_identity = Self::event_invocation_identity(req, &transport_identity)?;
         self.registry
             .event_bus()
@@ -1495,12 +1698,21 @@ impl SubagentExecutor {
         transport_identity: &EventIdentity,
     ) -> Result<SubagentInvocationIdentity> {
         let runtime = req.runtime_context.as_ref();
-        SubagentInvocationIdentity::from_lineage(
+        let mut identity = SubagentInvocationIdentity::from_lineage(
             req.parent_agent.clone(),
             req.agent_name.clone(),
             transport_identity,
             runtime.and_then(|context| context.subagent_lineage.as_ref()),
-        )
+        )?;
+        if let Some(runtime) = runtime
+            && runtime.agent_session_id.is_some()
+        {
+            identity.agent_session_id = runtime.agent_session_id.clone();
+            identity.child_conversation_id = runtime.conversation_id.clone();
+            identity.child_turn_id = runtime.turn_id.clone();
+            identity.child_message_id = runtime.message_id.clone();
+        }
+        Ok(identity)
     }
 
     fn retarget_dispatch_context(req: &mut DispatchRequest) {
@@ -1617,472 +1829,726 @@ impl SubagentExecutor {
         registration: Option<DispatchRegistration>,
     ) -> futures::future::BoxFuture<'_, Result<SubagentResult>> {
         Box::pin(async move {
-            let mut retry_count: u32 = 0;
-            let max_retries: u32 = 3; // Prevent infinite retry loops
-            // Save parent cancel token so retry/delegate paths propagate cancellation
-            // instead of creating independent tokens (P1 — CancellationToken propagation).
-            let parent_cancel = req.cancel.clone();
-
-            // Stamp identity and create the single attempt-scoped ordering
-            // authority before any accepted dispatch can settle or fail setup.
+            let mut admitted_scope = registration
+                .as_ref()
+                .filter(|selected| selected.admitted)
+                .and(req.runtime_context.as_ref())
+                .and_then(|runtime| runtime.delegation_scope.clone());
             self.enrich_dispatch_context(&mut req);
             let event_publisher = self.event_publisher(&req)?;
-            let mut initial_registration = match registration {
-                Some(registration) => Some(registration),
-                None => self
-                    .registry
-                    .resolve_registration(&req.agent_name)
-                    .await
-                    .map(|registration| DispatchRegistration {
-                        registration,
-                        admitted: false,
-                    }),
-            };
-            let initial_mode = req
-                .mode_override
-                .clone()
-                .or_else(|| {
-                    initial_registration
-                        .as_ref()
-                        .map(|registered| registered.registration.definition.execution_mode.clone())
-                })
-                .unwrap_or(ExecutionMode::Sync);
-            let runtime = req.runtime_context.as_ref();
-            event_publisher.emit(SubagentEvent::DispatchStarted {
-                parent: req.parent_agent.clone(),
-                agent: req.agent_name.clone(),
-                mode: initial_mode.clone(),
-                task: req.task.clone(),
-                execution_id: runtime.and_then(|context| context.execution_id.clone()),
-                run_id: runtime.and_then(|context| context.run_id.clone()),
-                conversation_id: runtime.and_then(|context| context.conversation_id.clone()),
-                message_id: runtime.and_then(|context| context.message_id.clone()),
-                background: req.background,
-            })?;
+            let mut result: Result<SubagentResult> = async {
+                let mut retry_count: u32 = 0;
+                let max_retries: u32 = 3; // Prevent infinite retry loops
+                // Save parent cancel token so retry/delegate paths propagate cancellation
+                // instead of creating independent tokens (P1 — CancellationToken propagation).
+                let parent_cancel = req.cancel.clone();
 
-            if parent_cancel.is_cancelled() {
-                let result = SubagentResult::cancelled(
-                    req.agent_name.clone(),
-                    "Cancelled before execution",
-                    initial_mode,
-                );
-                event_publisher.emit(SubagentEvent::DispatchCancelled {
-                    parent: req.parent_agent.clone(),
-                    agent: req.agent_name.clone(),
-                    outcome: result.outcome.clone(),
-                    execution_id: runtime.and_then(|context| context.execution_id.clone()),
-                    run_id: runtime.and_then(|context| context.run_id.clone()),
-                })?;
-                return Ok(result);
-            }
-
-            if req.delegation_policy.delegate_depth > req.delegation_policy.max_delegate_depth {
-                let error = ReactError::Other(format!(
-                    "Delegation depth exceeded (max {}): agent '{}'",
-                    req.delegation_policy.max_delegate_depth, req.agent_name
-                ));
-                Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
-                return Err(error);
-            }
-            if initial_registration.is_none() {
-                let error = ReactError::Other(format!("Subagent '{}' not found", req.agent_name));
-                Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
-                return Err(error);
-            }
-
-            loop {
-                // Guard against excessive retries
-                if retry_count > max_retries {
-                    let error =
-                        ReactError::Agent(Box::new(AgentError::ContextLimitExceeded(format!(
-                            "Max retry count exceeded ({}): agent '{}'",
-                            max_retries, req.agent_name
-                        ))));
-                    Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
-                    return Err(error);
-                }
-
-                // The first record may come from agent_tool's routing. Every
-                // retry/retarget resolves once again; strategies never perform
-                // a second name lookup for definition or executable.
-                let selected = match initial_registration.take() {
-                    Some(selected) => Some(selected),
+                // Stamp identity and create the single attempt-scoped ordering
+                // authority before any accepted dispatch can settle or fail setup.
+                let mut initial_registration = match registration {
+                    Some(registration) => Some(registration),
                     None => self
                         .registry
-                        .resolve_registration(&req.agent_name)
-                        .await
+                        .resolve_session_registration(
+                            &req.agent_name,
+                            req.runtime_context
+                                .as_ref()
+                                .and_then(|runtime| runtime.agent_session_id.as_deref()),
+                        )
+                        .await?
                         .map(|registration| DispatchRegistration {
                             registration,
                             admitted: false,
                         }),
                 };
-                let selected = match selected {
-                    Some(selected) => selected,
-                    None => {
-                        let error =
-                            ReactError::Other(format!("Subagent '{}' not found", req.agent_name));
-                        Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
-                        return Err(error);
-                    }
-                };
-                let registered = selected.registration;
-                if !selected.admitted
-                    && let Err(error) = self
-                        .registry
-                        .admit_registration(&registered, &mut req)
-                        .await
-                {
+                let initial_mode = req
+                    .mode_override
+                    .clone()
+                    .or_else(|| {
+                        initial_registration.as_ref().map(|registered| {
+                            registered.registration.definition.execution_mode.clone()
+                        })
+                    })
+                    .unwrap_or(ExecutionMode::Sync);
+                let runtime = req.runtime_context.as_ref();
+                event_publisher.emit(SubagentEvent::DispatchStarted {
+                    parent: req.parent_agent.clone(),
+                    agent: req.agent_name.clone(),
+                    mode: initial_mode.clone(),
+                    task: req.task.clone(),
+                    execution_id: runtime.and_then(|context| context.execution_id.clone()),
+                    run_id: runtime.and_then(|context| context.run_id.clone()),
+                    conversation_id: runtime.and_then(|context| {
+                        context
+                            .parent_conversation_id
+                            .clone()
+                            .or_else(|| context.conversation_id.clone())
+                    }),
+                    message_id: runtime.and_then(|context| {
+                        context
+                            .parent_message_id
+                            .clone()
+                            .or_else(|| context.message_id.clone())
+                    }),
+                    background: req.background,
+                })?;
+
+                if parent_cancel.is_cancelled() {
+                    let result = SubagentResult::cancelled(
+                        req.agent_name.clone(),
+                        "Cancelled before execution",
+                        initial_mode,
+                    );
+                    event_publisher.emit(SubagentEvent::DispatchCancelled {
+                        parent: req.parent_agent.clone(),
+                        agent: req.agent_name.clone(),
+                        outcome: result.outcome.clone(),
+                        execution_id: runtime.and_then(|context| context.execution_id.clone()),
+                        run_id: runtime.and_then(|context| context.run_id.clone()),
+                    })?;
+                    return Ok(result);
+                }
+
+                if req.delegation_policy.delegate_depth > req.delegation_policy.max_delegate_depth {
+                    let error = ReactError::Other(format!(
+                        "Delegation depth exceeded (max {}): agent '{}'",
+                        req.delegation_policy.max_delegate_depth, req.agent_name
+                    ));
+                    Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
+                    return Err(error);
+                }
+                if initial_registration.is_none() {
+                    let error =
+                        ReactError::Other(format!("Subagent '{}' not found", req.agent_name));
                     Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
                     return Err(error);
                 }
 
-                let mode = req
-                    .mode_override
-                    .as_ref()
-                    .unwrap_or(&registered.definition.execution_mode)
-                    .clone();
-                let runtime_run_id = req
-                    .runtime_context
-                    .as_ref()
-                    .and_then(|ctx| ctx.run_id.as_deref())
-                    .unwrap_or("<none>");
-                // Extract stable identity for event payload (Option<String>).
-                // Used by all Dispatch* events so the bridge/frontend can route
-                // thinking/tool/token streams without temp id allocation.
-                let event_execution_id = req
-                    .runtime_context
-                    .as_ref()
-                    .and_then(|ctx| ctx.execution_id.clone());
-                let event_run_id = req
-                    .runtime_context
-                    .as_ref()
-                    .and_then(|ctx| ctx.run_id.clone());
-                let has_trace_sink = req
-                    .runtime_context
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.trace_sink.is_some());
-                let has_cancel = req
-                    .runtime_context
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.cancel.is_some());
-                info!(
-                    parent = %req.parent_agent,
-                    subagent = %req.agent_name,
-                    mode = ?mode,
-                    attempt = retry_count + 1,
-                    delegate_depth = req.delegation_policy.delegate_depth,
-                    runtime_run_id = %runtime_run_id,
-                    has_runtime_context = req.runtime_context.is_some(),
-                    has_trace_sink,
-                    has_cancel,
-                    task_chars = req.task.chars().count(),
-                    "subagent_dispatch_start"
-                );
-
-                // Build hook context
-                let hook_ctx = SubagentHookContext {
-                    parent_agent: req.parent_agent.clone(),
-                    subagent_name: req.agent_name.clone(),
-                    execution_mode: mode.clone(),
-                    task: req.task.clone(),
-                    attempt: 1 + retry_count,
-                };
-
-                if self.config.enable_hooks {
-                    self.hooks.before_dispatch(&hook_ctx).await;
-                }
-
-                // Snapshot fields needed in error path before `req` is moved
-                let req_agent_name = req.agent_name.clone();
-                let req_parent_agent = req.parent_agent.clone();
-                let delegation_policy = req.delegation_policy;
-
-                // Fire unified SubagentStart for this concrete dispatch attempt.
-                if let Some(ref executor) = self.config.unified_hook_executor {
-                    let ctx = correlate_subagent_hook(
-                        crate::skills::hooks::HookContext::for_subagent_start(
-                            &req_agent_name,
-                            &mode.to_string(),
-                            &req.task,
-                            "", // session_id not available at this layer
-                            &req_parent_agent,
-                        ),
-                        event_run_id.as_deref(),
-                        event_execution_id.as_deref(),
-                        hook_ctx.attempt,
-                    );
-                    executor(ctx).await;
-                }
-
-                // Reuse the original keyed admission authority for borrowed
-                // invocation resources, without consuming a Fork process slot.
-                // A typed observation (or unwind) cannot release those guards.
-                // Fork retains the same bundle in its existing physical slot.
-                let mut resources = if !matches!(mode, ExecutionMode::Fork) {
-                    self.retain_invocation_resources(&req)?
-                } else {
-                    None
-                };
-                // Dispatch based on mode
-                let start = Instant::now();
-                let result = match mode {
-                    ExecutionMode::Sync => {
-                        self.dispatch_sync(
-                            &req,
-                            &registered,
-                            control.clone(),
-                            event_publisher.clone(),
-                        )
-                        .await
+                loop {
+                    // Guard against excessive retries
+                    if retry_count > max_retries {
+                        let error =
+                            ReactError::Agent(Box::new(AgentError::ContextLimitExceeded(format!(
+                                "Max retry count exceeded ({}): agent '{}'",
+                                max_retries, req.agent_name
+                            ))));
+                        Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
+                        return Err(error);
                     }
-                    ExecutionMode::Fork => {
-                        self.dispatch_fork(
-                            &req,
-                            &registered,
-                            control.clone(),
-                            event_publisher.clone(),
-                        )
-                        .await
-                    }
-                    ExecutionMode::Teammate => {
-                        // Teammate mode: spawn independently, then await result
-                        match self
-                            .dispatch_teammate_with_control(
-                                req.clone(),
-                                control.clone(),
-                                event_publisher.clone(),
-                                false,
-                                &registered,
-                                None,
+
+                    // The first record may come from agent_tool's routing. Every
+                    // retry/retarget resolves once again; strategies never perform
+                    // a second name lookup for definition or executable.
+                    let selected = match initial_registration.take() {
+                        Some(selected) => Some(selected),
+                        None => self
+                            .registry
+                            .resolve_session_registration(
+                                &req.agent_name,
+                                req.runtime_context
+                                    .as_ref()
+                                    .and_then(|runtime| runtime.agent_session_id.as_deref()),
                             )
+                            .await?
+                            .map(|registration| DispatchRegistration {
+                                registration,
+                                admitted: false,
+                            }),
+                    };
+                    let selected = match selected {
+                        Some(selected) => selected,
+                        None => {
+                            let error = ReactError::Other(format!(
+                                "Subagent '{}' not found",
+                                req.agent_name
+                            ));
+                            Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
+                            return Err(error);
+                        }
+                    };
+                    let registered = selected.registration;
+                    if !selected.admitted
+                        && let Err(error) = self
+                            .registry
+                            .admit_registration(&registered, &mut req)
                             .await
-                        {
-                            Ok(handle) => handle.join().await,
-                            Err(e) => Err(e),
-                        }
+                    {
+                        Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
+                        return Err(error);
                     }
-                    ExecutionMode::Team => {
-                        self.dispatch_team(&req, &registered, event_publisher.clone())
-                            .await
+
+                    admitted_scope = req
+                        .runtime_context
+                        .as_ref()
+                        .and_then(|runtime| runtime.delegation_scope.clone());
+                    let registered = self.bind_session_request(&mut req, registered).await?;
+
+                    let mode = req
+                        .mode_override
+                        .as_ref()
+                        .unwrap_or(&registered.definition.execution_mode)
+                        .clone();
+                    let runtime_run_id = req
+                        .runtime_context
+                        .as_ref()
+                        .and_then(|ctx| ctx.run_id.as_deref())
+                        .unwrap_or("<none>");
+                    // Extract stable identity for event payload (Option<String>).
+                    // Used by all Dispatch* events so the bridge/frontend can route
+                    // thinking/tool/token streams without temp id allocation.
+                    let event_execution_id = req
+                        .runtime_context
+                        .as_ref()
+                        .and_then(|ctx| ctx.execution_id.clone());
+                    let event_run_id = req
+                        .runtime_context
+                        .as_ref()
+                        .and_then(|ctx| ctx.run_id.clone());
+                    let has_trace_sink = req
+                        .runtime_context
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.trace_sink.is_some());
+                    let has_cancel = req
+                        .runtime_context
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.cancel.is_some());
+                    info!(
+                        parent = %req.parent_agent,
+                        subagent = %req.agent_name,
+                        mode = ?mode,
+                        attempt = retry_count + 1,
+                        delegate_depth = req.delegation_policy.delegate_depth,
+                        runtime_run_id = %runtime_run_id,
+                        has_runtime_context = req.runtime_context.is_some(),
+                        has_trace_sink,
+                        has_cancel,
+                        task_chars = req.task.chars().count(),
+                        "subagent_dispatch_start"
+                    );
+
+                    // Build hook context
+                    let hook_ctx = SubagentHookContext {
+                        parent_agent: req.parent_agent.clone(),
+                        subagent_name: req.agent_name.clone(),
+                        execution_mode: mode.clone(),
+                        task: req.task.clone(),
+                        attempt: 1 + retry_count,
+                    };
+
+                    if self.config.enable_hooks {
+                        scope_host_execution(req.runtime_context.as_ref(), async {
+                            self.hooks.before_dispatch(&hook_ctx).await;
+                            Ok(())
+                        })
+                        .await?;
                     }
-                };
 
-                if let Some(resources) = resources.as_mut() {
-                    resources.uncertain =
-                        matches!(&result, Err(ReactError::ExecutionNotSettled { .. }));
-                }
-                let duration = start.elapsed();
+                    // Snapshot fields needed in error path before `req` is moved
+                    let req_agent_name = req.agent_name.clone();
+                    let req_parent_agent = req.parent_agent.clone();
+                    let delegation_policy = req.delegation_policy;
 
-                match result {
-                    Ok(mut sub_result) => {
-                        sub_result.duration = duration;
-                        sub_result.mode = mode.clone();
-                        info!(
-                            parent = %req_parent_agent,
-                            subagent = %req_agent_name,
-                            mode = ?mode,
-                            duration_ms = duration.as_millis() as u64,
-                            output_chars = sub_result.output.chars().count(),
-                            tokens_used = ?sub_result.tokens_used,
-                            iterations = sub_result.iterations,
-                            "subagent_dispatch_complete"
+                    // Fire unified SubagentStart for this concrete dispatch attempt.
+                    if let Some(ref executor) = self.config.unified_hook_executor {
+                        let ctx = correlate_subagent_hook(
+                            crate::skills::hooks::HookContext::for_subagent_start(
+                                &req_agent_name,
+                                &mode.to_string(),
+                                &req.task,
+                                "", // session_id not available at this layer
+                                &req_parent_agent,
+                            ),
+                            event_run_id.as_deref(),
+                            event_execution_id.as_deref(),
+                            hook_ctx.attempt,
                         );
-
-                        event_publisher.emit(Self::terminal_event_for_result(
-                            &req_parent_agent,
-                            &req_agent_name,
-                            &mut sub_result,
-                            event_execution_id.clone(),
-                            event_run_id.clone(),
-                        ))?;
-
-                        if self.config.enable_hooks {
-                            self.hooks.after_dispatch(&hook_ctx, &sub_result).await;
-                        }
-
-                        // Every Start has exactly one Stop. An executor may return a
-                        // structured cancelled/failed outcome inside Ok, so map the
-                        // outcome instead of assuming Completed from the Result arm.
-                        if let Some(ref executor) = self.config.unified_hook_executor {
-                            let ctx = correlate_subagent_hook(
-                                crate::skills::hooks::HookContext::for_subagent_stop(
-                                    &req_agent_name,
-                                    &mode.to_string(),
-                                    &sub_result.output,
-                                    hook_stop_status(sub_result.outcome.status),
-                                    "",
-                                    &req_parent_agent,
-                                ),
-                                event_run_id.as_deref(),
-                                event_execution_id.as_deref(),
-                                hook_ctx.attempt,
-                            );
+                        scope_host_execution(req.runtime_context.as_ref(), async {
                             executor(ctx).await;
-                        }
-
-                        return Ok(sub_result);
+                            Ok(())
+                        })
+                        .await?;
                     }
-                    Err(e) => {
-                        let error_str = e.to_string();
-                        let status = subagent_status_from_error(&e)?;
-                        let terminal_result = SubagentOutcome::terminal(
-                            status,
-                            error_str.clone(),
-                            vec![error_str.clone()],
-                        );
-                        warn!(
-                            parent = %req_parent_agent,
-                            subagent = %req_agent_name,
-                            mode = ?mode,
-                            error = %error_str,
-                            "subagent_dispatch_failed"
-                        );
 
-                        // Close this attempt before cancellation returns or a hook
-                        // policy starts another attempt. Previously cancellation
-                        // returned above the only Stop call, while retries emitted
-                        // multiple Starts followed by one terminal Stop.
-                        if let Some(ref executor) = self.config.unified_hook_executor {
-                            let ctx = correlate_subagent_hook(
-                                crate::skills::hooks::HookContext::for_subagent_stop(
-                                    &req_agent_name,
-                                    &mode.to_string(),
-                                    &format!("error: {error_str}"),
-                                    hook_stop_status(status),
-                                    "",
-                                    &req_parent_agent,
-                                ),
-                                event_run_id.as_deref(),
-                                event_execution_id.as_deref(),
-                                hook_ctx.attempt,
-                            );
-                            executor(ctx).await;
+                    // Reuse the original keyed admission authority for borrowed
+                    // invocation resources, without consuming a Fork process slot.
+                    // A typed observation (or unwind) cannot release those guards.
+                    // Fork retains the same bundle in its existing physical slot.
+                    let mut resources = if !matches!(mode, ExecutionMode::Fork) {
+                        self.retain_invocation_resources(&req)?
+                    } else {
+                        None
+                    };
+                    // Dispatch based on mode
+                    let start = Instant::now();
+                    let result = scope_host_execution(req.runtime_context.as_ref(), async {
+                        match mode {
+                            ExecutionMode::Sync => {
+                                self.dispatch_sync(
+                                    &req,
+                                    &registered,
+                                    control.clone(),
+                                    event_publisher.clone(),
+                                )
+                                .await
+                            }
+                            ExecutionMode::Fork => {
+                                self.dispatch_fork(
+                                    &req,
+                                    &registered,
+                                    control.clone(),
+                                    event_publisher.clone(),
+                                )
+                                .await
+                            }
+                            ExecutionMode::Teammate => {
+                                // Teammate mode: spawn independently, then await result
+                                match self
+                                    .dispatch_teammate_with_control(
+                                        req.clone(),
+                                        control.clone(),
+                                        event_publisher.clone(),
+                                        false,
+                                        &registered,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    Ok(handle) => handle.join().await,
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            ExecutionMode::Team => {
+                                self.dispatch_team(&req, &registered, event_publisher.clone())
+                                    .await
+                            }
                         }
+                    })
+                    .await;
 
-                        if status == SubagentStatus::Cancelled {
-                            event_publisher.emit(SubagentEvent::DispatchCancelled {
+                    if let Some(resources) = resources.as_mut() {
+                        resources.uncertain =
+                            matches!(&result, Err(ReactError::ExecutionNotSettled { .. }));
+                    }
+                    let duration = start.elapsed();
+
+                    match result {
+                        Ok(mut sub_result) => {
+                            sub_result.duration = duration;
+                            sub_result.mode = mode.clone();
+                            info!(
+                                parent = %req_parent_agent,
+                                subagent = %req_agent_name,
+                                mode = ?mode,
+                                duration_ms = duration.as_millis() as u64,
+                                output_chars = sub_result.output.chars().count(),
+                                tokens_used = ?sub_result.tokens_used,
+                                iterations = sub_result.iterations,
+                                "subagent_dispatch_complete"
+                            );
+
+                            let terminal_event = Self::terminal_event_for_result(
+                                &req_parent_agent,
+                                &req_agent_name,
+                                &mut sub_result,
+                                event_execution_id.clone(),
+                                event_run_id.clone(),
+                            );
+
+                            if self.config.enable_hooks {
+                                scope_host_execution(req.runtime_context.as_ref(), async {
+                                    self.hooks.after_dispatch(&hook_ctx, &sub_result).await;
+                                    Ok(())
+                                })
+                                .await?;
+                            }
+
+                            // Every Start has exactly one Stop. An executor may return a
+                            // structured cancelled/failed outcome inside Ok, so map the
+                            // outcome instead of assuming Completed from the Result arm.
+                            if let Some(ref executor) = self.config.unified_hook_executor {
+                                let ctx = correlate_subagent_hook(
+                                    crate::skills::hooks::HookContext::for_subagent_stop(
+                                        &req_agent_name,
+                                        &mode.to_string(),
+                                        &sub_result.output,
+                                        hook_stop_status(sub_result.outcome.status),
+                                        "",
+                                        &req_parent_agent,
+                                    ),
+                                    event_run_id.as_deref(),
+                                    event_execution_id.as_deref(),
+                                    hook_ctx.attempt,
+                                );
+                                scope_host_execution(req.runtime_context.as_ref(), async {
+                                    executor(ctx).await;
+                                    Ok(())
+                                })
+                                .await?;
+                            }
+
+                            if admitted_scope.take().is_some() {
+                                settle_host_result(
+                                    req.runtime_context.as_ref(),
+                                    &Ok(sub_result.clone()),
+                                )
+                                .await?;
+                            }
+                            event_publisher.emit(terminal_event)?;
+                            return Ok(sub_result);
+                        }
+                        Err(e) => {
+                            let error_str = e.to_string();
+                            let status = subagent_status_from_error(&e)?;
+                            let terminal_result = SubagentOutcome::terminal(
+                                status,
+                                error_str.clone(),
+                                vec![error_str.clone()],
+                            );
+                            warn!(
+                                parent = %req_parent_agent,
+                                subagent = %req_agent_name,
+                                mode = ?mode,
+                                error = %error_str,
+                                "subagent_dispatch_failed"
+                            );
+
+                            // Close this attempt before cancellation returns or a hook
+                            // policy starts another attempt. Previously cancellation
+                            // returned above the only Stop call, while retries emitted
+                            // multiple Starts followed by one terminal Stop.
+                            if let Some(ref executor) = self.config.unified_hook_executor {
+                                let ctx = correlate_subagent_hook(
+                                    crate::skills::hooks::HookContext::for_subagent_stop(
+                                        &req_agent_name,
+                                        &mode.to_string(),
+                                        &format!("error: {error_str}"),
+                                        hook_stop_status(status),
+                                        "",
+                                        &req_parent_agent,
+                                    ),
+                                    event_run_id.as_deref(),
+                                    event_execution_id.as_deref(),
+                                    hook_ctx.attempt,
+                                );
+                                scope_host_execution(req.runtime_context.as_ref(), async {
+                                    executor(ctx).await;
+                                    Ok(())
+                                })
+                                .await?;
+                            }
+
+                            if status == SubagentStatus::Cancelled {
+                                event_publisher.emit(SubagentEvent::DispatchCancelled {
+                                    parent: req_parent_agent.clone(),
+                                    agent: req_agent_name.clone(),
+                                    outcome: terminal_result,
+                                    execution_id: event_execution_id.clone(),
+                                    run_id: event_run_id.clone(),
+                                })?;
+                                return Err(e);
+                            }
+
+                            if self.config.enable_hooks {
+                                let decision =
+                                    scope_host_execution(req.runtime_context.as_ref(), async {
+                                        Ok(self.hooks.on_failure(&hook_ctx, &error_str).await)
+                                    })
+                                    .await?;
+                                match decision {
+                                    super::hooks::SubagentRetryDecision::Delegate {
+                                        alternative_agent,
+                                    } => {
+                                        if let Some(child_policy) = delegation_policy.child_policy()
+                                        {
+                                            if req.runtime_context.as_ref().is_some_and(|runtime| {
+                                                runtime.agent_session_id.is_some()
+                                            }) {
+                                                // The source call physically failed. A failure-hook
+                                                // delegation is a separate session and invocation.
+                                                event_publisher.emit(
+                                                    SubagentEvent::DispatchFailed {
+                                                        parent: req_parent_agent.clone(),
+                                                        agent: req_agent_name.clone(),
+                                                        error: error_str.clone(),
+                                                        status,
+                                                        outcome: terminal_result.clone(),
+                                                        execution_id: event_execution_id.clone(),
+                                                        run_id: event_run_id.clone(),
+                                                    },
+                                                )?;
+                                                let mut failed_result = SubagentResult::sync_result(
+                                                    &req_agent_name,
+                                                    error_str.clone(),
+                                                    duration,
+                                                );
+                                                failed_result.outcome = terminal_result.clone();
+                                                failed_result.mode = mode.clone();
+                                                if admitted_scope.take().is_some() {
+                                                    settle_host_result(
+                                                        req.runtime_context.as_ref(),
+                                                        &Ok(failed_result.clone()),
+                                                    )
+                                                    .await?;
+                                                }
+                                                let session_id = format!(
+                                                    "agent_session-{}",
+                                                    uuid::Uuid::new_v4()
+                                                );
+                                                let execution_id =
+                                                    format!("agent_tool-{}", uuid::Uuid::new_v4());
+                                                let mut context =
+                                                    req.runtime_context.clone().unwrap_or_default();
+                                                context.resource_guards.retain(|guard| {
+                                                    !guard.retains::<SubagentSessionLease>()
+                                                });
+                                                context.parent_conversation_id =
+                                                    context.conversation_id.take();
+                                                context.parent_turn_id = context.turn_id.take();
+                                                context.parent_message_id =
+                                                    context.message_id.take();
+                                                context.conversation_id = Some(session_id.clone());
+                                                context.agent_session_id = Some(session_id.clone());
+                                                context.agent_session_resume = false;
+                                                context.turn_id = Some(execution_id.clone());
+                                                context.message_id = Some(execution_id.clone());
+                                                context.execution_id = Some(execution_id.clone());
+                                                context.isolation_id = None;
+                                                context.uplink = None;
+                                                context.delegation_policy = Some(child_policy);
+                                                let lineage = context
+                                                    .subagent_lineage
+                                                    .get_or_insert_with(Default::default);
+                                                lineage.parent_execution_id =
+                                                    event_execution_id.clone();
+                                                // 失败hook没有在该子执行内发起新的ToolCall；
+                                                // 不能借原祖先call_id伪造这个新调用的准入来源。
+                                                lineage.parent_tool_call_id = None;
+                                                lineage.parent_event_id = event_publisher
+                                                    .dispatch_started_event_id()
+                                                    .map(|id| id.as_str().to_string());
+                                                lineage.parent_agent = Some(req_agent_name.clone());
+                                                lineage.agent_name =
+                                                    Some(alternative_agent.clone());
+                                                lineage.execution_id = Some(execution_id.clone());
+                                                lineage.task_id = None;
+                                                lineage.attempt = None;
+                                                lineage.plan_revision = None;
+                                                lineage.agent_path = Some(format!(
+                                                    "{}/{}",
+                                                    lineage.agent_path.as_deref().unwrap_or("root"),
+                                                    alternative_agent
+                                                ));
+                                                if let Some(runtime) = req.runtime_context.as_mut()
+                                                {
+                                                    runtime.resource_guards.retain(|guard| {
+                                                        !guard.retains::<SubagentSessionLease>()
+                                                    });
+                                                }
+                                                drop(resources.take());
+                                                let follow_up = self
+                                                    .dispatch(DispatchRequest {
+                                                        agent_name: alternative_agent.clone(),
+                                                        task: hook_ctx.task.clone(),
+                                                        mode_override: Some(mode.clone()),
+                                                        cancel: parent_cancel.child_token(),
+                                                        parent_agent: req_agent_name.clone(),
+                                                        parent_context: req.parent_context.clone(),
+                                                        delegation_policy: child_policy,
+                                                        runtime_context: Some(context),
+                                                        message: req.message.clone(),
+                                                        prompt_payload: req.prompt_payload.clone(),
+                                                        prompt_context: req.prompt_context.clone(),
+                                                        constraints: req.constraints.clone(),
+                                                        background: false,
+                                                    })
+                                                    .await;
+                                                let mut delegated =
+                                                    super::types::SubagentDelegatedInvocation {
+                                                        session_id,
+                                                        execution_id,
+                                                        agent_name: alternative_agent,
+                                                        settled: true,
+                                                        outcome: None,
+                                                        output: None,
+                                                        error: None,
+                                                    };
+                                                match follow_up {
+                                                    Ok(result) => {
+                                                        delegated.outcome = Some(result.outcome);
+                                                        delegated.output = Some(result.output);
+                                                        failed_result
+                                                            .delegated_invocations
+                                                            .extend(result.delegated_invocations);
+                                                    }
+                                                    Err(error) => {
+                                                        delegated.error = Some(error.to_string());
+                                                        if matches!(
+                                                            &error,
+                                                            ReactError::ExecutionNotSettled { .. }
+                                                        ) {
+                                                            delegated.settled = false;
+                                                        } else {
+                                                            delegated.outcome =
+                                                                Some(SubagentOutcome::terminal(
+                                                                    subagent_status_from_error(
+                                                                        &error,
+                                                                    )?,
+                                                                    error.to_string(),
+                                                                    vec![error.to_string()],
+                                                                ));
+                                                        }
+                                                    }
+                                                }
+                                                failed_result
+                                                    .delegated_invocations
+                                                    .insert(0, delegated);
+                                                return Ok(failed_result);
+                                            }
+
+                                            info!(
+                                                from = %hook_ctx.subagent_name,
+                                                to = %alternative_agent,
+                                                depth = child_policy.delegate_depth,
+                                                "Delegating to alternative subagent"
+                                            );
+                                            retry_count = retry_count.saturating_add(1);
+                                            let rt_ctx = req.runtime_context.clone();
+                                            let retry_msg = req.message.clone();
+                                            let prompt_payload = req.prompt_payload.clone();
+                                            let prompt_context = req.prompt_context.clone();
+                                            let parent_context = req.parent_context.clone();
+                                            let constraints = req.constraints.clone();
+                                            req = DispatchRequest {
+                                                agent_name: alternative_agent,
+                                                task: hook_ctx.task.clone(),
+                                                mode_override: Some(
+                                                    hook_ctx.execution_mode.clone(),
+                                                ),
+                                                cancel: parent_cancel.child_token(),
+                                                parent_agent: hook_ctx.parent_agent.clone(),
+                                                parent_context,
+                                                delegation_policy: child_policy,
+                                                runtime_context: rt_ctx,
+                                                message: retry_msg,
+                                                prompt_payload,
+                                                prompt_context,
+                                                constraints,
+                                                background: false,
+                                            };
+                                            Self::retarget_dispatch_context(&mut req);
+                                            event_publisher.retarget_from_lineage(
+                                                req.parent_agent.clone(),
+                                                req.agent_name.clone(),
+                                                req.runtime_context.as_ref().and_then(|context| {
+                                                    context.subagent_lineage.as_ref()
+                                                }),
+                                            )?;
+                                            // This attempt is recoverable, so it is not a terminal event.
+                                            continue;
+                                        }
+                                        warn!(
+                                            agent = %hook_ctx.subagent_name,
+                                            max_depth = delegation_policy.max_delegate_depth,
+                                            "subagent delegation rejected at depth limit"
+                                        );
+                                    }
+                                    super::hooks::SubagentRetryDecision::Retry { delay_secs } => {
+                                        if retry_count < max_retries {
+                                            info!(
+                                                delay_secs,
+                                                attempt = retry_count.saturating_add(2),
+                                                "Retrying subagent dispatch"
+                                            );
+                                            tokio::time::sleep(Duration::from_secs(delay_secs))
+                                                .await;
+                                            retry_count = retry_count.saturating_add(1);
+                                            let rt_ctx = req.runtime_context.clone();
+                                            let retry_msg = req.message.clone();
+                                            let prompt_payload = req.prompt_payload.clone();
+                                            let prompt_context = req.prompt_context.clone();
+                                            let parent_context = req.parent_context.clone();
+                                            let constraints = req.constraints.clone();
+                                            req = DispatchRequest {
+                                                agent_name: hook_ctx.subagent_name.clone(),
+                                                task: hook_ctx.task.clone(),
+                                                mode_override: Some(
+                                                    hook_ctx.execution_mode.clone(),
+                                                ),
+                                                cancel: parent_cancel.child_token(),
+                                                parent_agent: hook_ctx.parent_agent.clone(),
+                                                parent_context,
+                                                delegation_policy,
+                                                runtime_context: rt_ctx,
+                                                message: retry_msg,
+                                                prompt_payload,
+                                                prompt_context,
+                                                constraints,
+                                                background: false,
+                                            };
+                                            // This attempt is recoverable, so it is not a terminal event.
+                                            continue;
+                                        }
+                                        warn!(
+                                            agent = %hook_ctx.subagent_name,
+                                            max_retries,
+                                            "subagent retry limit reached"
+                                        );
+                                    }
+                                    super::hooks::SubagentRetryDecision::Fail => {}
+                                }
+                            }
+
+                            event_publisher.emit(SubagentEvent::DispatchFailed {
                                 parent: req_parent_agent.clone(),
                                 agent: req_agent_name.clone(),
+                                error: error_str.clone(),
+                                status,
                                 outcome: terminal_result,
                                 execution_id: event_execution_id.clone(),
                                 run_id: event_run_id.clone(),
                             })?;
+
                             return Err(e);
                         }
-
-                        if self.config.enable_hooks {
-                            let decision = self.hooks.on_failure(&hook_ctx, &error_str).await;
-                            match decision {
-                                super::hooks::SubagentRetryDecision::Delegate {
-                                    alternative_agent,
-                                } => {
-                                    if let Some(child_policy) = delegation_policy.child_policy() {
-                                        info!(
-                                            from = %hook_ctx.subagent_name,
-                                            to = %alternative_agent,
-                                            depth = child_policy.delegate_depth,
-                                            "Delegating to alternative subagent"
-                                        );
-                                        retry_count = retry_count.saturating_add(1);
-                                        let rt_ctx = req.runtime_context.clone();
-                                        let retry_msg = req.message.clone();
-                                        let prompt_payload = req.prompt_payload.clone();
-                                        let prompt_context = req.prompt_context.clone();
-                                        let parent_context = req.parent_context.clone();
-                                        let constraints = req.constraints.clone();
-                                        req = DispatchRequest {
-                                            agent_name: alternative_agent,
-                                            task: hook_ctx.task.clone(),
-                                            mode_override: Some(hook_ctx.execution_mode.clone()),
-                                            cancel: parent_cancel.child_token(),
-                                            parent_agent: hook_ctx.parent_agent.clone(),
-                                            parent_context,
-                                            delegation_policy: child_policy,
-                                            runtime_context: rt_ctx,
-                                            message: retry_msg,
-                                            prompt_payload,
-                                            prompt_context,
-                                            constraints,
-                                            background: false,
-                                        };
-                                        Self::retarget_dispatch_context(&mut req);
-                                        event_publisher.retarget_from_lineage(
-                                            req.parent_agent.clone(),
-                                            req.agent_name.clone(),
-                                            req.runtime_context.as_ref().and_then(|context| {
-                                                context.subagent_lineage.as_ref()
-                                            }),
-                                        )?;
-                                        // This attempt is recoverable, so it is not a terminal event.
-                                        continue;
-                                    }
-                                    warn!(
-                                        agent = %hook_ctx.subagent_name,
-                                        max_depth = delegation_policy.max_delegate_depth,
-                                        "subagent delegation rejected at depth limit"
-                                    );
-                                }
-                                super::hooks::SubagentRetryDecision::Retry { delay_secs } => {
-                                    if retry_count < max_retries {
-                                        info!(
-                                            delay_secs,
-                                            attempt = retry_count.saturating_add(2),
-                                            "Retrying subagent dispatch"
-                                        );
-                                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                                        retry_count = retry_count.saturating_add(1);
-                                        let rt_ctx = req.runtime_context.clone();
-                                        let retry_msg = req.message.clone();
-                                        let prompt_payload = req.prompt_payload.clone();
-                                        let prompt_context = req.prompt_context.clone();
-                                        let parent_context = req.parent_context.clone();
-                                        let constraints = req.constraints.clone();
-                                        req = DispatchRequest {
-                                            agent_name: hook_ctx.subagent_name.clone(),
-                                            task: hook_ctx.task.clone(),
-                                            mode_override: Some(hook_ctx.execution_mode.clone()),
-                                            cancel: parent_cancel.child_token(),
-                                            parent_agent: hook_ctx.parent_agent.clone(),
-                                            parent_context,
-                                            delegation_policy,
-                                            runtime_context: rt_ctx,
-                                            message: retry_msg,
-                                            prompt_payload,
-                                            prompt_context,
-                                            constraints,
-                                            background: false,
-                                        };
-                                        // This attempt is recoverable, so it is not a terminal event.
-                                        continue;
-                                    }
-                                    warn!(
-                                        agent = %hook_ctx.subagent_name,
-                                        max_retries,
-                                        "subagent retry limit reached"
-                                    );
-                                }
-                                super::hooks::SubagentRetryDecision::Fail => {}
-                            }
-                        }
-
-                        event_publisher.emit(SubagentEvent::DispatchFailed {
-                            parent: req_parent_agent.clone(),
-                            agent: req_agent_name.clone(),
-                            error: error_str.clone(),
-                            status,
-                            outcome: terminal_result,
-                            execution_id: event_execution_id.clone(),
-                            run_id: event_run_id.clone(),
-                        })?;
-
-                        return Err(e);
                     }
                 }
             }
+            .await;
+            if !matches!(&result, Err(ReactError::ExecutionNotSettled { .. }))
+                && let Some(runtime) = req.runtime_context.as_ref()
+                && let Some(scope) = admitted_scope.as_ref()
+            {
+                let outcome = match &result {
+                    Ok(result) => serde_json::to_value(&result.outcome)?,
+                    Err(error) => serde_json::to_value(SubagentOutcome::terminal(
+                        subagent_status_from_error(error)?,
+                        error.to_string(),
+                        vec![error.to_string()],
+                    ))?,
+                };
+                if let Err(error) = scope.settled(runtime, &outcome).await {
+                    result = Err(error);
+                }
+            }
+            if let Err(error) = &result
+                && !matches!(error, ReactError::ExecutionNotSettled { .. })
+                && !event_publisher.terminal_emitted()
+            {
+                Self::emit_pre_execution_failure(&event_publisher, &req, error)?;
+            }
+            result
         })
     }
 
     /// Clone internals so a background subagent can own an executor on a spawned task.
+    fn retain_dispatch_owner(&self) -> Result<Self> {
+        let registry = SubagentRegistry::retain_dispatch_owner(&self.registry)?;
+        Ok(Self {
+            registry,
+            ..self.clone_for_spawn()
+        })
+    }
+
     fn clone_for_spawn(&self) -> Self {
         Self {
             registry: self.registry.clone(),
@@ -2110,6 +2576,13 @@ impl SubagentExecutor {
         let context =
             req.runtime_context
                 .get_or_insert_with(|| echo_core::tools::ExternalRunContext {
+                    delegation_scope: None,
+                    agent_session_id: None,
+                    parent_conversation_id: None,
+                    parent_turn_id: None,
+                    parent_message_id: None,
+                    agent_session_resume: false,
+
                     conversation_id: None,
                     run_id: None,
                     turn_id: Some(identity.execution_id.clone()),
@@ -2179,6 +2652,13 @@ impl SubagentExecutor {
         let ctx = req
             .runtime_context
             .get_or_insert_with(|| echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some(format!("bg-{}", uuid::Uuid::new_v4().as_simple())),
                 turn_id: None,
@@ -2217,8 +2697,13 @@ impl SubagentExecutor {
     ) -> Result<BackgroundSubagentHandle> {
         let registration = self
             .registry
-            .resolve_registration(&req.agent_name)
-            .await
+            .resolve_session_registration(
+                &req.agent_name,
+                req.runtime_context
+                    .as_ref()
+                    .and_then(|runtime| runtime.agent_session_id.as_deref()),
+            )
+            .await?
             .ok_or_else(|| ReactError::Other(format!("Subagent '{}' not found", req.agent_name)))?;
         self.dispatch_background_registered(req, registration).await
     }
@@ -2230,12 +2715,16 @@ impl SubagentExecutor {
         mut req: DispatchRequest,
         registration: SubagentRegistration,
     ) -> Result<BackgroundSubagentHandle> {
+        req.cancel = req.cancel.child_token();
         let execution_id = Self::ensure_background_execution_id(&mut req);
         req.background = true;
         self.enrich_dispatch_context(&mut req);
         self.registry
             .admit_registration(&registration, &mut req)
             .await?;
+        let spawned = self.retain_dispatch_owner()?;
+        // An accepted handle already has a controllable Starting address.
+        let control_admission = self.admit_ordinary_control(&req)?;
         let observation_run_id = req
             .runtime_context
             .as_ref()
@@ -2244,14 +2733,14 @@ impl SubagentExecutor {
         let agent_name = req.agent_name.clone();
         let agent_name_for_handle = agent_name.clone();
         let cancel = req.cancel.clone();
-        let spawned = self.clone_for_spawn();
 
-        let join_handle = tokio::spawn(async move {
-            req.cancel = req.cancel.child_token();
+        #[cfg(feature = "human-loop")]
+        let approval_provider = crate::human_loop::invocation_provider();
+        let owned_execution = async move {
             let result = spawned
                 .dispatch_owned(
                     req,
-                    None,
+                    control_admission,
                     Some(DispatchRegistration {
                         registration,
                         admitted: true,
@@ -2262,7 +2751,13 @@ impl SubagentExecutor {
                 warn!(agent = %agent_name, error = %error, "background subagent dispatch failed");
             }
             result
-        });
+        };
+        #[cfg(feature = "human-loop")]
+        let owned_execution = crate::human_loop::with_optional_invocation_provider(
+            approval_provider,
+            owned_execution,
+        );
+        let join_handle = tokio::spawn(owned_execution);
 
         Ok(BackgroundSubagentHandle {
             execution_id,
@@ -2281,8 +2776,13 @@ impl SubagentExecutor {
     ) -> Result<BackgroundSubagentHandle> {
         let registration = self
             .registry
-            .resolve_registration(&req.agent_name)
-            .await
+            .resolve_session_registration(
+                &req.agent_name,
+                req.runtime_context
+                    .as_ref()
+                    .and_then(|runtime| runtime.agent_session_id.as_deref()),
+            )
+            .await?
             .ok_or_else(|| ReactError::Other(format!("Subagent '{}' not found", req.agent_name)))?;
         let (mut req, admission) = self.admit_attempt(req, identity)?;
         req.background = true;
@@ -2306,9 +2806,17 @@ impl SubagentExecutor {
         let agent_name = req.agent_name.clone();
         let agent_name_for_handle = agent_name.clone();
         let cancel = req.cancel.clone();
-        let spawned = self.clone_for_spawn();
+        let spawned = match self.retain_dispatch_owner() {
+            Ok(owner) => owner,
+            Err(error) => {
+                admission.settle(subagent_status_from_error(&error)?);
+                return Err(error);
+            }
+        };
 
-        let join_handle = tokio::spawn(async move {
+        #[cfg(feature = "human-loop")]
+        let approval_provider = crate::human_loop::invocation_provider();
+        let owned_execution = async move {
             let result = spawned
                 .dispatch_owned(
                     req,
@@ -2323,7 +2831,13 @@ impl SubagentExecutor {
                 warn!(agent = %agent_name, error = %error, "controlled background subagent dispatch failed");
             }
             result
-        });
+        };
+        #[cfg(feature = "human-loop")]
+        let owned_execution = crate::human_loop::with_optional_invocation_provider(
+            approval_provider,
+            owned_execution,
+        );
+        let join_handle = tokio::spawn(owned_execution);
 
         Ok(BackgroundSubagentHandle {
             execution_id,
@@ -2349,33 +2863,54 @@ impl SubagentExecutor {
             task: req.task.clone(),
             execution_id: runtime.and_then(|context| context.execution_id.clone()),
             run_id: runtime.and_then(|context| context.run_id.clone()),
-            conversation_id: runtime.and_then(|context| context.conversation_id.clone()),
-            message_id: runtime.and_then(|context| context.message_id.clone()),
+            conversation_id: runtime.and_then(|context| {
+                context
+                    .parent_conversation_id
+                    .clone()
+                    .or_else(|| context.conversation_id.clone())
+            }),
+            message_id: runtime.and_then(|context| {
+                context
+                    .parent_message_id
+                    .clone()
+                    .or_else(|| context.message_id.clone())
+            }),
             background: req.background,
         })?;
+        let mut host_admitted = false;
         let result = async {
             let registration = self
                 .registry
-                .resolve_registration(&req.agent_name)
-                .await
+                .resolve_session_registration(
+                    &req.agent_name,
+                    req.runtime_context
+                        .as_ref()
+                        .and_then(|runtime| runtime.agent_session_id.as_deref()),
+                )
+                .await?
                 .ok_or_else(|| {
                     ReactError::Other(format!("Subagent '{}' not found", req.agent_name))
                 })?;
             self.registry
                 .admit_registration(&registration, &mut req)
                 .await?;
+            host_admitted = true;
+            let registration = self.bind_session_request(&mut req, registration).await?;
             // This public handle entry bypasses dispatch_inner's borrowed-
             // resource bundle. Reuse that same keyed retainer, then move it
             // into the existing Teammate physical task; no second process slot.
             let resources = self.retain_invocation_resources(&req)?;
-            self.dispatch_teammate_with_control(
-                req.clone(),
-                None,
-                event_publisher.clone(),
-                true,
-                &registration,
-                resources,
-            )
+            scope_host_execution(req.runtime_context.as_ref(), async {
+                self.dispatch_teammate_with_control(
+                    req.clone(),
+                    None,
+                    event_publisher.clone(),
+                    true,
+                    &registration,
+                    resources,
+                )
+                .await
+            })
             .await
         }
         .await;
@@ -2383,6 +2918,18 @@ impl SubagentExecutor {
             Ok(handle) => Ok(handle),
             Err(error) => {
                 Self::emit_pre_execution_failure(&event_publisher, &req, &error)?;
+                if host_admitted
+                    && let Some(runtime) = req.runtime_context.as_ref()
+                    && let Some(scope) = runtime.delegation_scope.as_ref()
+                    && !matches!(&error, ReactError::ExecutionNotSettled { .. })
+                {
+                    let outcome = serde_json::to_value(SubagentOutcome::terminal(
+                        subagent_status_from_error(&error)?,
+                        error.to_string(),
+                        vec![error.to_string()],
+                    ))?;
+                    scope.settled(runtime, &outcome).await?;
+                }
                 Err(error)
             }
         }
@@ -2397,6 +2944,7 @@ impl SubagentExecutor {
         registered: &SubagentRegistration,
         mut resources: Option<SubagentPhysicalResources>,
     ) -> Result<TeammateHandle> {
+        let registry_owner = SubagentRegistry::retain_dispatch_owner(&self.registry)?;
         let agent_arc = match registered.agent_for_dispatch().await {
             Ok(agent) => agent,
             Err(error) => {
@@ -2407,6 +2955,7 @@ impl SubagentExecutor {
             }
         };
 
+        bind_host_agent(&req, &agent_arc).await?;
         let child_token = req.cancel.child_token();
         let handle_cancel = child_token.clone();
         let compiled = self.compile_invocation(
@@ -2437,6 +2986,7 @@ impl SubagentExecutor {
         let mut invocation = AgentInvocationContext {
             runtime: req.runtime_context.clone(),
             working_dir: agent_arc.working_dir(),
+            cancel: Some(child_token.clone()),
             ..AgentInvocationContext::default()
         };
         apply_subagent_invocation_scope(
@@ -2453,7 +3003,11 @@ impl SubagentExecutor {
 
         let observation_run_id = event_run_id.clone().unwrap_or_else(|| handle_id.clone());
         let observation_execution_id = event_execution_id.clone();
-        let join_handle = tokio::spawn(async move {
+        let settlement_context = req.runtime_context.clone();
+        #[cfg(feature = "human-loop")]
+        let approval_provider = crate::human_loop::invocation_provider();
+        let owned_execution = async move {
+            let _registry_owner = registry_owner;
             let _permit = child_token.clone();
             let start = Instant::now();
 
@@ -2495,6 +3049,7 @@ impl SubagentExecutor {
                     matches!(&result, Err(ReactError::ExecutionNotSettled { .. }));
             }
             if settle_in_handle {
+                settle_host_result(settlement_context.as_ref(), &result).await?;
                 match &mut result {
                     Ok(value) => {
                         event_publisher.emit(Self::terminal_event_for_result(
@@ -2535,7 +3090,13 @@ impl SubagentExecutor {
                 }
             }
             result
-        });
+        };
+        #[cfg(feature = "human-loop")]
+        let owned_execution = crate::human_loop::with_optional_invocation_provider(
+            approval_provider,
+            owned_execution,
+        );
+        let join_handle = tokio::spawn(owned_execution);
 
         Ok(TeammateHandle {
             id: handle_id,
@@ -2637,6 +3198,8 @@ impl SubagentExecutor {
             });
         let spawned = self.clone_for_spawn();
         let dispatch_control = attempt_control;
+        #[cfg(feature = "human-loop")]
+        let approval_provider = crate::human_loop::invocation_provider();
         let dispatch: super::team::TeamDispatchFn = Arc::new(move |request| {
             let super::team::TeamDispatchRequest {
                 member: agent_name,
@@ -2656,7 +3219,9 @@ impl SubagentExecutor {
             let constraints = team_constraints.clone();
             let parent_event_id = team_parent_event_id.clone();
             let member_resource_guards = member_resource_guards.clone();
-            Box::pin(async move {
+            #[cfg(feature = "human-loop")]
+            let approval_provider = approval_provider.clone();
+            let member_execution = async move {
                 let member = executor
                     .registry
                     .resolve_registration(&agent_name)
@@ -2706,7 +3271,13 @@ impl SubagentExecutor {
                         member,
                     )
                     .await
-            })
+            };
+            #[cfg(feature = "human-loop")]
+            let member_execution = crate::human_loop::with_optional_invocation_provider(
+                approval_provider,
+                member_execution,
+            );
+            Box::pin(member_execution)
         });
         let start = Instant::now();
         let control = super::team::TeamDispatchControl {
@@ -2738,6 +3309,7 @@ impl SubagentExecutor {
             .as_ref()
             .map(|usage| usize::try_from(usage.total_tokens).unwrap_or(usize::MAX));
         Ok(SubagentResult {
+            delegated_invocations: Vec::new(),
             agent_name: req.agent_name.clone(),
             output: result.output,
             outcome: SubagentOutcome {
@@ -2823,6 +3395,44 @@ impl SubagentExecutor {
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_agent_streaming(
+        agent: Arc<dyn Agent>,
+        compiled: CompiledSubagentInvocation,
+        cancel: CancellationToken,
+        invocation: AgentInvocationContext,
+        parent: &str,
+        subagent: &str,
+        mode: ExecutionMode,
+        start: Instant,
+        execution_id: Option<String>,
+        run_id: Option<String>,
+        control: Option<SubagentAttemptBinding>,
+        event_publisher: SubagentEventPublisher,
+        first_cause: Arc<Mutex<Option<ReactError>>>,
+    ) -> Result<SubagentResult> {
+        let runtime = invocation.runtime.clone();
+        scope_host_execution(runtime.as_ref(), async {
+            Self::execute_agent_streaming_scoped(
+                agent,
+                compiled,
+                cancel,
+                invocation,
+                parent,
+                subagent,
+                mode,
+                start,
+                execution_id,
+                run_id,
+                control,
+                event_publisher,
+                first_cause,
+            )
+            .await
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_agent_streaming_scoped(
         agent: Arc<dyn Agent>,
         compiled: CompiledSubagentInvocation,
         cancel: CancellationToken,
@@ -3087,7 +3697,12 @@ impl SubagentExecutor {
                             }),
                             details: bounded_detail(detail),
                             source: SubagentEvidenceSource::Observed,
-                            attributes: serde_json::json!({ "args": args }),
+                            attributes: super::types::observed_tool_result_attributes(
+                                &call_id,
+                                execution_id.as_deref(),
+                                args,
+                                &result,
+                            ),
                         });
                         if let Some(artifact) = result.artifact.as_ref() {
                             observed_artifacts.push(SubagentArtifact {
@@ -3188,6 +3803,7 @@ impl SubagentExecutor {
 
         let status = SubagentStatus::Completed;
         let mut result = SubagentResult {
+            delegated_invocations: Vec::new(),
             agent_name: subagent.to_string(),
             output,
             outcome: SubagentOutcome {
@@ -3341,6 +3957,7 @@ impl SubagentExecutor {
         event_publisher: SubagentEventPublisher,
     ) -> Result<SubagentResult> {
         let agent_arc = registered.agent_for_dispatch().await?;
+        bind_host_agent(req, &agent_arc).await?;
 
         // Per-subagent override (0 = executor default). Sync now enforces a
         // timeout too (previously it blocked the parent indefinitely) — one
@@ -3370,6 +3987,7 @@ impl SubagentExecutor {
         let mut invocation = AgentInvocationContext {
             runtime: req.runtime_context.clone(),
             working_dir: agent_arc.working_dir(),
+            cancel: Some(execution_cancel.clone()),
             ..AgentInvocationContext::default()
         };
         apply_subagent_invocation_scope(
@@ -3476,6 +4094,7 @@ impl SubagentExecutor {
             }
             agent = registered.agent_for_dispatch() => agent?,
         };
+        bind_host_agent(req, &agent_arc).await?;
 
         let agent_name = req.agent_name.clone();
         let parent_agent = req.parent_agent.clone();
@@ -3572,185 +4191,199 @@ impl SubagentExecutor {
             .as_ref()
             .map(|context| context.resource_guards.clone())
             .unwrap_or_default();
-        let result = tokio::spawn(async move {
-            let mut physical_owner = SubagentPhysicalResources { lease: Some(permit), isolation: None, resource_guards, uncertain: false };
-            let start = Instant::now();
-
-            // Check cancellation
-            if execution_cancel.is_cancelled() {
-                let mut result = SubagentResult::cancelled(
-                    agent_name.clone(),
-                    "Cancelled before execution",
-                    ExecutionMode::Fork,
-                );
-                result.duration = start.elapsed();
-                return Ok(result);
-            }
-
-            let mut isolation_handle: Option<super::isolation::IsolationHandle> = None;
-            if let (Some(provider), Some(kind)) = (&isolation_provider, &isolation_kind) {
-                let request = super::isolation::IsolationRequest {
-                    kind: kind.clone(),
-                    label: isolation_label,
+        #[cfg(feature = "human-loop")]
+        let approval_provider = crate::human_loop::invocation_provider();
+        let fork_host_runtime = runtime_context.clone();
+        let owned_execution = async move {
+            scope_host_execution(fork_host_runtime.as_ref(), async move {
+                let mut physical_owner = SubagentPhysicalResources {
+                    lease: Some(permit),
+                    isolation: None,
+                    resource_guards,
+                    uncertain: false,
                 };
-                match provider.isolate(&request) {
-                    Ok(handle) => {
-                        isolation_handle = Some(handle);
-                    }
-                    Err(error) => {
-                        return Err(ReactError::Other(format!(
-                            "Isolation '{}' for Fork subagent '{agent_name}' failed: {error}",
-                            request.kind
-                        )));
+                let start = Instant::now();
+
+                // Check cancellation
+                if execution_cancel.is_cancelled() {
+                    let mut result = SubagentResult::cancelled(
+                        agent_name.clone(),
+                        "Cancelled before execution",
+                        ExecutionMode::Fork,
+                    );
+                    result.duration = start.elapsed();
+                    return Ok(result);
+                }
+
+                let mut isolation_handle: Option<super::isolation::IsolationHandle> = None;
+                if let (Some(provider), Some(kind)) = (&isolation_provider, &isolation_kind) {
+                    let request = super::isolation::IsolationRequest {
+                        kind: kind.clone(),
+                        label: isolation_label,
+                    };
+                    match provider.isolate(&request) {
+                        Ok(handle) => {
+                            isolation_handle = Some(handle);
+                        }
+                        Err(error) => {
+                            return Err(ReactError::Other(format!(
+                                "Isolation '{}' for Fork subagent '{agent_name}' failed: {error}",
+                                request.kind
+                            )));
+                        }
                     }
                 }
-            }
-            let isolation_observed = isolation_handle
-                .as_ref()
-                .map(|handle| handle.observed.clone())
-                .unwrap_or_else(|| ObservedIsolation::new("context"));
-            let mut context = prompt_context.unwrap_or_default();
-            if context.user_goal.is_none() {
-                context.user_goal = prompt_parent_context
+                let isolation_observed = isolation_handle
                     .as_ref()
-                    .and_then(|parent| parent.parent_goal.clone());
-            }
-            if context.workspace.is_none() {
-                context.workspace = isolation_handle
+                    .map(|handle| handle.observed.clone())
+                    .unwrap_or_else(|| ObservedIsolation::new("context"));
+                let mut context = prompt_context.unwrap_or_default();
+                if context.user_goal.is_none() {
+                    context.user_goal = prompt_parent_context
+                        .as_ref()
+                        .and_then(|parent| parent.parent_goal.clone());
+                }
+                if context.workspace.is_none() {
+                    context.workspace = isolation_handle
+                        .as_ref()
+                        .map(|handle| handle.path.clone())
+                        .or_else(|| agent_arc.working_dir());
+                }
+                if context.constraints.is_empty() {
+                    context.constraints = prompt_constraints;
+                }
+                let capability_override = invocation_allowed_tools
+                    .as_deref()
+                    .map(|allowed| effective_capabilities(agent_arc.as_ref(), Some(allowed)));
+                let compiled = prompt_compiler.compile_invocation(&SubagentInvocation {
+                    agent_name: &agent_name,
+                    task: &prompt_task,
+                    mode: ExecutionMode::Fork,
+                    transfer_policy: if prompt_parent_context
+                        .as_ref()
+                        .is_some_and(|context| !context.messages.is_empty())
+                    {
+                        ContextTransferPolicy::InheritStructured
+                    } else {
+                        ContextTransferPolicy::Fresh
+                    },
+                    history: prompt_parent_context
+                        .as_ref()
+                        .map(|context| context.messages.as_slice())
+                        .unwrap_or_default(),
+                    history_limit: prompt_inherit_history,
+                    current_message: message.as_ref(),
+                    context: &context,
+                    capability_override: capability_override.as_ref(),
+                    payload: prompt_payload.as_ref(),
+                });
+                let effective_working_dir = isolation_handle
                     .as_ref()
                     .map(|handle| handle.path.clone())
                     .or_else(|| agent_arc.working_dir());
-            }
-            if context.constraints.is_empty() {
-                context.constraints = prompt_constraints;
-            }
-            let capability_override = invocation_allowed_tools
-                .as_deref()
-                .map(|allowed| effective_capabilities(agent_arc.as_ref(), Some(allowed)));
-            let compiled = prompt_compiler.compile_invocation(&SubagentInvocation {
-                agent_name: &agent_name,
-                task: &prompt_task,
-                mode: ExecutionMode::Fork,
-                transfer_policy: if prompt_parent_context
-                    .as_ref()
-                    .is_some_and(|context| !context.messages.is_empty())
-                {
-                    ContextTransferPolicy::InheritStructured
-                } else {
-                    ContextTransferPolicy::Fresh
-                },
-                history: prompt_parent_context
-                    .as_ref()
-                    .map(|context| context.messages.as_slice())
-                    .unwrap_or_default(),
-                history_limit: prompt_inherit_history,
-                current_message: message.as_ref(),
-                context: &context,
-                capability_override: capability_override.as_ref(),
-                payload: prompt_payload.as_ref(),
-            });
-            let effective_working_dir = isolation_handle
-                .as_ref()
-                .map(|handle| handle.path.clone())
-                .or_else(|| agent_arc.working_dir());
-            let mut invocation = AgentInvocationContext {
-                runtime: runtime_context.clone(),
-                runtime_state_id: None,
-                transcript_generation_id: None,
-                working_dir: effective_working_dir,
-                cancel: None,
-                disabled_tools: None,
-                allowed_tools: None,
-                tool_access: None,
-                visible_tools: None,
-                run_budget: None,
-                history: None,
-                resource_guards: Vec::new(),
-                input_lifecycle: None,
-            };
-            apply_subagent_invocation_scope(
-                &mut invocation,
-                agent_arc.as_ref(),
-                invocation_allowed_tools.as_deref(),
-                invocation_tool_access,
-                invocation_target_policy,
-            );
-            event_publisher.emit(SubagentEvent::DispatchIsolationObserved {
-                parent: parent_agent.clone(),
-                agent: agent_name.clone(),
-                isolation: isolation_observed.clone(),
-                execution_id: event_execution_id.clone(),
-                run_id: event_run_id.clone(),
-            })?;
-            physical_owner.isolation = isolation_handle;
-            physical_owner.uncertain = true;
-            let cause = Arc::new(Mutex::new(None));
-            let execution = Self::execute_agent_streaming(
-                agent_arc,
-                compiled,
-                execution_cancel.clone(),
-                invocation,
-                &parent_agent,
-                &agent_name,
-                ExecutionMode::Fork,
-                start,
-                event_execution_id.clone(),
-                event_run_id.clone(),
-                control,
-                event_publisher.clone(),
-                cause.clone(),
-            );
-            let mut result = Self::await_stream_settlement(
-                execution,
-                execution_cancel,
-                deadline,
-                cause,
-                ReactError::Agent(Box::new(AgentError::Cancelled(format!(
-                    "Fork subagent '{}' cancelled",
-                    agent_name
-                )))),
-                ReactError::Agent(Box::new(AgentError::Timeout(format!(
-                    "Fork subagent '{}' timed out after {}s",
-                    agent_name, timeout_secs
-                )))),
-            )
-            .await;
-            if matches!(&result, Err(ReactError::ExecutionNotSettled { .. })) { return result; }
-            physical_owner.uncertain = false;
-            if let Ok(subagent_result) = &mut result {
-                subagent_result.isolation_observed = isolation_observed;
-            }
+                let mut invocation = AgentInvocationContext {
+                    runtime: runtime_context.clone(),
+                    runtime_state_id: None,
+                    transcript_generation_id: None,
+                    working_dir: effective_working_dir,
+                    cancel: Some(execution_cancel.clone()),
+                    disabled_tools: None,
+                    allowed_tools: None,
+                    tool_access: None,
+                    visible_tools: None,
+                    run_budget: None,
+                    history: None,
+                    resource_guards: Vec::new(),
+                    tool_execution_scope: None,
+                    input_lifecycle: None,
+                };
+                apply_subagent_invocation_scope(
+                    &mut invocation,
+                    agent_arc.as_ref(),
+                    invocation_allowed_tools.as_deref(),
+                    invocation_tool_access,
+                    invocation_target_policy,
+                );
+                event_publisher.emit(SubagentEvent::DispatchIsolationObserved {
+                    parent: parent_agent.clone(),
+                    agent: agent_name.clone(),
+                    isolation: isolation_observed.clone(),
+                    execution_id: event_execution_id.clone(),
+                    run_id: event_run_id.clone(),
+                })?;
+                physical_owner.isolation = isolation_handle;
+                physical_owner.uncertain = true;
+                let cause = Arc::new(Mutex::new(None));
+                let execution = Self::execute_agent_streaming(
+                    agent_arc,
+                    compiled,
+                    execution_cancel.clone(),
+                    invocation,
+                    &parent_agent,
+                    &agent_name,
+                    ExecutionMode::Fork,
+                    start,
+                    event_execution_id.clone(),
+                    event_run_id.clone(),
+                    control,
+                    event_publisher.clone(),
+                    cause.clone(),
+                );
+                let mut result = Self::await_stream_settlement(
+                    execution,
+                    execution_cancel,
+                    deadline,
+                    cause,
+                    ReactError::Agent(Box::new(AgentError::Cancelled(format!(
+                        "Fork subagent '{}' cancelled",
+                        agent_name
+                    )))),
+                    ReactError::Agent(Box::new(AgentError::Timeout(format!(
+                        "Fork subagent '{}' timed out after {}s",
+                        agent_name, timeout_secs
+                    )))),
+                )
+                .await;
+                if matches!(&result, Err(ReactError::ExecutionNotSettled { .. })) {
+                    return result;
+                }
+                physical_owner.uncertain = false;
+                if let Ok(subagent_result) = &mut result {
+                    subagent_result.isolation_observed = isolation_observed;
+                }
 
-            if let Some(handle) = physical_owner.isolation.take() {
-                match (handle.finalize)() {
-                    Ok(finalized) => {
-                        if let Ok(mut r) = result {
-                            if !finalized.summary.trim().is_empty() {
-                                r.output = format!(
-                                    "{}\n\n--- isolation outcome ---\n{}",
-                                    r.output, finalized.summary
-                                );
+                if let Some(handle) = physical_owner.isolation.take() {
+                    match (handle.finalize)() {
+                        Ok(finalized) => {
+                            if let Ok(mut r) = result {
+                                merge_finalized_isolation(
+                                    &mut r,
+                                    finalized,
+                                    event_execution_id.as_deref(),
+                                )?;
+                                return Ok(r);
                             }
-                            merge_observed_evidence(
-                                &mut r.outcome,
-                                finalized.evidence,
-                                finalized.artifacts,
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                subagent = %agent_name,
+                                error = %error,
+                                "Subagent isolation finalization failed; result preserved"
                             );
-                            return Ok(r);
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            subagent = %agent_name,
-                            error = %error,
-                            "Subagent isolation finalization failed; result preserved"
-                        );
-                    }
                 }
-            }
 
-            result
-        })
+                result
+            })
+            .await
+        };
+        #[cfg(feature = "human-loop")]
+        let owned_execution = crate::human_loop::with_optional_invocation_provider(
+            approval_provider,
+            owned_execution,
+        );
+        let result = tokio::spawn(owned_execution)
         .await
         .map_err(|error| {
             tracing::error!(error=%error, panic=error.is_panic(), cancelled=error.is_cancelled(), "Fork owner lost without physical receipt");
@@ -4138,6 +4771,123 @@ mod tests {
         }
     }
 
+    tokio::task_local! {static FORK_ORIGINAL_COMPILER_INPUT: String;}
+    #[derive(Clone)]
+    struct ForkCompilerHostScope {
+        admissions: Arc<AtomicUsize>,
+        settlements: Arc<AtomicUsize>,
+    }
+    impl echo_core::tools::DelegationScope for ForkCompilerHostScope {
+        fn admit<'a>(
+            &'a self,
+            _: &'a serde_json::Value,
+            _: &'a echo_core::tools::ExternalRunContext,
+        ) -> futures::future::BoxFuture<'a, Result<Arc<dyn echo_core::tools::DelegationScope>>>
+        {
+            self.admissions.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(Arc::new(self.clone()) as Arc<dyn echo_core::tools::DelegationScope>)
+            })
+        }
+        fn scope_execution<'a>(
+            &'a self,
+            _: &'a echo_core::tools::ExternalRunContext,
+            future: futures::future::BoxFuture<'a, Result<()>>,
+        ) -> futures::future::BoxFuture<'a, Result<()>> {
+            Box::pin(
+                FORK_ORIGINAL_COMPILER_INPUT
+                    .scope("captured immutable original host input".into(), future),
+            )
+        }
+        fn settled<'a>(
+            &'a self,
+            _: &'a echo_core::tools::ExternalRunContext,
+            _: &'a serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<()>> {
+            self.settlements.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct ForkScopedPromptCompiler;
+    impl SubagentPromptCompiler for ForkScopedPromptCompiler {
+        fn compile_system(
+            &self,
+            input: &SubagentSystemPromptInput<'_>,
+        ) -> CompiledSubagentSystemPrompt {
+            PrefixPromptCompiler.compile_system(input)
+        }
+        fn compile_invocation(&self, input: &SubagentInvocation<'_>) -> CompiledSubagentInvocation {
+            let captured = FORK_ORIGINAL_COMPILER_INPUT
+                .try_with(Clone::clone)
+                .unwrap_or_else(|_| "MISSING ORIGINAL SCOPE".into());
+            CompiledSubagentInvocation {
+                messages: vec![Message::user(format!("{captured}:{}", input.task))],
+                diagnostics: PromptDiagnostics::default(),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn fork_compiler_reads_captured_host_input_inside_the_original_spawned_owner()
+    -> Result<()> {
+        let registry = Arc::new(SubagentRegistry::new());
+        let child = MockAgent::new("fork-child").with_response("original child result");
+        registry
+            .register(
+                SubagentDefinition::new("fork-child", "fork source fixture"),
+                Box::new(child.clone()),
+            )
+            .await;
+        let admissions = Arc::new(AtomicUsize::new(0));
+        let settlements = Arc::new(AtomicUsize::new(0));
+        let executor = SubagentExecutor::new(
+            registry,
+            SubagentExecutorConfig {
+                prompt_compiler: Arc::new(ForkScopedPromptCompiler),
+                ..Default::default()
+            },
+        );
+        let result = executor
+            .dispatch(DispatchRequest {
+                agent_name: "fork-child".into(),
+                task: "bounded original work".into(),
+                mode_override: Some(ExecutionMode::Fork),
+                cancel: CancellationToken::new(),
+                parent_agent: "parent".into(),
+                parent_context: None,
+                delegation_policy: DispatchRequest::policy_from_depth(0),
+                runtime_context: Some(echo_core::tools::ExternalRunContext {
+                    execution_id: Some("original-fork-execution".into()),
+                    delegation_scope: Some(Arc::new(ForkCompilerHostScope {
+                        admissions: admissions.clone(),
+                        settlements: settlements.clone(),
+                    })),
+                    ..Default::default()
+                }),
+                message: None,
+                prompt_payload: None,
+                prompt_context: None,
+                constraints: Vec::new(),
+                background: false,
+            })
+            .await?;
+        assert_eq!(result.outcome.status, SubagentStatus::Completed);
+        assert_eq!(
+            child.last_task().as_deref(),
+            Some("captured immutable original host input:bounded original work")
+        );
+        assert_eq!(
+            admissions.load(Ordering::SeqCst),
+            1,
+            "entering scope inside Fork is not another admission"
+        );
+        assert_eq!(
+            settlements.load(Ordering::SeqCst),
+            1,
+            "nested scope does not settle an invocation twice"
+        );
+        Ok(())
+    }
+
     fn readonly_test_request(target: &str, mode: ExecutionMode) -> DispatchRequest {
         DispatchRequest {
             agent_name: target.to_string(),
@@ -4157,6 +4907,147 @@ mod tests {
             constraints: Vec::new(),
             background: false,
         }
+    }
+
+    struct ForegroundScopeProbe {
+        calls: Arc<AtomicUsize>,
+    }
+    impl echo_core::tools::ToolExecutionScope for ForegroundScopeProbe {
+        fn scope<'a>(
+            &'a self,
+            _context: &'a echo_core::tools::ToolContext,
+            future: futures::future::BoxFuture<'a, Result<echo_core::tools::ToolResult>>,
+        ) -> futures::future::BoxFuture<'a, Result<echo_core::tools::ToolResult>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            future
+        }
+    }
+
+    #[test]
+    fn subagent_invocation_strips_only_foreground_tool_scope_and_keeps_original_runtime_resources()
+    -> Result<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let scope: Arc<dyn echo_core::tools::ToolExecutionScope> = Arc::new(ForegroundScopeProbe {
+            calls: calls.clone(),
+        });
+        let weak_scope = Arc::downgrade(&scope);
+        let cancel = Arc::new(CancellationToken::new());
+        let guards = vec![echo_core::tools::InvocationResourceGuard::new(
+            "original-run-resource".to_string(),
+        )];
+        let mut invocation = AgentInvocationContext {
+            tool_execution_scope: Some(scope),
+            runtime: Some(echo_core::tools::ExternalRunContext {
+                conversation_id: Some("original-conversation".into()),
+                run_id: Some("original-run".into()),
+                execution_id: Some("original-execution".into()),
+                cancel: Some(cancel.clone()),
+                resource_guards: guards.clone(),
+                ..Default::default()
+            }),
+            resource_guards: guards.clone(),
+            working_dir: Some(std::path::PathBuf::from("/original-child-cwd")),
+            ..Default::default()
+        };
+        let policy = DispatchRequest::policy_from_depth(1);
+        let agent = MockAgent::new("child");
+        apply_subagent_invocation_scope(
+            &mut invocation,
+            &agent,
+            Some(&["read_file".into()]),
+            Some(echo_core::tools::ToolAccess::ReadOnly),
+            policy,
+        );
+        assert!(invocation.tool_execution_scope.is_none());
+        assert!(
+            weak_scope.upgrade().is_none(),
+            "a child cannot retain the foreground app scope"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let runtime = invocation
+            .runtime
+            .as_ref()
+            .ok_or_else(|| ReactError::Other("child runtime was removed".into()))?;
+        assert_eq!(
+            runtime.conversation_id.as_deref(),
+            Some("original-conversation")
+        );
+        assert_eq!(runtime.run_id.as_deref(), Some("original-run"));
+        assert_eq!(runtime.execution_id.as_deref(), Some("original-execution"));
+        assert!(
+            runtime
+                .cancel
+                .as_ref()
+                .is_some_and(|token| Arc::ptr_eq(token, &cancel))
+        );
+        assert_eq!(runtime.resource_guards.len(), guards.len());
+        assert_eq!(invocation.resource_guards.len(), guards.len());
+        assert!(
+            runtime
+                .resource_guards
+                .iter()
+                .all(|guard| guard.retains::<String>())
+        );
+        assert_eq!(runtime.delegation_policy, Some(policy));
+        assert_eq!(
+            invocation.tool_access,
+            Some(echo_core::tools::ToolAccess::ReadOnly)
+        );
+        assert_eq!(
+            invocation.working_dir,
+            Some(std::path::PathBuf::from("/original-child-cwd"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_fork_and_teammate_derived_invocations_have_no_foreground_tool_scope() -> Result<()>
+    {
+        for mode in [
+            ExecutionMode::Sync,
+            ExecutionMode::Fork,
+            ExecutionMode::Teammate,
+        ] {
+            let registry = Arc::new(SubagentRegistry::new());
+            let agent = MockAgent::new("scope-child").with_response("## Summary\nchild completed");
+            // This fixture exercises readonly invocation scope. The selected
+            // role must declare the same boundary before its model can start.
+            let mut definition = SubagentDefinition::new("scope-child", "independent child");
+            definition.access_mode = super::super::types::SubagentAccessMode::ReadOnly;
+            registry.register(definition, Box::new(agent.clone())).await;
+            let executor = SubagentExecutor::new(registry, SubagentExecutorConfig::default());
+            let mut request = readonly_test_request("scope-child", mode.clone());
+            request.runtime_context = Some(echo_core::tools::ExternalRunContext {
+                conversation_id: Some("child-conversation".into()),
+                run_id: Some("child-run".into()),
+                turn_id: Some("child-turn".into()),
+                message_id: Some("child-turn".into()),
+                execution_id: Some("child-execution".into()),
+                resource_guards: vec![echo_core::tools::InvocationResourceGuard::new(
+                    "child-owner".to_string(),
+                )],
+                ..Default::default()
+            });
+            executor.dispatch(request).await?;
+            let calls = agent.invocation_contexts();
+            assert_eq!(calls.len(), 1, "{mode:?}");
+            let invocation = calls
+                .first()
+                .ok_or_else(|| ReactError::Other("derived child invocation missing".into()))?;
+            assert!(invocation.tool_execution_scope.is_none(), "{mode:?}");
+            let runtime = invocation
+                .runtime
+                .as_ref()
+                .ok_or_else(|| ReactError::Other("derived child runtime missing".into()))?;
+            assert_eq!(runtime.run_id.as_deref(), Some("child-run"));
+            assert!(
+                runtime
+                    .resource_guards
+                    .iter()
+                    .any(|guard| guard.retains::<String>())
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -6161,6 +7052,13 @@ mod tests {
                 parent_context: None,
                 delegation_policy: DispatchRequest::policy_from_depth(0),
                 runtime_context: Some(echo_core::tools::ExternalRunContext {
+                    delegation_scope: None,
+                    agent_session_id: None,
+                    parent_conversation_id: None,
+                    parent_turn_id: None,
+                    parent_message_id: None,
+                    agent_session_resume: false,
+
                     conversation_id: None,
                     run_id: None,
                     turn_id: None,
@@ -6385,6 +7283,147 @@ mod tests {
         let child = policy.child_policy().unwrap_or_default();
         assert_eq!(child.delegate_depth, 3);
         assert!(!child.can_delegate());
+    }
+
+    #[tokio::test]
+    async fn dispatch_verification_uses_actual_command_terminal_not_queue_acceptance() -> Result<()>
+    {
+        use super::super::types::SubagentVerificationStatus;
+        use crate::testing::MockAgentStep;
+        use echo_core::tools::{ToolFailure, ToolFailureCategory};
+        let queued = ToolResult::success_json(
+            serde_json::json!({"status":"queued","cell_id":"original-cell"}),
+        );
+        let zero = ToolResult::success_with_kind(
+            ToolResultKind::CommandOutput { exit_code: Some(0) },
+            "command finished",
+        );
+        let mut nonzero = ToolResult::error("actual nonzero command exit");
+        nonzero.kind = ToolResultKind::CommandOutput { exit_code: Some(2) };
+        let mut timeout = ToolResult::error("actual command timed out")
+            .with_failure(ToolFailure::new(ToolFailureCategory::Timeout));
+        timeout.kind = ToolResultKind::CommandOutput { exit_code: None };
+        let unknown = ToolResult::success_with_kind(
+            ToolResultKind::CommandOutput { exit_code: None },
+            "no known exit",
+        );
+        for (tool, result, expected) in [
+            ("shell", queued, SubagentVerificationStatus::NotRun),
+            ("shell", zero.clone(), SubagentVerificationStatus::Passed),
+            ("shell", nonzero, SubagentVerificationStatus::Failed),
+            ("shell", timeout, SubagentVerificationStatus::Failed),
+            ("shell", unknown, SubagentVerificationStatus::NotRun),
+            (
+                "shell",
+                ToolResult::success("accepted or ordinary success"),
+                SubagentVerificationStatus::NotRun,
+            ),
+            (
+                "independent_host_command",
+                zero,
+                SubagentVerificationStatus::Passed,
+            ),
+        ] {
+            let registry = Arc::new(SubagentRegistry::new());
+            let executor =
+                SubagentExecutor::new(registry.clone(), SubagentExecutorConfig::default());
+            let identity = echo_core::agent::EventIdentity::for_chat(
+                Some("original-conversation".into()),
+                "original-turn",
+                "original-message",
+                Some("original-run".into()),
+            )?
+            .with_execution_id("original-command-execution")?;
+            let args = serde_json::json!({"command":"run the original check"});
+            let script = vec![
+                source_status(&identity, echo_core::agent::ExecutionStatusKind::Started, 0),
+                AgentEvent::ToolCall {
+                    call_id: "original-command-call".into(),
+                    invocation: ToolInvocation {
+                        requested_name: tool.into(),
+                        requested_args: args.clone(),
+                        name: tool.into(),
+                        args: args.clone(),
+                        rewrites: Vec::new(),
+                    },
+                },
+                AgentEvent::ToolResult {
+                    call_id: "original-command-call".into(),
+                    name: tool.into(),
+                    result,
+                },
+                AgentEvent::FinalAnswer(
+                    "child invocation ended; command evidence remains separate".into(),
+                ),
+                source_status(&identity, echo_core::agent::ExecutionStatusKind::Settled, 1),
+            ]
+            .into_iter()
+            .map(|event| MockAgentStep::Event(Box::new(event)))
+            .collect();
+            registry
+                .register(
+                    SubagentDefinition::new("command-child", "original observed command producer"),
+                    Box::new(MockAgent::new("command-child").with_event_script(script)),
+                )
+                .await;
+            let result = executor
+                .dispatch(DispatchRequest {
+                    agent_name: "command-child".into(),
+                    task: "observe the original tool result".into(),
+                    mode_override: Some(ExecutionMode::Sync),
+                    cancel: CancellationToken::new(),
+                    parent_agent: "parent".into(),
+                    parent_context: None,
+                    delegation_policy: DispatchRequest::policy_from_depth(0),
+                    runtime_context: Some(echo_core::tools::ExternalRunContext {
+                        conversation_id: Some("original-conversation".into()),
+                        run_id: Some("original-run".into()),
+                        turn_id: Some("original-turn".into()),
+                        execution_id: Some("original-command-execution".into()),
+                        message_id: Some("original-message".into()),
+                        ..Default::default()
+                    }),
+                    message: None,
+                    prompt_payload: None,
+                    prompt_context: None,
+                    constraints: Vec::new(),
+                    background: false,
+                })
+                .await?;
+            assert_eq!(result.outcome.status, SubagentStatus::Completed);
+            let evidence = result
+                .outcome
+                .evidence
+                .iter()
+                .find(|evidence| evidence.kind == "tool_result")
+                .ok_or_else(|| ReactError::Other("original command evidence missing".into()))?;
+            assert_eq!(
+                evidence
+                    .attributes
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str),
+                Some("original-command-call")
+            );
+            assert_eq!(
+                evidence
+                    .attributes
+                    .get("execution_id")
+                    .and_then(serde_json::Value::as_str),
+                Some("original-command-execution")
+            );
+            assert_eq!(evidence.attributes.get("args"), Some(&args));
+            assert_eq!(
+                result
+                    .outcome
+                    .verification
+                    .first()
+                    .map(|check| check.status),
+                Some(expected),
+                "{tool}: {:?}",
+                evidence.attributes
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -6938,6 +7977,13 @@ mod tests {
             parent_context: None,
             delegation_policy: DispatchRequest::policy_from_depth(0),
             runtime_context: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: Some("conversation-identity".to_string()),
                 run_id: None,
                 turn_id: Some("turn-identity".to_string()),
@@ -8215,6 +9261,272 @@ mod tests {
     };
     use std::sync::Mutex as StdMutex;
 
+    struct FileIsolationProvider {
+        root: std::path::PathBuf,
+        producer: Option<String>,
+        finalized: Arc<AtomicUsize>,
+    }
+    impl IsolationProvider for FileIsolationProvider {
+        fn isolate(
+            &self,
+            request: &IsolationRequest,
+        ) -> std::result::Result<IsolationHandle, IsolationError> {
+            let path = self.root.join("isolated-files");
+            std::fs::create_dir_all(&path)
+                .map_err(|error| IsolationError::new(error.to_string()))?;
+            let producer = self.producer.clone();
+            let finalized = self.finalized.clone();
+            let directory = path.clone();
+            Ok(IsolationHandle {
+                path,
+                observed: ObservedIsolation::new(&request.kind),
+                finalize: Box::new(move || {
+                    use sha2::Digest;
+                    use std::io::Read;
+                    finalized.fetch_add(1, Ordering::SeqCst);
+                    let root = directory
+                        .canonicalize()
+                        .map_err(|error| IsolationError::new(error.to_string()))?;
+                    let file = directory.join("result.txt");
+                    let metadata = std::fs::symlink_metadata(&file)
+                        .map_err(|error| IsolationError::new(error.to_string()))?;
+                    if !metadata.is_file() {
+                        return Err(IsolationError::new("expected original regular file"));
+                    }
+                    let file = file
+                        .canonicalize()
+                        .map_err(|error| IsolationError::new(error.to_string()))?;
+                    if !file.starts_with(&root) {
+                        return Err(IsolationError::new(
+                            "artifact escaped original isolation namespace",
+                        ));
+                    }
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&file)
+                        .map_err(|error| IsolationError::new(error.to_string()))?
+                        .take(65_537)
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| IsolationError::new(error.to_string()))?;
+                    if bytes.len() > 65_536 {
+                        return Err(IsolationError::new(
+                            "bounded original artifact fixture exceeded",
+                        ));
+                    }
+                    Ok(IsolationOutcome {
+                        summary: "original provider file observed".into(),
+                        evidence: Vec::new(),
+                        artifacts: vec![
+                            SubagentArtifact {
+                                path: file.to_string_lossy().into_owned(),
+                                kind: "provider_file".into(),
+                                bytes: Some(
+                                    u64::try_from(bytes.len())
+                                        .map_err(|error| IsolationError::new(error.to_string()))?,
+                                ),
+                                sha256: Some(format!("{:x}", sha2::Sha256::digest(&bytes))),
+                                producer_execution_id: producer,
+                                available: true,
+                            },
+                            SubagentArtifact {
+                                path: root.join("absent.txt").to_string_lossy().into_owned(),
+                                kind: "provider_unavailable".into(),
+                                ..Default::default()
+                            },
+                        ],
+                    })
+                }),
+            })
+        }
+    }
+    async fn execute_real_file_isolation(
+        execution: Option<&str>,
+        producer: Option<&str>,
+    ) -> Result<(
+        Result<SubagentResult>,
+        tempfile::TempDir,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<crate::testing::MockLlmClient>,
+    )> {
+        let root = tempfile::tempdir()?;
+        let payload = serde_json::json!({"contract_version":2,"status":"completed","summary":"real file written",
+            "artifacts":[{"path":"model-only.txt","kind":"reported_only","bytes":123,"sha256":"f".repeat(64),"producer_execution_id":"forged-model-producer","available":true}],"evidence":[],"remaining_work":[]});
+        let llm = Arc::new(
+            crate::testing::MockLlmClient::new()
+                .then_tool_call(
+                    "actual-isolation-write",
+                    "write_file",
+                    serde_json::json!({"path":root.path().join("isolated-files/result.txt"),"content":"original isolation bytes\n"})
+                        .to_string(),
+                )
+                .with_response(format!("## Result\n```json\n{payload}\n```")),
+        );
+        let creations = Arc::new(AtomicUsize::new(0));
+        let made = creations.clone();
+        let factory_root = root.path().to_path_buf();
+        let factory_llm = llm.clone();
+        let factory = Arc::new(FnAgentFactory::new(move || {
+            let root = factory_root.clone();
+            let llm = factory_llm.clone();
+            made.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let agent = crate::agent::ReactAgentBuilder::new()
+                    .llm_client(llm)
+                    .working_dir(&root)
+                    .system_prompt(
+                        "Execute the original write_file once and return the actual result.",
+                    )
+                    .tool(Box::new(
+                        crate::tools::files::files::WriteFileTool::with_base_dir(root),
+                    ))
+                    .build()?;
+                Ok(Box::new(agent) as Box<dyn Agent>)
+            })
+        }));
+        let registry = Arc::new(SubagentRegistry::new());
+        let mut definition =
+            SubagentDefinition::new("file-isolation", "original factory file producer");
+        definition.execution_mode = ExecutionMode::Fork;
+        definition.isolation = Some("opaque-file-namespace".into());
+        if !registry.register_factory_sync(definition, factory) {
+            return Err(ReactError::Other(
+                "actual isolation fixture factory registration failed".into(),
+            ));
+        }
+        let finalized = Arc::new(AtomicUsize::new(0));
+        let executor = SubagentExecutor::new(
+            registry,
+            SubagentExecutorConfig {
+                isolation_provider: Some(Arc::new(FileIsolationProvider {
+                    root: root.path().to_path_buf(),
+                    producer: producer.map(str::to_owned),
+                    finalized: finalized.clone(),
+                })),
+                ..Default::default()
+            },
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            executor.dispatch(DispatchRequest {
+                agent_name: "file-isolation".into(),
+                task: "Write the isolated file exactly once.".into(),
+                mode_override: None,
+                cancel: CancellationToken::new(),
+                parent_agent: "original-coordinator".into(),
+                parent_context: None,
+                delegation_policy: DispatchRequest::policy_from_depth(0),
+                runtime_context: execution.map(|id| echo_core::tools::ExternalRunContext {
+                    conversation_id: Some("actual-child-window".into()),
+                    turn_id: Some(id.into()),
+                    message_id: Some(id.into()),
+                    execution_id: Some(id.into()),
+                    ..Default::default()
+                }),
+                message: None,
+                prompt_payload: None,
+                prompt_context: None,
+                constraints: Vec::new(),
+                background: false,
+            }),
+        )
+        .await
+        .map_err(|error| ReactError::Other(error.to_string()))?;
+        Ok((result, root, creations, finalized, llm))
+    }
+    #[tokio::test]
+    async fn trusted_isolation_finalizer_binds_actual_factory_file_but_not_model_claims()
+    -> Result<()> {
+        use sha2::Digest;
+        let (result, root, created, finalized, llm) =
+            execute_real_file_isolation(Some("actual-file-execution"), None).await?;
+        let result = result?;
+        let bytes = std::fs::read(root.path().join("isolated-files/result.txt"))?;
+        assert_eq!(bytes, b"original isolation bytes\n");
+        let artifact = result
+            .outcome
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "provider_file")
+            .ok_or_else(|| ReactError::Other("real provider artifact missing".into()))?;
+        assert!(artifact.available);
+        assert_eq!(
+            artifact.producer_execution_id.as_deref(),
+            Some("actual-file-execution")
+        );
+        assert_eq!(
+            artifact.sha256.as_deref(),
+            Some(format!("{:x}", sha2::Sha256::digest(&bytes)).as_str())
+        );
+        assert_eq!(
+            artifact.bytes,
+            Some(u64::try_from(bytes.len()).map_err(|error| ReactError::Other(error.to_string()))?)
+        );
+        assert!(std::path::Path::new(&artifact.path).is_absolute());
+        let reported = result
+            .outcome
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "reported_only")
+            .ok_or_else(|| ReactError::Other("original model report missing".into()))?;
+        assert!(
+            !reported.available
+                && reported.sha256.is_none()
+                && reported.producer_execution_id.is_none()
+                && reported.bytes.is_none()
+        );
+        let absent = result
+            .outcome
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "provider_unavailable")
+            .ok_or_else(|| ReactError::Other("unavailable provider fact missing".into()))?;
+        assert!(!absent.available && absent.producer_execution_id.is_none());
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(finalized.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.call_count(), 2);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn trusted_isolation_finalizer_rejects_foreign_producer_without_reassigning_effects()
+    -> Result<()> {
+        let (result, root, created, finalized, llm) =
+            execute_real_file_isolation(Some("actual-file-execution"), Some("foreign-execution"))
+                .await?;
+        let error = result
+            .err()
+            .ok_or_else(|| ReactError::Other("foreign provider identity was accepted".into()))?;
+        assert!(
+            error.to_string().contains("foreign-execution")
+                && error.to_string().contains("actual-file-execution")
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("isolated-files/result.txt"))?,
+            b"original isolation bytes\n"
+        );
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(finalized.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.call_count(), 2);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn standalone_isolation_finalizer_preserves_absent_execution_identity() -> Result<()> {
+        let (result, _root, created, finalized, llm) =
+            execute_real_file_isolation(None, None).await?;
+        let result = result?;
+        let artifact = result
+            .outcome
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "provider_file")
+            .ok_or_else(|| ReactError::Other("standalone provider artifact missing".into()))?;
+        assert!(artifact.available && artifact.sha256.is_some());
+        assert!(artifact.producer_execution_id.is_none());
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(finalized.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.call_count(), 2);
+        Ok(())
+    }
+
     /// A mock factory whose `create` always succeeds, records the label, and
     /// whose `finalize` returns a canned diff. `should_fail` toggles hard-fail.
     struct MockIsolationProvider {
@@ -8332,6 +9644,13 @@ mod tests {
                 parent_context: None,
                 delegation_policy: DispatchRequest::policy_from_depth(0),
                 runtime_context: Some(echo_core::tools::ExternalRunContext {
+                    delegation_scope: None,
+                    agent_session_id: None,
+                    parent_conversation_id: None,
+                    parent_turn_id: None,
+                    parent_message_id: None,
+                    agent_session_resume: false,
+
                     conversation_id: None,
                     run_id: Some("run-1".to_string()),
                     turn_id: None,
@@ -8503,6 +9822,13 @@ mod tests {
             parent_context: None,
             delegation_policy: DispatchRequest::policy_from_depth(0),
             runtime_context: Some(echo_core::tools::ExternalRunContext {
+                delegation_scope: None,
+                agent_session_id: None,
+                parent_conversation_id: None,
+                parent_turn_id: None,
+                parent_message_id: None,
+                agent_session_resume: false,
+
                 conversation_id: None,
                 run_id: Some(run_id.to_string()),
                 turn_id: None,

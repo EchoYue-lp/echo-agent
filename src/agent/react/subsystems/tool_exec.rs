@@ -15,6 +15,10 @@ use crate::skills::registry::SharedRegistry;
 use crate::tools::ToolManager;
 use std::sync::Arc;
 
+#[cfg(feature = "subagent")]
+type DispatchHookRegistry =
+    Arc<std::sync::RwLock<std::sync::Weak<tokio::sync::RwLock<HookRegistry>>>>;
+
 /// Tool execution subsystem
 ///
 /// Aggregates all components directly related to tool invocation: tool registry,
@@ -35,6 +39,11 @@ pub(crate) struct ToolExecutionSubsystem {
     /// throwaway executors.
     #[cfg(feature = "subagent")]
     pub(crate) subagent_executor: Arc<crate::agent::subagent::SubagentExecutor>,
+    /// 实际由Framework安装的控制工具记录。投影只重绑同一记录，保留调用方替换。
+    #[cfg(feature = "subagent")]
+    pub(crate) agent_dispatch_registration: Option<std::sync::Weak<dyn echo_core::tools::Tool>>,
+    #[cfg(feature = "subagent")]
+    pub(crate) dispatch_hook_registry: DispatchHookRegistry,
     pub(crate) skill_registry: SkillRegistry,
     /// Definition-time origin for registrations without an explicit source.
     /// Public SkillFileSource constructors carry configuration Arcs, not an

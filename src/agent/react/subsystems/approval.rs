@@ -17,6 +17,9 @@ use std::sync::Arc;
 pub(crate) struct ApprovalSubsystem {
     #[cfg(feature = "human-loop")]
     pub(crate) approval_provider: Arc<dyn HumanLoopProvider>,
+    /// Explicit invocation transport; absent for standalone custom services.
+    #[cfg(feature = "human-loop")]
+    pub(crate) invocation_provider: Option<Arc<dyn HumanLoopProvider>>,
     #[cfg(feature = "human-loop")]
     pub(crate) permission_service: Option<Arc<PermissionService>>,
     #[cfg(feature = "human-loop")]

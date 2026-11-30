@@ -558,7 +558,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evolution::audit::JsonlChangeLog;
     use crate::evolution::curator::{Curator, CuratorConfig};
     use echo_state::memory::store::InMemoryStore;
     use echo_state::skill_telemetry::SkillExecutionRecord;
@@ -611,8 +610,13 @@ mod tests {
             source_hash: Some(sha256_hex(&std::fs::read(&path)?)),
         };
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
-        let authority = Arc::new(SkillMutationAuthority::open(curator, log)?);
+        let (change_log, operations) =
+            crate::evolution::sqlite_audit::in_memory_evolution_owner("workspace-test")?;
+        let authority = Arc::new(SkillMutationAuthority::open_with_operations(
+            curator,
+            Arc::new(change_log),
+            operations,
+        )?);
         let patcher = SkillPatcher::new(Arc::new(InMemoryStore::new())).with_authority(authority);
         let preview = patcher
             .preview_patch("patch-request", &patch, &descriptor)

@@ -26,6 +26,7 @@ use echo_core::error::ReactError;
 use echo_core::utils::blocking::{
     BlockingFileOperationKey, BlockingFileOperationScope, run_keyed_file_operation,
 };
+use echo_core::utils::canonical_json::canonical_json_bytes;
 use echo_core::utils::fs::{
     ExclusiveFileLease, create_dir_all_durable, remove_file_durable, try_exclusive_file_lease,
 };
@@ -786,19 +787,19 @@ impl FileRuntimeStateStore {
     }
 
     fn checkpoint_digest(checkpoint: &AgentCheckpoint) -> crate::error::Result<String> {
-        let encoded = serde_json::to_vec(checkpoint).map_err(|error| {
+        let encoded = canonical_json_bytes(checkpoint).map_err(|error| {
             echo_core::error::RuntimeStateError::SerializationError(format!(
-                "failed to serialize checkpoint digest: {error}"
+                "failed to encode checkpoint identity: {error}"
             ))
         })?;
         Ok(format!("{:x}", Sha256::digest(encoded)))
     }
 
     fn serialized_eq<T: Serialize>(left: &T, right: &T) -> crate::error::Result<bool> {
-        let left = serde_json::to_vec(left).map_err(|error| {
+        let left = canonical_json_bytes(left).map_err(|error| {
             Self::invalid_state(format!("failed to serialize runtime payload: {error}"))
         })?;
-        let right = serde_json::to_vec(right).map_err(|error| {
+        let right = canonical_json_bytes(right).map_err(|error| {
             Self::invalid_state(format!("failed to serialize runtime payload: {error}"))
         })?;
         Ok(left == right)
@@ -842,7 +843,7 @@ impl FileRuntimeStateStore {
                 _ => None,
             },
         };
-        let payload = restored.or(decoded.as_ref());
+        let payload = restored.or(decoded);
         match &owner.state_version {
             RuntimeStateVersion::Unmanaged { digest } => {
                 if owner.scope_revision != 0
@@ -927,7 +928,7 @@ impl FileRuntimeStateStore {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 || proof.operation_id
-                    != format!("transcript-projection-v1:{}", proof.payload_digest)
+                    != format!("transcript-projection-v2:{}", proof.payload_digest)
                 || !matches!(owner.state_version, RuntimeStateVersion::Managed { .. })
                 || payload_known.pending_transcript_projection.is_some()
                 || payload_known.transcript_projection.is_none()
@@ -1005,7 +1006,7 @@ impl FileRuntimeStateStore {
                 "pending transcript projection does not match CAS scope, epoch, and cursor",
             ));
         }
-        Ok(payload)
+        Ok(payload.clone())
     }
 
     fn validate_pending_transition(
@@ -1528,7 +1529,7 @@ impl FileRuntimeStateStore {
         let payload = owner
             .checkpoint
             .as_ref()
-            .map(AgentCheckpoint::restore_managed_runtime_payload)
+            .map(|checkpoint| checkpoint.restore_managed_runtime_payload().cloned())
             .transpose()?;
         match owner.phase {
             RuntimeStatePhase::Active => {
@@ -1921,7 +1922,7 @@ impl FileRuntimeStateStore {
                 "transcript acknowledgement checkpoint still contains pending debt",
             ));
         }
-        Ok(payload)
+        Ok(payload.clone())
     }
 
     fn checkpoint_is_current(
@@ -1943,7 +1944,8 @@ impl FileRuntimeStateStore {
         Ok(checkpoint
             .restore_managed_runtime_payload()?
             .pending_transcript_projection
-            .map(|pending| pending.batch.operation_id))
+            .as_ref()
+            .map(|pending| pending.batch.operation_id.clone()))
     }
 
     fn retirement_receipt(
@@ -2129,6 +2131,43 @@ impl RuntimeStateStore for FileRuntimeStateStore {
         Box::pin(async move { store.load_runtime_state(&scope_id, &runtime_state_id).await })
     }
 
+    fn load_retired_runtime_epoch_with_context<'a>(
+        &'a self,
+        context: crate::memory::PersistenceCallContext,
+        scope_id: &'a str,
+        runtime_state_id: &'a str,
+    ) -> BoxFuture<'a, crate::error::Result<Option<u64>>> {
+        if let Err(error) = Self::ensure_call_deadline(context, "retired runtime epoch load") {
+            return Box::pin(async move { Err(error) });
+        }
+        let store = self.with_call_context(context);
+        let scope_id = scope_id.to_string();
+        let runtime_state_id = runtime_state_id.to_string();
+        Box::pin(async move {
+            store
+                .run_managed_blocking(runtime_state_id, move |store, runtime_state_id, recovered, _| {
+                    let _scope = store.lock_scope(&scope_id)?;
+                    let _runtime = store.lock_runtime(&runtime_state_id)?;
+                    store.ensure_active_deadline("retired runtime epoch load after lock")?;
+                    let state = store
+                        .read_live_runtime_owner_with_payload_sync(&runtime_state_id, recovered)?
+                        .ok_or_else(|| {
+                            echo_core::error::RuntimeStateError::NotFound(runtime_state_id.clone())
+                        })?
+                        .owner;
+                    if state.scope_id != scope_id
+                        || !matches!(state.state_version, RuntimeStateVersion::Retired { .. })
+                    {
+                        return Err(Self::invalid_state(format!(
+                            "runtime state {runtime_state_id} is not retired in scope {scope_id}"
+                        )));
+                    }
+                    Ok(state.conversation_epoch)
+                })
+                .await
+        })
+    }
+
     fn load_scope_authority_with_context<'a>(
         &'a self,
         context: crate::memory::PersistenceCallContext,
@@ -2140,6 +2179,38 @@ impl RuntimeStateStore for FileRuntimeStateStore {
         let store = self.with_call_context(context);
         let scope_id = scope_id.to_string();
         Box::pin(async move { store.load_scope_authority(&scope_id).await })
+    }
+
+    fn load_completed_scope_retirement<'a>(
+        &'a self,
+        context: crate::memory::PersistenceCallContext,
+        scope_id: &'a str,
+        deleted_epoch: u64,
+    ) -> BoxFuture<'a, crate::error::Result<Option<ScopeRetirementReceipt>>> {
+        if let Err(error) =
+            Self::ensure_call_deadline(context, "completed runtime scope retirement load")
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        let store = self.with_call_context(context);
+        let scope_id = scope_id.to_string();
+        Box::pin(async move {
+            store
+                .run_blocking(scope_id, move |store, scope_id| {
+                    let _scope = store.lock_scope(&scope_id)?;
+                    store.ensure_active_deadline(
+                        "completed runtime scope retirement load after lock",
+                    )?;
+                    let delete = crate::memory::ManagedConversationDelete::prepare(
+                        &scope_id,
+                        deleted_epoch,
+                    )?;
+                    Ok(store
+                        .read_scope_owner_sync(&scope_id)?
+                        .and_then(|owner| Self::completed_retirement(&owner, &delete.operation_id)))
+                })
+                .await
+        })
     }
 
     fn compare_and_save_checkpoint_with_context<'a>(
@@ -3233,7 +3304,12 @@ mod tests {
     fn checkpoint(runtime_state_id: &str, marker: &str) -> AgentCheckpoint {
         AgentCheckpoint {
             conversation_id: runtime_state_id.to_string(),
-            messages_json: serde_json::json!({"schema_version":3,"messages":[{"role":"user","content":marker}]}).to_string(),
+            payload: crate::state::ManagedAgentCheckpointPayload {
+                schema_version: 4,
+                messages: vec![crate::llm::types::Message::user(marker.to_string())],
+                transcript_projection: None,
+                pending_transcript_projection: None,
+            },
 
             active_skills: Vec::new(),
             blocked_reason: None,
@@ -3247,7 +3323,7 @@ mod tests {
         marker: &str,
     ) -> crate::error::Result<AgentCheckpoint> {
         let mut checkpoint = checkpoint(runtime_state_id, marker);
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![crate::llm::types::Message::user(marker.to_string())],
             None,
         )?;
@@ -3299,7 +3375,7 @@ mod tests {
         };
         Ok(AgentCheckpoint {
             conversation_id: runtime_state_id.to_string(),
-            messages_json: AgentCheckpoint::serialize_managed_payload(
+            payload: AgentCheckpoint::prepare_managed_payload(
                 messages,
                 Some(cursor_before.clone()),
                 Some(super::super::PendingTranscriptProjection {
@@ -3327,14 +3403,14 @@ mod tests {
         state_revision: u64,
         status: crate::memory::TranscriptProjectionApplyStatus,
     ) -> crate::error::Result<RuntimeTranscriptAckRequest> {
-        let payload = checkpoint.restore_managed_runtime_payload()?;
+        let payload = checkpoint.restore_managed_runtime_payload()?.clone();
         let pending = payload.pending_transcript_projection.ok_or_else(|| {
             echo_core::error::RuntimeStateError::NotFound(
                 "test checkpoint has no pending transcript projection".to_string(),
             )
         })?;
         let mut acknowledged = checkpoint.clone();
-        acknowledged.messages_json = AgentCheckpoint::serialize_managed_payload(
+        acknowledged.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages,
             Some(pending.cursor_after.clone()),
             None,
@@ -3368,13 +3444,13 @@ mod tests {
         checkpoint: &AgentCheckpoint,
         update: impl FnOnce(&mut super::super::PendingTranscriptProjection),
     ) -> crate::error::Result<AgentCheckpoint> {
-        let payload = checkpoint.restore_managed_runtime_payload()?;
+        let payload = checkpoint.restore_managed_runtime_payload()?.clone();
         let mut pending = payload.pending_transcript_projection.ok_or_else(|| {
             echo_core::error::RuntimeStateError::NotFound("pending debt".to_string())
         })?;
         update(&mut pending);
         let mut updated = checkpoint.clone();
-        updated.messages_json = AgentCheckpoint::serialize_managed_payload(
+        updated.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages,
             payload.transcript_projection,
             Some(pending),
@@ -3649,7 +3725,7 @@ mod tests {
                 .collect::<crate::error::Result<Vec<_>>>()?,
         };
         let mut checkpoint = managed_checkpoint(conversation_id, "imported")?;
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(vec![message], Some(cursor))?;
+        checkpoint.payload = AgentCheckpoint::prepare_payload(vec![message], Some(cursor))?;
         let mut request = RuntimeCheckpointCasRequest {
             managed_import: None,
             scope_id: conversation_id.to_string(),
@@ -3671,7 +3747,7 @@ mod tests {
             receipt,
         });
         let mut mismatched = request.clone();
-        mismatched.checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        mismatched.checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![crate::llm::types::Message::user("wrong".to_string())],
             mismatched.checkpoint.restore_transcript_projection()?,
         )?;
@@ -4115,6 +4191,7 @@ mod tests {
                     "runtime-ack-scan checkpoint".to_string(),
                 ))?
                 .restore_managed_runtime_payload()?
+                .clone()
                 .pending_transcript_projection
                 .is_none()
         );
@@ -4437,13 +4514,13 @@ mod tests {
                 .is_err()
         );
 
-        let payload = pending.restore_managed_runtime_payload()?;
+        let payload = pending.restore_managed_runtime_payload()?.clone();
         let mut retry_debt = payload.pending_transcript_projection.ok_or_else(|| {
             echo_core::error::RuntimeStateError::NotFound("pending debt".to_string())
         })?;
         retry_debt.base_runtime_revision = 2;
         let mut invalid_retry = pending.clone();
-        invalid_retry.messages_json = AgentCheckpoint::serialize_managed_payload(
+        invalid_retry.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages.clone(),
             Some(retry_debt.cursor_before.clone()),
             Some(retry_debt.clone()),
@@ -4466,7 +4543,7 @@ mod tests {
             Some(super::super::TranscriptProjectionAttemptClass::TransientNoCommit);
         retry_debt.last_error = Some("retryable".to_string());
         let mut recorded = pending.clone();
-        recorded.messages_json = AgentCheckpoint::serialize_managed_payload(
+        recorded.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages.clone(),
             Some(retry_debt.cursor_before.clone()),
             Some(retry_debt.clone()),
@@ -4475,7 +4552,7 @@ mod tests {
         let mut jumped = recorded.clone();
         let mut jumped_debt = retry_debt.clone();
         jumped_debt.attempt = 3;
-        jumped.messages_json = AgentCheckpoint::serialize_managed_payload(
+        jumped.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages.clone(),
             Some(jumped_debt.cursor_before.clone()),
             Some(jumped_debt),
@@ -4534,7 +4611,7 @@ mod tests {
             })
             .await?;
         assert_eq!(failure.status, RuntimeCheckpointCasStatus::Applied);
-        let recorded_payload = recorded.restore_managed_runtime_payload()?;
+        let recorded_payload = recorded.restore_managed_runtime_payload()?.clone();
         let mut dispatch_debt =
             recorded_payload
                 .pending_transcript_projection
@@ -4544,7 +4621,7 @@ mod tests {
         dispatch_debt.attempt = 2;
         dispatch_debt.base_runtime_revision = 3;
         let mut carried = recorded.clone();
-        carried.messages_json = AgentCheckpoint::serialize_managed_payload(
+        carried.payload = AgentCheckpoint::prepare_managed_payload(
             recorded_payload.messages.clone(),
             Some(dispatch_debt.cursor_before.clone()),
             Some(dispatch_debt.clone()),
@@ -4566,7 +4643,7 @@ mod tests {
         dispatch_debt.last_attempt_class = None;
         dispatch_debt.last_error = None;
         let mut retried = recorded;
-        retried.messages_json = AgentCheckpoint::serialize_managed_payload(
+        retried.payload = AgentCheckpoint::prepare_managed_payload(
             recorded_payload.messages,
             Some(dispatch_debt.cursor_before.clone()),
             Some(dispatch_debt),
@@ -4618,6 +4695,7 @@ mod tests {
                     )
                 })?
                 .restore_managed_runtime_payload()?
+                .clone()
                 .pending_transcript_projection
                 .is_some()
         );
@@ -4727,7 +4805,7 @@ mod tests {
                 )
             })?;
         proof.payload_digest = proof.payload_digest.to_ascii_uppercase();
-        proof.operation_id = format!("transcript-projection-v1:{}", proof.payload_digest);
+        proof.operation_id = format!("transcript-projection-v2:{}", proof.payload_digest);
         let path = store.runtime_owner_path("runtime-pending")?;
         let raw = serde_json::to_vec_pretty(&uppercase_proof)
             .map_err(|error| FileRuntimeStateStore::invalid_state(error.to_string()))?;
@@ -4778,7 +4856,7 @@ mod tests {
             projected: Vec::new(),
         };
         let mut cursor_checkpoint = checkpoint("legacy-cursor", "cursor");
-        cursor_checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        cursor_checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![crate::llm::types::Message::user("cursor".to_string())],
             Some(cursor.clone()),
         )?;
@@ -4824,12 +4902,12 @@ mod tests {
                 "runtime-base-corrupt checkpoint".to_string(),
             )
         })?;
-        let payload = checkpoint.restore_managed_runtime_payload()?;
+        let payload = checkpoint.restore_managed_runtime_payload()?.clone();
         let mut debt = payload.pending_transcript_projection.ok_or_else(|| {
             echo_core::error::RuntimeStateError::NotFound("pending debt".to_string())
         })?;
         debt.base_runtime_revision = 99;
-        checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
             payload.messages,
             payload.transcript_projection,
             Some(debt),
@@ -4941,6 +5019,7 @@ mod tests {
                 )
             })?
             .restore_managed_runtime_payload()?
+            .clone()
             .pending_transcript_projection
             .ok_or_else(|| {
                 echo_core::error::RuntimeStateError::NotFound("terminal debt".to_string())
@@ -5097,7 +5176,7 @@ mod tests {
         );
 
         let mut malformed_checkpoint = managed_checkpoint("runtime-validation", "invalid")?;
-        malformed_checkpoint.messages_json = "{".to_string();
+        malformed_checkpoint.payload.schema_version = 0;
         assert!(
             store
                 .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
@@ -5125,7 +5204,11 @@ mod tests {
         assert!(
             state
                 .checkpoint
-                .is_some_and(|checkpoint| checkpoint.messages_json.contains("original"))
+                .is_some_and(
+                    |checkpoint| checkpoint.payload.messages.iter().any(|message| message
+                        .text_content()
+                        .is_some_and(|text| text.contains("original")))
+                )
         );
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
@@ -5672,10 +5755,8 @@ mod tests {
             RuntimeStateVersion::Managed { revision: 2 }
         );
         assert_eq!(
-            snapshot
-                .checkpoint
-                .map(|checkpoint| checkpoint.messages_json),
-            Some(managed_checkpoint("runtime-a", "two")?.messages_json)
+            snapshot.checkpoint.map(|checkpoint| checkpoint.payload),
+            Some(managed_checkpoint("runtime-a", "two")?.payload)
         );
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
@@ -5747,8 +5828,8 @@ mod tests {
             store
                 .get_checkpoint("shared")
                 .await?
-                .map(|checkpoint| checkpoint.messages_json),
-            Some(checkpoint("shared", "reclaimed").messages_json)
+                .map(|checkpoint| checkpoint.payload),
+            Some(checkpoint("shared", "reclaimed").payload)
         );
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
@@ -5870,7 +5951,7 @@ mod tests {
 
         let checkpoint = AgentCheckpoint {
             conversation_id: "conv-1".to_string(),
-            messages_json: r#"{"schema_version":3,"messages":[]}"#.to_string(),
+            payload: AgentCheckpoint::prepare_payload(Vec::new(), None)?,
 
             active_skills: vec!["coding".to_string()],
             blocked_reason: None,
@@ -5954,8 +6035,8 @@ mod tests {
             restarted
                 .get_checkpoint("alice-2")
                 .await?
-                .map(|checkpoint| checkpoint.messages_json),
-            Some(checkpoint("alice-2", "alice two").messages_json)
+                .map(|checkpoint| checkpoint.payload),
+            Some(checkpoint("alice-2", "alice two").payload)
         );
         assert!(restarted.get_checkpoint("bob-1").await?.is_some());
         assert_eq!(
@@ -6504,7 +6585,7 @@ mod tests {
                 .await?
                 .ok_or_else(|| ReactError::Other("aliased checkpoint is missing".to_string()))?;
             assert_eq!(loaded.conversation_id, expected.conversation_id);
-            assert_eq!(loaded.messages_json, expected.messages_json);
+            assert_eq!(loaded.payload, expected.payload);
         }
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
@@ -6548,7 +6629,7 @@ mod tests {
         .await
         .map_err(|_| ReactError::Other("accepted checkpoint write did not settle".to_string()))??
         .ok_or_else(|| ReactError::Other("accepted checkpoint write disappeared".to_string()))?;
-        assert_eq!(loaded.messages_json, checkpoint.messages_json);
+        assert_eq!(loaded.payload, checkpoint.payload);
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
@@ -6602,7 +6683,7 @@ mod tests {
             .get_checkpoint("aba")
             .await?
             .ok_or_else(|| ReactError::Other("final checkpoint is missing".to_string()))?;
-        assert_eq!(loaded.messages_json, final_checkpoint.messages_json);
+        assert_eq!(loaded.payload, final_checkpoint.payload);
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -6610,7 +6691,7 @@ mod tests {
             .get_checkpoint("aba")
             .await?
             .ok_or_else(|| ReactError::Other("stable checkpoint is missing".to_string()))?;
-        assert_eq!(stable.messages_json, final_checkpoint.messages_json);
+        assert_eq!(stable.payload, final_checkpoint.payload);
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
@@ -6841,7 +6922,7 @@ mod tests {
             .checkpoint
             .as_ref()
             .ok_or_else(|| FileRuntimeStateStore::invalid_state("sample checkpoint missing"))?
-            .messages_json
+            .payload
             .clone();
         let temp = tempfile::tempdir().map_err(FileRuntimeStateStore::to_react_err)?;
         let store = FileRuntimeStateStore::new(temp.path())?;
@@ -6896,7 +6977,7 @@ mod tests {
                 .await?
                 .ok_or_else(|| FileRuntimeStateStore::invalid_state("saved checkpoint missing"))?;
             assert!(
-                saved.messages_json == original_payload,
+                saved.payload == original_payload,
                 "raw/approved payload changed"
             );
         }
@@ -6991,7 +7072,7 @@ mod tests {
             "large-context fixture is too small: {payload_bytes} bytes"
         );
         let mut checkpoint = checkpoint(runtime_state_id, "large");
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(messages, None)?;
+        checkpoint.payload = AgentCheckpoint::prepare_payload(messages, None)?;
         // Keep successive generations distinguishable without changing shape.
         checkpoint.timestamp += chrono::Duration::milliseconds(
             i64::try_from(generation)

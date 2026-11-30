@@ -84,8 +84,8 @@
 use async_trait::async_trait;
 use echo_core::agent::{
     Agent, AgentEvent, AgentInvocationContext, AgentOutputProjection, AgentSteerTurnOutcome,
-    CancellationToken, EventEnvelope, EventIdentity, ExecutionUsage, MessageId, TurnId,
-    envelope_event_stream_after,
+    AssistantPreviewSink, CancellationToken, EventEnvelope, EventIdentity, ExecutionUsage,
+    MessageId, TurnId, envelope_event_stream_after,
 };
 use echo_core::error::{AgentFailure, ReactError};
 use echo_core::llm::Message;
@@ -636,6 +636,12 @@ pub enum SinkControl {
 
 #[async_trait]
 pub trait EventSink: Send + Sync {
+    /// Optional owned observer, isolated from canonical accounting and delivery.
+    /// The identity is the exact invocation about to open its original source.
+    fn preview_sink(&self, _identity: &EventIdentity) -> Option<AssistantPreviewSink> {
+        None
+    }
+
     /// Take ownership of one envelope after the driver has completed its
     /// accounting, allowing product adapters to retain or forward it losslessly.
     async fn on_event(&self, envelope: EventEnvelope) -> echo_core::error::Result<SinkControl>;
@@ -742,13 +748,34 @@ impl AgentTurnDriver {
             TurnInput::Message(message) => *message,
         };
         let invocation = invocation_with_cancel(invocation, &token);
-        let raw = match request.mode {
-            TurnMode::Chat => {
+        let preview = sink.preview_sink(&request.identity);
+        let raw = match (request.mode, preview) {
+            (TurnMode::Chat, Some(preview)) => {
+                agent
+                    .chat_stream_message_with_preview(
+                        message,
+                        token.clone(),
+                        invocation,
+                        Some(preview),
+                    )
+                    .await
+            }
+            (TurnMode::Execute, Some(preview)) => {
+                agent
+                    .execute_stream_message_with_preview(
+                        message,
+                        token.clone(),
+                        invocation,
+                        Some(preview),
+                    )
+                    .await
+            }
+            (TurnMode::Chat, None) => {
                 agent
                     .chat_stream_message_with_invocation_context(message, token.clone(), invocation)
                     .await
             }
-            TurnMode::Execute => {
+            (TurnMode::Execute, None) => {
                 agent
                     .execute_stream_message_with_invocation_context(
                         message,

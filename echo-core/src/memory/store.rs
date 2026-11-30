@@ -189,6 +189,14 @@ impl<'a> SearchQuery<'a> {
 
 /// Unified storage interface for long-term memory
 pub trait Store: Send + Sync {
+    /// Optional concrete participant for a host's explicit same-owner
+    /// transaction adapter. The default keeps custom and borrowed Store
+    /// implementations backend-independent. Hosts must reject a recognized
+    /// participant with the wrong owner rather than replacing this Store.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Write or update a record (upsert)
     fn put<'a>(
         &'a self,

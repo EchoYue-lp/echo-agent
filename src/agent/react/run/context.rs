@@ -229,7 +229,7 @@ impl ReactAgent {
             .await;
         self.clear_runtime_snapshots();
         let checkpoint = self
-            .resume_from_state_store_scope(scope_id, runtime_state_id, None)
+            .resume_from_state_store_scope(scope_id, runtime_state_id, None, true)
             .await?;
         if checkpoint.is_none() {
             self.reset_runtime_context().await;
@@ -333,6 +333,7 @@ impl ReactAgent {
                         scope_id.unwrap_or(runtime_state_id),
                         runtime_state_id,
                         trace_snapshot,
+                        true,
                     )
                     .await
                 }

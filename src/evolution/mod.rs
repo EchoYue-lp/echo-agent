@@ -33,14 +33,18 @@ pub mod draft;
 pub mod dreaming;
 pub mod health;
 pub mod layer;
+pub mod memory_commit;
 pub mod merge;
 mod mutation;
+pub mod operation_store;
 pub mod patch;
 pub mod recall;
 pub mod review;
 pub mod runtime_integration;
 pub mod security;
 pub mod skill_mutation;
+#[cfg(feature = "sqlite")]
+pub mod sqlite_audit;
 pub mod triggers;
 
 pub use audit::{
@@ -52,7 +56,12 @@ pub use background_review::{
     ReviewCandidateKind, ReviewIdentity, ReviewOutcome,
 };
 pub use candidate::{CandidateReport, SkillCandidate, SkillCandidateDetector};
-pub use curator::{Curator, CuratorConfig, CuratorState, CuratorStatus, SkillLifecycle, SkillMeta};
+#[cfg(feature = "sqlite")]
+pub use curator::SqliteCuratorStateStore;
+pub use curator::{
+    Curator, CuratorConfig, CuratorState, CuratorStateStore, CuratorStatus, CuratorStorageSnapshot,
+    InMemoryCuratorStateStore, SkillLifecycle, SkillMeta,
+};
 pub use draft::{DraftResult, SkillDraftGenerator, SkillDraftPreview};
 pub use dreaming::{Dreaming, DreamingAction, DreamingConfig, DreamingDecision, DreamingReport};
 pub use health::{HealthBreakdown, HealthStatus, SkillHealthMonitor, SkillHealthReport};
@@ -63,9 +72,19 @@ pub use layer::{
     MemoryRollbackPreview, MemoryRollbackPreviewOutcome, MemoryRollbackReceipt,
     MemoryRollbackTarget, is_stale_memory_proposal_error,
 };
+#[cfg(feature = "sqlite")]
+pub use memory_commit::SqliteMemoryMutationCommitter;
+pub use memory_commit::{
+    MemoryKeySnapshot, MemoryKeyWitness, MemoryMutationCommitter, MemoryRollbackPreparation,
+    PreparedMemoryMutation, WarmMemoryMutation,
+};
 pub use merge::{
     SimilarityBreakdown, SkillMergePreview, SkillMergeProposal, SkillMerger,
     SkillSimilarityDetector,
+};
+pub use operation_store::{
+    ClaimOutcome, FileMutationOperations, InMemoryMutationOperations, MutationOperationRecord,
+    MutationOperationStore, MutationPhase, mutation_payload_digest,
 };
 pub use patch::{PatchType, SkillPatch, SkillPatchPreview, SkillPatcher};
 pub use recall::MemoryRecaller;
@@ -84,6 +103,11 @@ pub use skill_mutation::{
     SkillMutationObserver, SkillMutationOutcome, SkillMutationPreview, SkillMutationReceipt,
     SkillMutationRequest, SkillRollbackLineage, SkillRollbackPreviewOutcome, SkillRollbackSupport,
     SkillRollbackTarget, SkillUsageHandle, SkillUsageOutcome,
+};
+#[cfg(feature = "sqlite")]
+pub use sqlite_audit::{
+    CHANGE_ENTRY_DDL, MUTATION_OPERATION_DDL, SqliteChangeLog, SqliteMutationOperations,
+    ensure_evolution_schema,
 };
 pub use triggers::{
     ExplicitSaveRecord, MemoryTriggerDisposition, MemoryTriggerSink, ToolFailureRecord,

@@ -242,7 +242,7 @@ mod tests {
             .ok_or_else(|| {
                 crate::error::ReactError::Other("horizon checkpoint missing".to_string())
             })?;
-        let payload = checkpoint.restore_managed_runtime_payload()?;
+        let payload = checkpoint.restore_managed_runtime_payload()?.clone();
         assert_eq!(
             serde_json::to_value(payload.messages)?,
             serde_json::to_value(agent.get_messages().await)?

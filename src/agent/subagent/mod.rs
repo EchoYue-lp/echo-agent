@@ -22,6 +22,8 @@ pub mod usage;
 mod registration_tests;
 
 // Re-export the most commonly used types
+pub use crate::tools::builtin::agent_dispatch::{AgentDispatchTool, ParentContextFactory};
+pub use crate::tools::builtin::subagent_message::SubagentMessageTool;
 pub use builder::SubagentBuilder;
 pub use context::{ContextInheritance, SubagentContext};
 pub use control::{
@@ -63,8 +65,8 @@ pub use team::{
 };
 pub use types::{
     ExecutionMode, ObservedIsolation, RegisteredSubagent, SubagentAccessMode, SubagentArtifact,
-    SubagentDefinition, SubagentEvidence, SubagentEvidenceSource, SubagentKind, SubagentOutcome,
-    SubagentResult, SubagentStatus, SubagentTouchedFiles, SubagentVerification,
-    SubagentVerificationStatus, parse_json_objects, parse_subagent_outcome, render_result_contract,
-    split_subagent_output,
+    SubagentDefinition, SubagentDelegatedInvocation, SubagentEvidence, SubagentEvidenceSource,
+    SubagentKind, SubagentOutcome, SubagentResult, SubagentStatus, SubagentTouchedFiles,
+    SubagentVerification, SubagentVerificationStatus, parse_json_objects, parse_subagent_outcome,
+    render_result_contract, split_subagent_output,
 };

@@ -312,6 +312,13 @@ fn external_context_with_guards(
     resource_guards: Vec<echo_core::tools::InvocationResourceGuard>,
 ) -> echo_core::tools::ExternalRunContext {
     echo_core::tools::ExternalRunContext {
+        delegation_scope: None,
+        agent_session_id: None,
+        parent_conversation_id: None,
+        parent_turn_id: None,
+        parent_message_id: None,
+        agent_session_resume: false,
+
         conversation_id: None,
         run_id: None,
         turn_id: None,
@@ -1228,6 +1235,106 @@ async fn runtime_model_publication_prepared_commit_uses_only_frozen_profile()
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "subagent")]
+#[tokio::test]
+async fn dropping_dispatch_enabled_agent_releases_tools_registry_and_selected_store()
+-> crate::error::Result<()> {
+    for enable_dispatch in [false, true] {
+        let selected: Arc<dyn crate::memory::Store> = Arc::new(crate::memory::InMemoryStore::new());
+        let weak_store = Arc::downgrade(&selected);
+        let builder = ReactAgentBuilder::new()
+            .model("dispatch-owner-test")
+            .enable_tools()
+            .enable_subagent()
+            .store(selected.clone());
+        let agent = if enable_dispatch {
+            builder.register_agent_dispatch_tool().build()?
+        } else {
+            builder.build()?
+        };
+        let tools = Arc::downgrade(agent.tool_manager());
+        let registry = Arc::downgrade(agent.subagent_registry());
+        drop(selected);
+        drop(agent);
+        assert!(
+            tools.upgrade().is_none(),
+            "dispatch={enable_dispatch}: the tool manager retained its own dispatch tool"
+        );
+        assert!(
+            registry.upgrade().is_none(),
+            "dispatch={enable_dispatch}: the retired dispatcher retained its registry"
+        );
+        assert!(
+            weak_store.upgrade().is_none(),
+            "dispatch={enable_dispatch}: the retired dispatcher retained the selected Store"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "subagent")]
+#[tokio::test]
+async fn dropping_agent_releases_its_hook_and_subagent_registries() {
+    let agent = ReactAgent::new(AgentConfig::new("test-model", "main", "sys"));
+    let hooks = Arc::downgrade(agent.hook_registry());
+    let subagents = Arc::downgrade(agent.subagent_registry());
+    assert!(hooks.upgrade().is_some());
+    assert!(subagents.upgrade().is_some());
+    drop(agent);
+    assert!(
+        hooks.upgrade().is_none(),
+        "hook executor retained its own owner"
+    );
+    assert!(
+        subagents.upgrade().is_none(),
+        "retired hook retained Subagent resources"
+    );
+}
+
+#[cfg(feature = "subagent")]
+#[tokio::test]
+async fn accepted_hook_future_retains_owner_before_first_poll_and_reports_retirement() {
+    let agent = ReactAgent::new(AgentConfig::new("test-model", "main", "sys"));
+    let hooks = Arc::downgrade(agent.hook_registry());
+    let subagents = Arc::downgrade(agent.subagent_registry());
+    let execute = super::unified_hook_executor(agent.hook_registry());
+    let context =
+        crate::skills::hooks::HookContext::for_session_start("startup", "accepted-session", "main");
+    let accepted = execute(context.clone());
+    drop(agent);
+    assert!(
+        hooks.upgrade().is_some(),
+        "unpolled accepted hook lost its owner"
+    );
+    assert!(
+        subagents.upgrade().is_some(),
+        "accepted hook lost its executor resources"
+    );
+    let completed = accepted.await;
+    assert!(!completed.block);
+    assert!(completed.messages.is_empty());
+    assert!(
+        hooks.upgrade().is_none(),
+        "completed hook retained its owner"
+    );
+    assert!(subagents.upgrade().is_none());
+    let retired = execute(context).await;
+    assert!(
+        retired.block,
+        "retired hook must not fabricate successful execution"
+    );
+    assert_eq!(
+        retired.block_reason.as_deref(),
+        Some("hook registry owner has retired")
+    );
+    assert!(
+        retired
+            .messages
+            .iter()
+            .any(|message| message == "hook registry owner has retired")
+    );
 }
 
 #[cfg(feature = "subagent")]
@@ -3922,7 +4029,7 @@ async fn absent_invocation_cwd_uses_restored_checkpoint_for_model_and_tool()
             )?);
             let mut checkpoint = crate::state::AgentCheckpoint::new("cwd-restore-state");
             checkpoint.working_dir = Some(restored_c.clone());
-            checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+            checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
                 vec![
                     Message::system("system".into()),
                     Message::user("historical input".into()),
@@ -4100,7 +4207,7 @@ async fn cold_chat_restores_persisted_checkpoint() -> Result<(), String> {
         crate::state::FileRuntimeStateStore::new(temp.path()).map_err(|error| error.to_string())?,
     );
     let mut checkpoint = crate::state::AgentCheckpoint::new("cold-chat");
-    checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+    checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
         vec![
             Message::system("system prompt".to_string()),
             Message::user("persisted turn".to_string()),
@@ -4155,7 +4262,7 @@ async fn checkpoint_skill_activation_restores_resource_tool_authority() -> Resul
             .map_err(|error| error.to_string())?,
     );
     let mut checkpoint = crate::state::AgentCheckpoint::new("skill-roundtrip");
-    checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+    checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
         vec![Message::system("system prompt".to_string())],
         None,
     )
@@ -4243,7 +4350,7 @@ async fn warm_chat_history_is_not_replaced_by_checkpoint() -> Result<(), String>
         crate::state::FileRuntimeStateStore::new(temp.path()).map_err(|error| error.to_string())?,
     );
     let mut checkpoint = crate::state::AgentCheckpoint::new("warm-chat");
-    checkpoint.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+    checkpoint.payload = crate::state::AgentCheckpoint::prepare_payload(
         vec![
             Message::system("system prompt".to_string()),
             Message::user("stale persisted turn".to_string()),
@@ -4628,7 +4735,7 @@ async fn managed_compaction_checkpoint_preserves_retained_transcript_ordinals()
     let checkpoint = state
         .checkpoint
         .ok_or_else(|| crate::error::ReactError::Other("runtime checkpoint missing".to_string()))?;
-    let payload = checkpoint.restore_managed_runtime_payload()?;
+    let payload = checkpoint.restore_managed_runtime_payload()?.clone();
     assert_eq!(
         serde_json::to_value(
             payload
@@ -4889,6 +4996,7 @@ async fn managed_compaction_horizon_restart_and_empty_preserve_fact_frontier()
     .ok_or_else(|| crate::error::ReactError::Other("runtime checkpoint missing".to_string()))?;
     let bound = checkpoint
         .restore_managed_runtime_payload()?
+        .clone()
         .transcript_projection
         .ok_or_else(|| crate::error::ReactError::Other("projection cursor missing".to_string()))?;
     assert_eq!(
@@ -5111,7 +5219,10 @@ impl crate::state::RuntimeStateStore for CompactionRuntimeProbe {
         request: crate::state::RuntimeCheckpointCasRequest,
     ) -> CompactionProbeFuture<'a, crate::state::RuntimeCheckpointCasReceipt> {
         Box::pin(async move {
-            let payload = request.checkpoint.restore_managed_runtime_payload()?;
+            let payload = request
+                .checkpoint
+                .restore_managed_runtime_payload()?
+                .clone();
             let target = payload.pending_transcript_projection.is_none()
                 && payload
                     .transcript_projection
@@ -5505,7 +5616,7 @@ async fn managed_force_checkpoint_settles_transcript_before_returning() -> crate
     agent.set_conversation_store(conversations.clone());
     agent.set_state_store(runtime.clone());
     let mut legacy = crate::state::AgentCheckpoint::new("managed-force-checkpoint");
-    legacy.messages_json = crate::state::AgentCheckpoint::serialize_payload(
+    legacy.payload = crate::state::AgentCheckpoint::prepare_payload(
         vec![Message::system("system".to_string())],
         None,
     )?;
@@ -5543,7 +5654,8 @@ async fn managed_force_checkpoint_settles_transcript_before_returning() -> crate
         .checkpoint
         .as_ref()
         .ok_or_else(|| crate::error::ReactError::Other("checkpoint payload missing".to_string()))?
-        .restore_managed_runtime_payload()?;
+        .restore_managed_runtime_payload()?
+        .clone();
     assert!(payload.pending_transcript_projection.is_none());
     assert!(
         payload

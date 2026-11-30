@@ -247,7 +247,22 @@ impl WeixinChannel {
     /// Histories and notification obligations are owned elsewhere and stay intact.
     pub async fn forget_protocol_state(config: WeixinConfig) -> Result<()> {
         config.credentials.validate()?;
-        ProtocolState::new(config.store, &config.credentials)
+        Self::forget_protocol_generation(
+            config.store,
+            &config.credentials.account_id,
+            &config.credentials.generation,
+        )
+        .await
+    }
+
+    /// 在原 transport 停止后清理已获授权的单个协议 generation。
+    /// 凭据删除后仍可凭原身份重试；不连接、不发送，也不清理其它账号或代际。
+    pub async fn forget_protocol_generation(
+        store: Arc<dyn Store>,
+        account_id: &str,
+        generation: &str,
+    ) -> Result<()> {
+        ProtocolState::for_generation(store, account_id, generation)?
             .clear()
             .await
     }
