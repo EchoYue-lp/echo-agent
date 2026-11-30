@@ -1197,7 +1197,9 @@ impl ToolManager {
         // fails: tools may have partially applied an external side effect.
         let (cache_key, read_cache_epoch, _write_cache_guard) = if is_read {
             (
-                result_cache_key(tool_name, &parameters, ctx),
+                tool.cache_read_result()
+                    .then(|| result_cache_key(tool_name, &parameters, ctx))
+                    .flatten(),
                 Some(observed_result_cache_epoch),
                 None,
             )
@@ -1443,7 +1445,9 @@ impl ToolManager {
 
         let (cache_key, read_cache_epoch, _write_cache_guard) = if is_read {
             (
-                result_cache_key(tool_name, &parameters, ctx),
+                tool.cache_read_result()
+                    .then(|| result_cache_key(tool_name, &parameters, ctx))
+                    .flatten(),
                 Some(observed_result_cache_epoch),
                 None,
             )

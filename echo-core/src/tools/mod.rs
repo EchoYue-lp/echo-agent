@@ -1139,6 +1139,11 @@ pub trait Tool: Send + Sync {
         ToolRiskLevel::Standard
     }
 
+    /// Whether repeated read calls may reuse a result without running the tool.
+    fn cache_read_result(&self) -> bool {
+        true
+    }
+
     /// Capability metadata used by tool packs and surface filters.
     fn capabilities(&self) -> ToolCapabilities {
         match self.risk_level() {

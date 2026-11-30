@@ -372,35 +372,45 @@ impl ShellTool {
                 .as_ref()
                 .map(|_| ToolOutputArtifactIdentity::from_context(ctx, self.name())),
         };
-        match launcher.launch(request).await {
-            Ok(receipt) => {
-                let payload = serde_json::json!({
-                    "cell_id": receipt.cell_id,
-                    "status": "queued",
-                    "accepted_at": receipt.accepted_at,
-                    "deadline": receipt.deadline,
-                    "hint": "call wait(cell_id, cursor=0, yield_time_ms=30000) to await output; re-pass the returned next_cursor"
-                });
-                ToolResult::success_json(payload)
-            }
-            Err(error) => {
-                let category = match error {
-                    CommandCellError::Validation { .. }
-                    | CommandCellError::DuplicateIdentity { .. } => {
-                        ToolFailureCategory::InvalidArguments
-                    }
-                    CommandCellError::CapacityDeadline => ToolFailureCategory::Timeout,
-                    CommandCellError::Cancelled => ToolFailureCategory::Cancelled,
-                    CommandCellError::Shutdown | CommandCellError::NotFound { .. } => {
-                        ToolFailureCategory::Unavailable
-                    }
-                    CommandCellError::Runtime { .. } => ToolFailureCategory::Transient,
-                };
-                ToolResult::failure(
-                    category,
-                    format!("Failed to launch background cell: {error}"),
-                )
-            }
+        let launch: BoxFuture<'_, Result<ToolResult>> = Box::pin(async move {
+            Ok(match launcher.launch(request).await {
+                Ok(receipt) => {
+                    let payload = serde_json::json!({
+                        "cell_id": receipt.cell_id,
+                        "status": "queued",
+                        "accepted_at": receipt.accepted_at,
+                        "deadline": receipt.deadline,
+                        "hint": "call wait(cell_id, cursor=0, yield_time_ms=30000) to await output; re-pass the returned next_cursor"
+                    });
+                    ToolResult::success_json(payload)
+                }
+                Err(error) => {
+                    let category = match error {
+                        CommandCellError::Validation { .. }
+                        | CommandCellError::DuplicateIdentity { .. } => {
+                            ToolFailureCategory::InvalidArguments
+                        }
+                        CommandCellError::CapacityDeadline => ToolFailureCategory::Timeout,
+                        CommandCellError::Cancelled => ToolFailureCategory::Cancelled,
+                        CommandCellError::Shutdown | CommandCellError::NotFound { .. } => {
+                            ToolFailureCategory::Unavailable
+                        }
+                        CommandCellError::Runtime { .. } => ToolFailureCategory::Transient,
+                    };
+                    ToolResult::failure(
+                        category,
+                        format!("Failed to launch background cell: {error}"),
+                    )
+                }
+            })
+        });
+        let result = match ctx.tool_execution_scope.as_ref() {
+            Some(scope) => scope.scope(ctx, launch).await,
+            None => launch.await,
+        };
+        match result {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(error.to_string()),
         }
     }
 
