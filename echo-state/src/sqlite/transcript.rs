@@ -624,22 +624,33 @@ pub fn load_transcript_message_ref(
     Ok(message)
 }
 
-pub(crate) fn insert_message(connection: &Connection, message: &StoredMessage) -> Result<i64> {
+pub(crate) fn insert_message(
+    connection: &Connection,
+    message: &StoredMessage,
+    ordinal: i64,
+) -> Result<i64> {
     let reference = store_transcript_message_ref(connection, message)?;
-    let previous: Option<i64> = connection
-        .query_row(
-            "SELECT MAX(canonical_ordinal) FROM echo_agent_message WHERE conversation_id=?1",
-            params![reference.conversation_id],
-            |row| row.get(0),
-        )
-        .map_err(|error| memory_io_error("failed to read canonical position", error))?;
-    let ordinal = match previous {
-        Some(previous) => previous
-            .checked_add(1)
-            .ok_or_else(|| malformed("canonical position exhausted"))?,
-        None => 0,
+    let legacy_metadata = if reference.native_id.is_none() {
+        message
+            .attachments_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+    } else {
+        None
     };
-    connection.execute("INSERT INTO echo_agent_message(id,conversation_id,role,content_id,attachments_content_id,tool_calls_content_id,tool_result_content_id,native_version_id,native_envelope_content_id,created_at,canonical_ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![reference.id,reference.conversation_id,reference.role,reference.content_id,reference.attachments_id,reference.calls_id,reference.result_id,reference.native_id,reference.envelope_id,reference.created_at,ordinal])
+    let display_content_id = optional_text(
+        connection,
+        legacy_metadata
+            .as_ref()
+            .and_then(|meta| meta.get("display_content"))
+            .and_then(Value::as_str),
+    )?;
+    let internal_display = legacy_metadata
+        .as_ref()
+        .and_then(|meta| meta.get("eko_visibility"))
+        .and_then(Value::as_str)
+        == Some("internal_agent");
+    connection.execute("INSERT INTO echo_agent_message(id,conversation_id,role,content_id,attachments_content_id,tool_calls_content_id,tool_result_content_id,native_version_id,native_envelope_content_id,created_at,canonical_ordinal,display_content_id,internal_display) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![reference.id,reference.conversation_id,reference.role,reference.content_id,reference.attachments_id,reference.calls_id,reference.result_id,reference.native_id,reference.envelope_id,reference.created_at,ordinal,display_content_id,internal_display])
         .map_err(|error|memory_io_error("failed to insert canonical transcript message",error))?;
     Ok(connection.last_insert_rowid())
 }

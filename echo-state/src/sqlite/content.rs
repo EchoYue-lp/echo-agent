@@ -534,12 +534,7 @@ pub fn put_content(connection: &Connection, codec: &str, payload: &[u8]) -> Resu
 
     for (content_id, bytes) in &existing {
         if bytes == payload {
-            verify_content_hash_windows_with_computed_digest(
-                connection,
-                content_id,
-                payload,
-                Some(&digest),
-            )?;
+            verify_content_hash_windows(connection, content_id, payload)?;
             return Ok(content_id.clone());
         }
     }
@@ -552,6 +547,14 @@ pub fn put_content(connection: &Connection, codec: &str, payload: &[u8]) -> Resu
     }
 
     let content_id = format!("content:{}", Uuid::new_v4());
+    if payload.len() <= CONTENT_HASH_WINDOW_BYTES {
+        connection.execute(
+            "INSERT INTO echo_agent_content_blob (content_id, codec, payload, byte_length, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![content_id, codec, payload, byte_length, &digest[..]],
+        ).map_err(|error| memory_io_error("failed to insert short content", error))?;
+        return Ok(content_id);
+    }
     // Preserve the public &Connection API while keeping blob and integrity
     // windows atomic both inside an owner transaction and for a direct caller.
     connection
@@ -596,25 +599,15 @@ pub(super) fn verify_content_hash_windows(
     content_id: &str,
     payload: &[u8],
 ) -> Result<()> {
-    verify_content_hash_windows_with_computed_digest(connection, content_id, payload, None)
-}
-
-// Only the two local callers that just hashed this same immutable payload may
-// supply its computed digest. A single window is exactly that payload; larger
-// bodies still require their individual window hashes. Stored digests never
-// supply this proof, and external/backup callers keep the complete hash path.
-fn verify_content_hash_windows_with_computed_digest(
-    connection: &Connection,
-    content_id: &str,
-    payload: &[u8],
-    computed_digest: Option<&[u8; 32]>,
-) -> Result<()> {
     let mut statement=connection.prepare_cached("SELECT window_index,byte_length,sha256 FROM echo_agent_content_hash_window WHERE content_id=?1 ORDER BY window_index")
         .map_err(|error|memory_io_error("prepare content hash-window verification",error))?;
     let mut rows = statement
         .query([content_id])
         .map_err(|error| memory_io_error("query content hash windows", error))?;
-    for (index, window) in payload.chunks(CONTENT_HASH_WINDOW_BYTES).enumerate() {
+    let windows = payload
+        .chunks(CONTENT_HASH_WINDOW_BYTES)
+        .filter(|_| payload.len() > CONTENT_HASH_WINDOW_BYTES);
+    for (index, window) in windows.enumerate() {
         let row = rows
             .next()
             .map_err(|error| memory_io_error("read content hash window", error))?
@@ -632,10 +625,7 @@ fn verify_content_hash_windows_with_computed_digest(
         let sha: Vec<u8> = row
             .get(2)
             .map_err(|error| memory_io_error("decode content hash-window digest", error))?;
-        let digest: [u8; 32] = match computed_digest {
-            Some(digest) if payload.len() <= CONTENT_HASH_WINDOW_BYTES => *digest,
-            _ => Sha256::digest(window).into(),
-        };
+        let digest: [u8; 32] = Sha256::digest(window).into();
         if usize::try_from(actual_index).ok() != Some(index)
             || usize::try_from(length).ok() != Some(window.len())
             || sha.as_slice() != digest.as_slice()
@@ -676,16 +666,19 @@ pub fn read_verified_content_range(
     }
     let header: Option<(i64, i64)> = connection
         .query_row(
-            "SELECT byte_length,length(payload) FROM echo_agent_content_blob WHERE content_id=?1",
+            "SELECT rowid,byte_length FROM echo_agent_content_blob WHERE content_id=?1",
             [content_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|error| memory_io_error("read verified content range header", error))?;
-    let Some((recorded, physical)) = header else {
+    let Some((rowid, recorded)) = header else {
         return Ok(None);
     };
-    if recorded < 0 || recorded != physical {
+    let blob = connection
+        .blob_open("main", "echo_agent_content_blob", "payload", rowid, true)
+        .map_err(|error| memory_io_error("open verified content blob", error))?;
+    if usize::try_from(recorded).ok() != Some(blob.len()) {
         return Err(MemoryError::SerializationError(format!(
             "content {content_id} has an invalid byte length"
         ))
@@ -762,21 +755,15 @@ pub fn read_verified_content_range(
             ))
             .into());
         }
-        let start = i64::try_from(window_start.checked_add(1).ok_or_else(|| {
-            MemoryError::Unsupported("content hash-window offset overflow".into())
-        })?)
-        .map_err(|error| MemoryError::Unsupported(error.to_string()))?;
-        let bytes: Vec<u8> = connection
-            .query_row(
-                "SELECT substr(payload,?2,?3) FROM echo_agent_content_blob WHERE content_id=?1",
-                params![content_id, start, length],
-                |row| row.get(0),
-            )
+        let start = usize::try_from(window_start)
+            .map_err(|error| MemoryError::Unsupported(error.to_string()))?;
+        let window_len =
+            usize::try_from(length).map_err(|error| MemoryError::Unsupported(error.to_string()))?;
+        let mut bytes = vec![0; window_len];
+        blob.read_at_exact(&mut bytes, start)
             .map_err(|error| memory_io_error("read bounded verified content bytes", error))?;
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        if u64::try_from(bytes.len()).ok() != Some(expected_length)
-            || sha.as_slice() != digest.as_slice()
-        {
+        if sha.as_slice() != digest.as_slice() {
             return Err(MemoryError::SerializationError(format!(
                 "content {content_id} hash window disagrees with its bytes"
             ))
@@ -841,12 +828,7 @@ pub fn get_content(connection: &Connection, content_id: &str) -> Result<Option<(
         ))
         .into());
     }
-    verify_content_hash_windows_with_computed_digest(
-        connection,
-        content_id,
-        &payload,
-        Some(&digest),
-    )?;
+    verify_content_hash_windows(connection, content_id, &payload)?;
     Ok(Some((codec, payload)))
 }
 
@@ -1378,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn computed_payload_digest_preserves_window_verification_at_size_boundaries() -> Result<()> {
+    fn short_content_uses_only_whole_digest_at_size_boundaries() -> Result<()> {
         for length in [
             0,
             1,
@@ -1396,7 +1378,17 @@ mod tests {
                     Some((CODEC_TEXT.into(), payload.clone()))
                 );
                 verify_content_hash_windows(connection, &content_id, &payload)?;
-                if length == 0 {
+                assert_eq!(
+                    read_verified_content_range(connection, &content_id, 0, CONTENT_HASH_WINDOW_BYTES)?,
+                    Some(payload[..length.min(CONTENT_HASH_WINDOW_BYTES)].to_vec())
+                );
+                let window_count: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM echo_agent_content_hash_window WHERE content_id=?1",
+                    [&content_id],
+                    |row| row.get(0),
+                ).map_err(|error| memory_io_error("count boundary hash windows", error))?;
+                assert_eq!(window_count, if length <= CONTENT_HASH_WINDOW_BYTES { 0 } else { 2 });
+                if length <= CONTENT_HASH_WINDOW_BYTES {
                     connection.execute(
                         "INSERT INTO echo_agent_content_hash_window(content_id,window_index,byte_length,sha256) VALUES(?1,0,1,zeroblob(32))",
                         [&content_id],
@@ -1416,7 +1408,7 @@ mod tests {
                 ).map_err(|error| memory_io_error("read intact boundary content digest", error))?;
                 let computed: [u8; 32] = Sha256::digest(&payload).into();
                 assert_eq!(recorded.as_slice(), computed.as_slice());
-                let expected = if length == 0 { "unexpected hash windows" } else { "invalid hash-window metadata" };
+                let expected = if length <= CONTENT_HASH_WINDOW_BYTES { "unexpected hash windows" } else { "invalid hash-window metadata" };
                 let read_error = get_content(connection, &content_id).err().ok_or_else(|| {
                     MemoryError::SerializationError(format!("accepted damaged hash window for {length} bytes"))
                 })?;
@@ -1433,8 +1425,8 @@ mod tests {
     }
 
     #[test]
-    fn computed_payload_digest_keeps_window_index_length_presence_and_tail_checks() -> Result<()> {
-        for length in [1, CONTENT_HASH_WINDOW_BYTES, CONTENT_HASH_WINDOW_BYTES + 1] {
+    fn long_content_keeps_window_index_length_presence_and_tail_checks() -> Result<()> {
+        for length in [CONTENT_HASH_WINDOW_BYTES + 1, 2 * CONTENT_HASH_WINDOW_BYTES] {
             for defect in ["index", "length", "missing", "trailing"] {
                 let database = database()?;
                 database.read_blocking(None, |connection| {

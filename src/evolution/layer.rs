@@ -39,8 +39,8 @@
 
 use echo_core::memory::store::{Store, StoreItem};
 use echo_core::memory::types::{
-    MemoryApproval, MemoryMeta, MemoryProvenance, MemoryRisk, MemorySource, MemoryStatus,
-    MemoryTrust, MemoryType, TypedMemoryValue,
+    MemoryApproval, MemoryEvidence, MemoryEvidenceRole, MemoryMeta, MemoryProvenance, MemoryRisk,
+    MemorySource, MemoryStatus, MemoryTrust, MemoryType, TypedMemoryValue,
 };
 use echo_state::memory::typed_store::{MemoryFilter, TypedMemoryEntry, TypedMemoryStore};
 use futures::future::BoxFuture;
@@ -144,10 +144,16 @@ pub enum MemoryLayer {
 
 impl std::fmt::Display for MemoryLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl MemoryLayer {
+    fn as_str(self) -> &'static str {
         match self {
-            Self::Hot => write!(f, "hot"),
-            Self::Warm => write!(f, "warm"),
-            Self::Cold => write!(f, "cold"),
+            Self::Hot => "hot",
+            Self::Warm => "warm",
+            Self::Cold => "cold",
         }
     }
 }
@@ -279,6 +285,18 @@ pub enum MemoryActivationOutcome {
     Activated(MemoryActivationReceipt),
     /// The same approval had already reached Active state.
     AlreadyActivated(MemoryActivationReceipt),
+}
+
+/// Current typed memory and the revision required for a management action.
+#[derive(Debug, Clone)]
+pub struct ManagedMemoryEntry {
+    pub entry: TypedMemoryEntry,
+    pub generation: u64,
+}
+
+enum TransitionVersion {
+    Activation(u64),
+    Management(u64),
 }
 
 /// A typed, stable target for a later memory rollback.
@@ -1678,35 +1696,31 @@ impl MemoryLayerManager {
         hot_after: Option<HotValue>,
         builder: ChangeEntryBuilder,
         expected: Option<(MemoryLayer, &TypedMemoryEntry)>,
-        expected_generation: Option<u64>,
+        expected_version: Option<TransitionVersion>,
     ) -> Result<()> {
         let _serial = self.operation_lock.lock().await;
         self.reconcile_pending_locked().await?;
-        if let Some(generation) = expected_generation
-            && self.latest_key_generation(key)? != Some(generation)
-        {
-            return Err(stale_merge_plan_error(
-                "memory journal generation changed; refresh the activation proposal",
-            ));
-        }
         let hot = self.lock_hot_file().await.map_err(ReactError::from)?;
         let hot_before = Self::hot_value(&hot.file, key);
         let (warm_before, witness_before) = self.current_warm(key).await?;
-        if let (Some(expected), Some(witness), Some(committer)) = (
-            expected_generation,
-            witness_before.as_ref(),
-            self.warm_committer.as_ref(),
-        ) {
-            let actual = match witness.tip_operation_id.as_deref() {
-                Some(id) => committer
-                    .operations()
-                    .record(id)?
-                    .map(|record| record.sequence),
-                None => None,
+        if let Some(expected_version) = expected_version {
+            let (actual, expected) = match expected_version {
+                TransitionVersion::Management(expected) => (
+                    Some(self.management_version(
+                        key,
+                        witness_before.as_ref(),
+                        hot_before.as_ref(),
+                    )?),
+                    expected,
+                ),
+                TransitionVersion::Activation(expected) => (
+                    self.journal_generation(key, witness_before.as_ref())?,
+                    expected,
+                ),
             };
             if actual != Some(expected) {
                 return Err(stale_merge_plan_error(
-                    "memory witness changed; refresh the activation proposal",
+                    "memory revision changed before the update",
                 ));
             }
         }
@@ -1774,7 +1788,7 @@ impl MemoryLayerManager {
                 }
             };
             if !matches {
-                return Err(ReactError::Other(format!(
+                return Err(stale_merge_plan_error(format!(
                     "memory key {key} changed before transition; retry from a fresh read"
                 )));
             }
@@ -1821,12 +1835,24 @@ impl MemoryLayerManager {
     }
 
     fn latest_key_generation(&self, key: &str) -> Result<Option<u64>> {
-        if let Some(committer) = &self.warm_committer {
-            let snapshot = committer.key_snapshot(key)?;
-            return match snapshot.witness.tip_operation_id {
+        let snapshot = self
+            .warm_committer
+            .as_ref()
+            .map(|committer| committer.key_snapshot(key))
+            .transpose()?;
+        self.journal_generation(key, snapshot.as_ref().map(|value| &value.witness))
+    }
+
+    fn journal_generation(
+        &self,
+        key: &str,
+        witness: Option<&super::memory_commit::MemoryKeyWitness>,
+    ) -> Result<Option<u64>> {
+        if let (Some(committer), Some(witness)) = (&self.warm_committer, witness) {
+            return match witness.tip_operation_id.as_deref() {
                 Some(id) => Ok(committer
                     .operations()
-                    .record(&id)?
+                    .record(id)?
                     .map(|record| record.sequence)),
                 None => Ok(None),
             };
@@ -1878,6 +1904,20 @@ impl MemoryLayerManager {
         let guard = self.operation_lock.try_lock().map_err(|_| {
             ReactError::Other("memory mutation in progress; read after settlement".into())
         })?;
+        self.ensure_settled_read()?;
+        Ok(guard)
+    }
+
+    /// Hold the existing mutation lock for a consistent host backup.
+    pub fn try_backup_guard(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.operation_lock.clone().try_lock_owned().map_err(|_| {
+            ReactError::Other("memory mutation in progress; retry backup after settlement".into())
+        })?;
+        self.ensure_settled_read()?;
+        Ok(guard)
+    }
+
+    fn ensure_settled_read(&self) -> Result<()> {
         let pending = match &self.warm_committer {
             Some(committer) => committer.has_pending()?,
             None => !self.operation_journal()?.pending_batches()?.is_empty(),
@@ -1887,7 +1927,7 @@ impl MemoryLayerManager {
                 "memory mutation pending; call reconcile_pending before reading".into(),
             ));
         }
-        Ok(guard)
+        Ok(())
     }
 
     /// Determine which layer a memory key currently resides in.
@@ -1941,6 +1981,404 @@ impl MemoryLayerManager {
 
     pub(crate) fn store(&self) -> &Arc<dyn Store> {
         self.typed_store.inner()
+    }
+
+    fn management_sort_key(key: &str) -> String {
+        // Match SQLite's JSON storage key within this single namespace.
+        serde_json::Value::String(key.to_owned()).to_string()
+    }
+
+    fn management_version(
+        &self,
+        key: &str,
+        witness: Option<&super::memory_commit::MemoryKeyWitness>,
+        hot: Option<&HotValue>,
+    ) -> Result<u64> {
+        let revision = match witness {
+            Some(witness) => witness.semantic_revision,
+            None => self.journal_generation(key, None)?.unwrap_or(0),
+        };
+        let Some(hot) = hot else {
+            return Ok(revision);
+        };
+        use sha2::{Digest, Sha256};
+        let mut hot = hot.clone();
+        hot.meta.recall_count = 0;
+        hot.meta.last_recalled_at = None;
+        let payload = serde_json::to_vec(&hot).map_err(|error| {
+            ReactError::Other(format!("failed to identify hot memory version: {error}"))
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"echo-hot-memory-management-v1\0");
+        hasher.update(revision.to_be_bytes());
+        hasher.update(payload);
+        let fingerprint = hasher.finalize();
+        let mut version = [0; 8];
+        version.copy_from_slice(&fingerprint[..8]);
+        Ok(u64::from_be_bytes(version))
+    }
+
+    fn hot_management_entry(&self, hot: HotValue) -> Result<ManagedMemoryEntry> {
+        let key = &hot.meta.key;
+        let generation = self.load_management_version(key, Some(&hot))?;
+        let entry = TypedMemoryEntry {
+            key: key.clone(),
+            content: hot.content,
+            meta: hot.meta.to_memory_meta(),
+            raw: StoreItem::new(
+                WARM_NAMESPACE
+                    .iter()
+                    .map(|part| (*part).to_owned())
+                    .collect(),
+                key.clone(),
+                serde_json::Value::Null,
+            ),
+        };
+        Ok(ManagedMemoryEntry { entry, generation })
+    }
+
+    fn load_management_version(&self, key: &str, hot: Option<&HotValue>) -> Result<u64> {
+        let snapshot = self
+            .warm_committer
+            .as_ref()
+            .map(|committer| committer.key_snapshot(key))
+            .transpose()?;
+        self.management_version(
+            key,
+            snapshot.as_ref().map(|snapshot| &snapshot.witness),
+            hot,
+        )
+    }
+
+    async fn management_entry_locked(
+        &self,
+        key: &str,
+    ) -> Result<Option<(MemoryLayer, ManagedMemoryEntry)>> {
+        if let Some(hot) = Self::hot_value(&self.parse_memory_file(), key) {
+            return Ok(Some((MemoryLayer::Hot, self.hot_management_entry(hot)?)));
+        }
+        #[cfg(feature = "sqlite")]
+        if self.warm_committer.is_some()
+            && let Some(store) = self
+                .store()
+                .as_any()
+                .and_then(|value| value.downcast_ref::<echo_state::memory::SqliteMemoryKv>())
+        {
+            return Ok(store.get_with_revision(WARM_NAMESPACE, key).await?.map(
+                |(item, generation)| {
+                    (
+                        MemoryLayer::Warm,
+                        ManagedMemoryEntry {
+                            entry: TypedMemoryEntry::from_store_item(item),
+                            generation,
+                        },
+                    )
+                },
+            ));
+        }
+        let Some(entry) = self.typed_store.get_typed(WARM_NAMESPACE, key).await? else {
+            return Ok(None);
+        };
+        let generation = self.load_management_version(key, None)?;
+        Ok(Some((
+            MemoryLayer::Warm,
+            ManagedMemoryEntry { entry, generation },
+        )))
+    }
+
+    /// Read one current hot or warm memory, including a Draft.
+    pub async fn management_entry(&self, key: &str) -> Result<Option<ManagedMemoryEntry>> {
+        let _serial = self.operation_lock.lock().await;
+        self.ensure_settled_read()?;
+        Ok(self
+            .management_entry_locked(key)
+            .await?
+            .map(|(_, entry)| entry))
+    }
+
+    /// List current typed memories using an exclusive key cursor.
+    pub async fn management_entries(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ManagedMemoryEntry>> {
+        let _serial = self.operation_lock.lock().await;
+        self.ensure_settled_read()?;
+        let cursor = after.map(Self::management_sort_key);
+        let hot = self.parse_memory_file();
+        let mut page = std::collections::BTreeMap::new();
+        for meta in &hot.entries {
+            let sort_key = Self::management_sort_key(&meta.key);
+            if cursor.as_ref().is_some_and(|cursor| sort_key <= *cursor) {
+                continue;
+            }
+            let entry = self.hot_management_entry(HotValue {
+                meta: meta.clone(),
+                content: extract_hot_value_content(&hot.body, meta),
+            })?;
+            page.insert(sort_key, entry);
+        }
+        #[cfg(feature = "sqlite")]
+        if self.warm_committer.is_some()
+            && let Some(store) = self
+                .store()
+                .as_any()
+                .and_then(|value| value.downcast_ref::<echo_state::memory::SqliteMemoryKv>())
+        {
+            for (item, generation) in store
+                .list_with_revisions_after(WARM_NAMESPACE, after, limit)
+                .await?
+            {
+                page.entry(Self::management_sort_key(&item.key))
+                    .or_insert_with(|| ManagedMemoryEntry {
+                        entry: TypedMemoryEntry::from_store_item(item),
+                        generation,
+                    });
+            }
+            return Ok(page.into_values().take(limit).collect());
+        }
+        for entry in self
+            .typed_store
+            .list_typed(WARM_NAMESPACE, &MemoryFilter::new())
+            .await?
+        {
+            let sort_key = Self::management_sort_key(&entry.key);
+            if cursor.as_ref().is_some_and(|cursor| sort_key <= *cursor) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = page.entry(sort_key) {
+                let generation = self.load_management_version(&entry.key, None)?;
+                slot.insert(ManagedMemoryEntry { entry, generation });
+            }
+        }
+        Ok(page.into_values().take(limit).collect())
+    }
+
+    /// Confirm the exact current Draft selected by a trusted host.
+    ///
+    /// The host must supply the same approval identity on retry.
+    pub async fn confirm_managed_memory(
+        &self,
+        key: &str,
+        expected_generation: u64,
+        approval: MemoryApproval,
+    ) -> Result<()> {
+        if !approval.is_valid() {
+            return Err(merge_plan_error(
+                "memory approval requires a trusted reviewer identity",
+            ));
+        }
+        let current = {
+            let _serial = self.operation_lock.lock().await;
+            self.reconcile_pending_locked().await?;
+            let Some((layer, current)) = self.management_entry_locked(key).await? else {
+                return Err(stale_merge_plan_error("memory no longer exists"));
+            };
+            if current
+                .entry
+                .meta
+                .provenance
+                .approval
+                .as_ref()
+                .is_some_and(|existing| {
+                    existing.approval_id == approval.approval_id
+                        && existing.reviewer == approval.reviewer
+                })
+                && current.entry.meta.status == MemoryStatus::Active
+            {
+                return Ok(());
+            }
+            if current.generation != expected_generation
+                || layer != MemoryLayer::Warm
+                || current.entry.meta.status != MemoryStatus::Draft
+            {
+                return Err(stale_merge_plan_error(
+                    "memory Draft changed before confirmation",
+                ));
+            }
+            current.entry
+        };
+        if !current.meta.has_required_evidence() {
+            // This host operation confirms the displayed text as the user's
+            // own preference. Keep the original proposal evidence and add
+            // the text the caller just accepted. Keep the resulting Mixed
+            // provenance distinct from directly authored user evidence.
+            let mut meta = current.meta.clone();
+            if !meta.provenance.is_well_formed()
+                || meta.provenance.approval.is_some()
+                || SecretScanner::new().scan(&current.content).has_secrets
+                || PromptInjectionDetector.detect(&current.content)
+            {
+                return Err(merge_plan_error(
+                    "the memory Draft cannot be adopted safely",
+                ));
+            }
+            let excerpt = current.content.chars().take(1000).collect::<String>();
+            meta.provenance
+                .evidence
+                .push(MemoryEvidence::new(MemoryEvidenceRole::User, excerpt));
+            meta.provenance.trust = MemoryTrust::Mixed;
+            if !meta.provenance.is_well_formed() || !evidence_is_safe(&meta.provenance) {
+                return Err(merge_plan_error(
+                    "the adopted memory Draft has invalid evidence",
+                ));
+            }
+            meta.status = MemoryStatus::Active;
+            meta.provenance.approval = Some(approval);
+            self.transition_at_generation(
+                key,
+                Some(Self::typed_value(&current.content, meta)?),
+                None,
+                Self::change_builder(
+                    key,
+                    ChangeType::Promote,
+                    Some("draft"),
+                    Some("active"),
+                    "explicit user adoption of the displayed Draft",
+                    "adopt_managed_preference",
+                ),
+                Some((MemoryLayer::Warm, &current)),
+                Some(TransitionVersion::Management(expected_generation)),
+            )
+            .await?;
+            return Ok(());
+        }
+        let proposal = MemoryActivationProposal {
+            key: current.key,
+            content: current.content,
+            meta: current.meta,
+            generation: self.latest_key_generation(key)?.ok_or_else(|| {
+                stale_merge_plan_error("memory Draft has no current journal generation")
+            })?,
+        };
+        self.activate_draft_at_version(
+            &proposal,
+            approval,
+            TransitionVersion::Management(expected_generation),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Revise a current entry using an exact host-approved user edit.
+    /// Editing a Draft leaves it a Draft until separately confirmed.
+    pub async fn revise_managed_memory(
+        &self,
+        key: &str,
+        expected_generation: u64,
+        content: &str,
+        approval: Option<MemoryApproval>,
+    ) -> Result<()> {
+        let (layer, current) = {
+            let _serial = self.operation_lock.lock().await;
+            self.reconcile_pending_locked().await?;
+            self.management_entry_locked(key)
+                .await?
+                .ok_or_else(|| stale_merge_plan_error("memory no longer exists"))?
+        };
+        if current.generation != expected_generation {
+            return Err(stale_merge_plan_error("memory changed before revision"));
+        }
+        let status = current.entry.meta.status;
+        if status != MemoryStatus::Draft && !approval.as_ref().is_some_and(MemoryApproval::is_valid)
+        {
+            return Err(merge_plan_error(
+                "revising active memory requires a trusted approval",
+            ));
+        }
+        let excerpt = content.chars().take(1000).collect::<String>();
+        let mut meta = current.entry.meta.clone();
+        meta.provenance = MemoryProvenance::draft(
+            MemoryTrust::User,
+            vec![MemoryEvidence::new(MemoryEvidenceRole::User, excerpt)],
+        );
+        let (safe, mut meta) = self.checked_write_value(content, meta)?;
+        if safe != content {
+            return Err(merge_plan_error(
+                "a revision containing secrets cannot be approved",
+            ));
+        }
+        meta.status = status;
+        meta.provenance.approval = approval.filter(|_| status != MemoryStatus::Draft);
+        meta.revision_count = meta
+            .revision_count
+            .checked_add(1)
+            .ok_or_else(|| merge_plan_error("memory revision count exhausted"))?;
+        meta.recall_count = 0;
+        meta.last_recalled_at = None;
+        let target = if layer == MemoryLayer::Hot && meta.is_hot_eligible() {
+            MemoryLayer::Hot
+        } else {
+            MemoryLayer::Warm
+        };
+        let (warm, hot) = if target == MemoryLayer::Hot {
+            let mut entry = current.entry.clone();
+            entry.meta = meta;
+            entry.content = safe;
+            (
+                None,
+                Some(HotValue {
+                    meta: Self::hot_meta(&entry),
+                    content: entry.content,
+                }),
+            )
+        } else {
+            (Some(Self::typed_value(&safe, meta)?), None)
+        };
+        self.transition_at_generation(
+            key,
+            warm,
+            hot,
+            Self::change_builder(
+                key,
+                ChangeType::Update,
+                Some(layer.as_str()),
+                Some(target.as_str()),
+                "user revision",
+                "revise_managed_memory",
+            ),
+            Some((layer, &current.entry)),
+            Some(TransitionVersion::Management(expected_generation)),
+        )
+        .await?;
+        if layer == MemoryLayer::Hot {
+            self.notify_memory_layer_change(key, layer.as_str(), target.as_str())
+                .await;
+            self.enforce_hot_budget().await?;
+        }
+        Ok(())
+    }
+
+    /// Forget the exact version selected by the host.
+    pub async fn delete_managed_memory(&self, key: &str, expected_generation: u64) -> Result<bool> {
+        let current = {
+            let _serial = self.operation_lock.lock().await;
+            self.reconcile_pending_locked().await?;
+            self.management_entry_locked(key).await?
+        };
+        let Some((layer, current)) = current else {
+            return Ok(false);
+        };
+        self.transition_at_generation(
+            key,
+            None,
+            None,
+            Self::change_builder(
+                key,
+                ChangeType::Delete,
+                Some(layer.as_str()),
+                None,
+                "user forget",
+                "delete_memory",
+            ),
+            Some((layer, &current.entry)),
+            Some(TransitionVersion::Management(expected_generation)),
+        )
+        .await?;
+        if layer == MemoryLayer::Hot {
+            self.notify_memory_layer_change(key, "hot", "deleted").await;
+        }
+        Ok(true)
     }
 
     /// Read one Draft as an exact activation proposal.
@@ -2079,6 +2517,20 @@ impl MemoryLayerManager {
         proposal: &MemoryActivationProposal,
         approval: MemoryApproval,
     ) -> Result<MemoryActivationOutcome> {
+        self.activate_draft_at_version(
+            proposal,
+            approval,
+            TransitionVersion::Activation(proposal.generation),
+        )
+        .await
+    }
+
+    async fn activate_draft_at_version(
+        &self,
+        proposal: &MemoryActivationProposal,
+        approval: MemoryApproval,
+        expected_version: TransitionVersion,
+    ) -> Result<MemoryActivationOutcome> {
         if !approval.is_valid() {
             return Err(ReactError::Config(Box::new(ConfigError::ConfigFileError(
                 "memory approval requires non-empty approval and reviewer identities".into(),
@@ -2144,7 +2596,7 @@ impl MemoryLayerManager {
                 "activate_draft",
             ),
             Some((MemoryLayer::Warm, &current)),
-            Some(proposal.generation),
+            Some(expected_version),
         )
         .await?;
         let _ = self.consider_promotion(&current.key).await?;
@@ -3562,6 +4014,222 @@ mod tests {
 
     fn approval(id: &str) -> MemoryApproval {
         MemoryApproval::new(id, "framework-test-reviewer", 1_750_000_000)
+    }
+
+    #[tokio::test]
+    async fn managed_memory_preserves_key_across_draft_edit_confirmation_and_forget() -> Result<()>
+    {
+        let manager = make_manager();
+        let guard = manager.try_backup_guard()?;
+        assert!(manager.try_backup_guard().is_err());
+        drop(guard);
+        let original = "Prefer Cargo for builds";
+        let updated = "Prefer Cargo for release builds";
+        let meta = user_draft_meta(original)
+            .with_confidence(0.96)
+            .with_stability(0.93);
+        manager.write_memory("cargo", original, meta).await?;
+        let draft = manager.management_entries(None, 1).await?.remove(0);
+        manager
+            .revise_managed_memory("cargo", draft.generation, updated, None)
+            .await?;
+        let edited = manager.management_entries(None, 1).await?.remove(0);
+        assert_eq!(edited.entry.key, draft.entry.key);
+        assert_eq!(edited.entry.content, updated);
+        assert_eq!(edited.entry.meta.status, MemoryStatus::Draft);
+        assert_ne!(edited.generation, draft.generation);
+        assert!(manager.search_layered("Cargo", 5).await?.is_empty());
+        let stale = manager
+            .confirm_managed_memory("cargo", draft.generation, approval("stale"))
+            .await
+            .expect_err("confirmation for the previous Draft should fail");
+        assert!(is_stale_memory_proposal_error(&stale));
+        manager
+            .confirm_managed_memory("cargo", edited.generation, approval("confirm"))
+            .await?;
+        manager
+            .confirm_managed_memory("cargo", edited.generation, approval("confirm"))
+            .await?;
+        let current = manager.management_entries(None, 1).await?.remove(0);
+        assert_eq!(current.entry.meta.status, MemoryStatus::Active);
+        assert!(manager.read_hot_content()?.contains(updated));
+        assert!(
+            manager
+                .revise_managed_memory("cargo", current.generation, original, None,)
+                .await
+                .is_err()
+        );
+        manager
+            .revise_managed_memory(
+                "cargo",
+                current.generation,
+                "Release builds run with Cargo",
+                Some(approval("revise")),
+            )
+            .await?;
+        let revised = manager.management_entries(None, 1).await?.remove(0);
+        assert_eq!(revised.entry.key, "cargo");
+        assert!(manager.read_hot_content()?.contains(&revised.entry.content));
+        assert!(!manager.read_hot_content()?.contains(updated));
+        let stale = manager
+            .delete_managed_memory("cargo", current.generation)
+            .await
+            .expect_err("forget must reject a stale revision");
+        assert!(is_stale_memory_proposal_error(&stale));
+        assert!(
+            manager
+                .delete_managed_memory("cargo", revised.generation)
+                .await?
+        );
+        assert!(manager.read_hot_content()?.is_empty());
+        assert!(manager.search_layered("Cargo", 5).await?.is_empty());
+        assert!(manager.management_entries(None, 1).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_memory_rejects_a_token_from_before_an_external_hot_edit() -> Result<()> {
+        let manager = make_manager();
+        let original = "Cargo keeps the release build reproducible";
+        write_approved_memory(
+            &manager,
+            "cargo",
+            original,
+            user_draft_meta(original)
+                .with_confidence(0.96)
+                .with_stability(0.93),
+        )
+        .await?;
+        let initial = manager.management_entries(None, 1).await?.remove(0);
+        let external = "Cargo builds the published release";
+        let mut file = manager.parse_memory_file();
+        file.body = file.body.replace(original, external);
+        manager.write_memory_file(&file)?;
+        let version = manager.management_entries(None, 1).await?.remove(0);
+        assert_eq!(version.entry.content, external);
+        assert_ne!(version.generation, initial.generation);
+
+        let rejected = manager
+            .revise_managed_memory(
+                "cargo",
+                initial.generation,
+                "Draft revision from the old page",
+                Some(approval("revise")),
+            )
+            .await
+            .expect_err("revision token must reflect the current hot file");
+        assert!(is_stale_memory_proposal_error(&rejected));
+        let rejected = manager
+            .delete_managed_memory("cargo", initial.generation)
+            .await
+            .expect_err("delete token must reflect the current hot file");
+        assert!(is_stale_memory_proposal_error(&rejected));
+        assert!(manager.read_hot_content()?.contains(external));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_memory_adopts_preference_from_real_remember_tool() -> Result<()> {
+        use crate::tools::builtin::memory::LayeredRememberTool;
+        use echo_core::tools::Tool;
+
+        let manager = Arc::new(make_manager());
+        let content = "I prefer that you use Cargo for release builds";
+        let result = LayeredRememberTool::new(manager.clone())
+            .execute([("content".to_owned(), serde_json::json!(content))].into())
+            .await?;
+        assert!(result.success);
+        let draft = manager.management_entries(None, 1).await?.remove(0);
+        assert_eq!(draft.entry.meta.memory_type, MemoryType::UserPreference);
+        assert_eq!(draft.entry.meta.status, MemoryStatus::Draft);
+        assert_eq!(draft.entry.meta.provenance.trust, MemoryTrust::Assistant);
+        let original = draft.entry.meta.provenance.evidence.clone();
+        let key = &draft.entry.key;
+        let confirmation = approval("adopt-displayed-preference");
+        manager
+            .confirm_managed_memory(key, draft.generation, confirmation.clone())
+            .await?;
+        manager
+            .confirm_managed_memory(key, draft.generation, confirmation.clone())
+            .await?;
+        let current = manager.management_entries(None, 1).await?.remove(0);
+        assert_eq!(current.entry.key, *key);
+        assert_eq!(current.entry.content, content);
+        assert_eq!(current.entry.meta.status, MemoryStatus::Active);
+        let provenance = current.entry.meta.provenance;
+        assert_eq!(provenance.trust, MemoryTrust::Mixed);
+        assert_eq!(provenance.approval, Some(confirmation));
+        assert_eq!(
+            provenance.evidence,
+            [
+                original[0].clone(),
+                MemoryEvidence::new(MemoryEvidenceRole::User, content),
+            ]
+        );
+        assert_eq!(manager.recall_for_context("Cargo", 1).await?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn managed_memory_page_and_revisions_follow_current_sqlite_values() -> Result<()> {
+        let directory = tempfile::tempdir().map_err(ReactError::from)?;
+        let database = crate::sqlite::SqliteDatabase::open_in_memory_core(
+            crate::sqlite::DatabaseKind::User,
+            "managed-memory",
+            None,
+        )?;
+        let manager = MemoryLayerManager::try_new_with_warm_committer(
+            directory.path().to_owned(),
+            Arc::new(crate::evolution::SqliteMemoryMutationCommitter::new(
+                database, "managed",
+            )?),
+        )?;
+        for key in ["b", "a", "c"] {
+            manager
+                .write_memory(key, "approved source", user_draft_meta("approved source"))
+                .await?;
+        }
+        let first = manager.management_entries(None, 2).await?;
+        assert_eq!(
+            first
+                .iter()
+                .map(|entry| entry.entry.key.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let rest = manager.management_entries(Some("b"), 2).await?;
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].entry.key, "c");
+
+        // The rule owner can write directly to the Store. This still changes
+        // the observed revision even though it clears the linked journal tip.
+        let store = TypedMemoryStore::new(manager.memory_store());
+        store
+            .put_typed(
+                WARM_NAMESPACE,
+                "a",
+                "changed directly",
+                first[0].entry.meta.clone(),
+            )
+            .await?;
+        let current = manager
+            .management_entry("a")
+            .await?
+            .expect("current memory");
+        assert_ne!(current.generation, first[0].generation);
+        assert_eq!(current.entry.content, "changed directly");
+        let stale = manager
+            .delete_managed_memory("a", first[0].generation)
+            .await
+            .expect_err("forget must reject a direct Store write after the list read");
+        assert!(is_stale_memory_proposal_error(&stale));
+        assert!(
+            manager
+                .delete_managed_memory("a", current.generation)
+                .await?
+        );
+        Ok(())
     }
 
     #[tokio::test]

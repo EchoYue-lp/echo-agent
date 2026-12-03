@@ -2286,6 +2286,82 @@ impl SqliteMemoryKv {
         })
     }
 
+    /// Read a bounded page of current values and their semantic revisions.
+    /// The cursor is exclusive and ordered by the persisted JSON key encoding.
+    pub async fn list_with_revisions_after(
+        &self,
+        namespace: &[&str],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(StoreItem, u64)>> {
+        let namespace_text = namespace_key(namespace);
+        let lower = match after {
+            Some(key) => memory_kv_storage_key(namespace, key)?,
+            None => memory_kv_namespace_prefix(namespace),
+        };
+        // ',' ends the namespace prefix and '-' is its next ASCII byte.
+        let upper = format!("[{namespace_text}-");
+        let scope_id = self.scope_id.clone();
+        let limit = i64::try_from(limit).map_err(|_| {
+            MemoryError::SerializationError("memory KV page limit is too large".into())
+        })?;
+        self.run_read(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT key, value_content_id FROM echo_agent_memory_kv
+                     WHERE scope_id = ?1 AND key > ?2 AND key < ?3
+                     ORDER BY key LIMIT ?4",
+                )
+                .map_err(|error| memory_kv_sql_error("prepare memory KV page", error))?;
+            let mut rows = statement
+                .query(params![scope_id, lower, upper, limit])
+                .map_err(|error| memory_kv_sql_error("query memory KV page", error))?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| memory_kv_sql_error("read memory KV page row", error))?
+            {
+                let storage_key: String = row
+                    .get(0)
+                    .map_err(|error| memory_kv_sql_error("read memory KV page key", error))?;
+                let content_id: String = row.get(1).map_err(|error| {
+                    memory_kv_sql_error("read memory KV page content ID", error)
+                })?;
+                let witness = Self::read_key_witness(connection, &scope_id, &storage_key)?;
+                let (namespace, key) = memory_kv_parse_storage_key(&storage_key)?;
+                let item = Self::read_entry(connection, &content_id)?;
+                entries.push((
+                    item.to_store_item(&namespace, &key, None),
+                    witness.semantic_revision,
+                ));
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
+    /// Read one value and its semantic revision from the same snapshot.
+    pub async fn get_with_revision(
+        &self,
+        namespace: &[&str],
+        key: &str,
+    ) -> Result<Option<(StoreItem, u64)>> {
+        let scope_id = self.scope_id.clone();
+        let storage_key = memory_kv_storage_key(namespace, key)?;
+        let namespace = namespace
+            .iter()
+            .map(|part| part.to_string())
+            .collect::<Vec<_>>();
+        let key = key.to_owned();
+        self.run_read(move |connection| {
+            let current = Self::read_existing(connection, &scope_id, &storage_key)?
+                .map(|(_, entry)| entry.to_store_item(&namespace, &key, None));
+            let revision = Self::read_key_witness(connection, &scope_id, &storage_key)?;
+            Ok(current.map(|item| (item, revision.semantic_revision)))
+        })
+        .await
+    }
+
     fn key_snapshot_on(
         &self,
         connection: &Connection,

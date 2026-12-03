@@ -190,49 +190,34 @@ impl SqliteConversationStore {
             });
         }
 
-        let (ordinal_count, first_ordinal, last_ordinal) = tx
-            .query_row(
-                "SELECT COUNT(*), MIN(ordinal), MAX(ordinal)
-                 FROM echo_agent_transcript_projection_ordinal
-                 WHERE conversation_id = ?1 AND generation_id = ?2",
-                params![batch.conversation_id, batch.generation_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                    ))
-                },
+        // The last persisted row is the frontier for this generation. Its
+        // primary key supports a reverse seek and the append transaction owns
+        // both this check and all new ordinal rows.
+        let last_ordinal: Option<i64> = tx
+            .prepare_cached(
+                "SELECT ordinal FROM echo_agent_transcript_projection_ordinal
+                 WHERE conversation_id = ?1 AND generation_id = ?2
+                 ORDER BY ordinal DESC LIMIT 1",
             )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![batch.conversation_id, batch.generation_id], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+            })
             .map_err(|error| {
-                memory_io_error("failed to query transcript projection frontier", error)
+                memory_io_error("failed to seek transcript projection frontier", error)
             })?;
-        let generation_frontier = u64::try_from(ordinal_count).map_err(|_| {
-            MemoryError::SerializationError(
-                "transcript projection ordinal count is negative".to_string(),
-            )
-        })?;
-        if ordinal_count == 0 {
-            if first_ordinal.is_some() || last_ordinal.is_some() {
-                return Err(MemoryError::SerializationError(
-                    "empty transcript projection generation has ordinal bounds".to_string(),
-                )
-                .into());
-            }
-        } else {
-            let expected_last = ordinal_count.checked_sub(1).ok_or_else(|| {
-                MemoryError::SerializationError(
-                    "transcript projection ordinal frontier underflow".to_string(),
-                )
-            })?;
-            if first_ordinal != Some(0) || last_ordinal != Some(expected_last) {
-                return Err(MemoryError::SerializationError(format!(
-                    "transcript projection generation is not contiguous: {}",
-                    batch.generation_id
-                ))
-                .into());
-            }
-        }
+        let generation_frontier = match last_ordinal {
+            None => 0,
+            Some(last) => u64::try_from(last)
+                .ok()
+                .and_then(|ordinal| ordinal.checked_add(1))
+                .ok_or_else(|| {
+                    MemoryError::SerializationError("invalid transcript projection frontier".into())
+                })?,
+        };
         let batch_first_ordinal =
             batch
                 .items
@@ -256,44 +241,25 @@ impl SqliteConversationStore {
             });
         }
 
-        let mut new_items = Vec::new();
-        for item in &batch.items {
-            let ordinal = Self::sqlite_u64(item.ordinal, "ordinal")?;
-            let existing = tx.query_row(
-                "SELECT digest FROM echo_agent_transcript_projection_ordinal
-                 WHERE conversation_id = ?1 AND generation_id = ?2 AND ordinal = ?3",
-                params![batch.conversation_id, batch.generation_id, ordinal],
-                |row| row.get::<_, String>(0),
-            );
-            match existing {
-                Ok(digest) if digest != item.digest => {
-                    return Ok(TranscriptProjectionApplyReceipt {
-                        operation_id: batch.operation_id,
-                        payload_digest: batch.payload_digest,
-                        authority: state.authority(&batch.conversation_id),
-                        status: TranscriptProjectionApplyStatus::Conflict {
-                            current_epoch: state.epoch,
-                            current_revision: state.revision,
-                            kind: TranscriptProjectionConflictKind::OrdinalDigest,
-                        },
-                    });
-                }
-                Ok(_) => {}
-                Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    new_items.push(item.clone());
-                }
-                Err(error) => {
-                    return Err(memory_io_error(
-                        "failed to query transcript projection ordinal",
-                        error,
-                    )
-                    .into());
-                }
-            }
-        }
-
-        for item in &new_items {
-            let message_id = insert_message(tx, &item.message)?;
+        let canonical_tail = tx
+            .query_row(
+                "SELECT canonical_ordinal FROM echo_agent_message WHERE conversation_id=?1
+                 ORDER BY canonical_ordinal DESC LIMIT 1",
+                [&batch.conversation_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|error| memory_io_error("failed to seek canonical transcript tail", error))?
+            .unwrap_or(-1);
+        for (offset, item) in batch.items.iter().enumerate() {
+            let offset = Self::sqlite_u64(offset as u64, "canonical batch offset")?;
+            let canonical_ordinal = canonical_tail
+                .checked_add(offset)
+                .and_then(|last| last.checked_add(1))
+                .ok_or_else(|| {
+                    MemoryError::SerializationError("canonical position exhausted".to_string())
+                })?;
+            let message_id = insert_message(tx, &item.message, canonical_ordinal)?;
             tx.execute(
                 "INSERT INTO echo_agent_transcript_projection_ordinal
                  (conversation_id, generation_id, ordinal, digest, epoch, message_id)
@@ -521,16 +487,197 @@ impl SqliteConversationStore {
             params![conversation_id],
         )
         .map_err(|e| memory_io_error("failed to clear transcript", e))?;
-        for message in messages {
+        for (ordinal, message) in messages.iter().enumerate() {
             let mut rebound = message.clone();
             rebound.conversation_id = conversation_id.to_string();
-            insert_message(tx, &rebound)?;
+            let ordinal = i64::try_from(ordinal).map_err(|_| {
+                MemoryError::SerializationError("canonical position exhausted".to_string())
+            })?;
+            insert_message(tx, &rebound, ordinal)?;
         }
         Ok(())
     }
 }
 
 // ── Trait implementation ───────────────────────────────────────────────────
+
+impl SqliteConversationStore {
+    fn list_conversations_with_count<'a>(
+        &'a self,
+        filter: ConversationFilter,
+        include_count: bool,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
+        Box::pin(async move {
+            self.read_db(move |conn| {
+            let count = if include_count {
+                "(SELECT COUNT(*) FROM echo_agent_message m WHERE m.conversation_id = c.conversation_id)"
+            } else {
+                "0"
+            };
+            let mut sql = format!(
+                "SELECT c.id, c.conversation_id, c.user_id, c.title, c.created_at, c.updated_at,
+                        {count} AS msg_count
+                 FROM echo_agent_conversation c
+                 LEFT JOIN echo_agent_conversation_projection p ON p.conversation_id = c.conversation_id
+                 WHERE (p.lifecycle IS NULL OR p.lifecycle = 'live')",
+            );
+            let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+            let mut param_idx = 1;
+
+            if let Some(user_id) = filter.user_id {
+                sql.push_str(&format!(" AND c.user_id = ?{param_idx}"));
+                param_values.push(Box::new(user_id));
+                param_idx += 1;
+            }
+            if let Some(agent_type) = filter.agent_type {
+                sql.push_str(&format!(" AND c.agent_type = ?{param_idx}"));
+                param_values.push(Box::new(agent_type));
+                param_idx += 1;
+            }
+
+            sql.push_str(" ORDER BY c.updated_at DESC");
+
+            if let Some(limit) = filter.limit {
+                sql.push_str(&format!(" LIMIT ?{param_idx}"));
+                param_values.push(Box::new(i64::try_from(limit).map_err(|_| {
+                    echo_core::error::MemoryError::SerializationError(
+                        "conversation limit exceeds SQLite range".to_string(),
+                    )
+                })?));
+                param_idx += 1;
+            }
+            if let Some(offset) = filter.offset {
+                sql.push_str(&format!(" OFFSET ?{param_idx}"));
+                param_values.push(Box::new(i64::try_from(offset).map_err(|_| {
+                    echo_core::error::MemoryError::SerializationError(
+                        "conversation offset exceeds SQLite range".to_string(),
+                    )
+                })?));
+            }
+
+            let params_refs: Vec<&dyn rusqlite::types::ToSql> =
+                param_values.iter().map(|p| p.as_ref()).collect();
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| memory_io_error("failed to prepare query", e))?;
+
+            let rows = stmt
+                .query_map(params_refs.as_slice(), |row| {
+                    Ok(ConversationMeta {
+                        id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        user_id: row.get(2)?,
+                        title: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                        message_count: usize::try_from(row.get::<_, i64>(6)?)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(6, i64::MIN))?,
+                    })
+                })
+                .map_err(|e| memory_io_error("failed to query conversation list", e))?;
+
+            let mut result = Vec::new();
+            for row in rows {
+                let meta = row.map_err(|e| memory_io_error("failed to read row", e))?;
+                result.push(meta);
+            }
+            Ok(result)
+            }).await
+        })
+    }
+}
+
+impl SqliteConversationStore {
+    fn search_conversations_with_count<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+        include_count: bool,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
+        Box::pin(async move {
+            let pattern = format!("%{}%", query);
+            // Validate the public limit just as the SQL-backed path does. Apply
+            // it after Parts matching so unmatched candidates cannot truncate
+            // later true matches or a requested result prefix.
+            i64::try_from(limit).map_err(|_| {
+                MemoryError::SerializationError(
+                    "conversation search limit exceeds SQLite range".to_string(),
+                )
+            })?;
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            self.read_db(move |conn| {
+                let count = if include_count {
+                    "(SELECT COUNT(*) FROM echo_agent_message WHERE conversation_id = c.conversation_id)"
+                } else {
+                    "0"
+                };
+                let sql = format!(
+                    "SELECT c.id, c.conversation_id, c.user_id, c.title, c.created_at, c.updated_at,
+                       {count} AS msg_count,
+                       (COALESCE(c.title LIKE ?1, 0) OR EXISTS (
+                         SELECT 1 FROM echo_agent_message m
+                         JOIN echo_agent_content_blob text_value ON text_value.content_id = m.content_id
+                         WHERE m.conversation_id = c.conversation_id AND text_value.codec = ?2
+                           AND CAST(text_value.payload AS TEXT) LIKE ?1
+                       )) AS direct_match,
+                       EXISTS (
+                         SELECT 1 FROM echo_agent_message m
+                         JOIN echo_agent_message_version v ON v.version_id = m.native_version_id AND v.content_id = m.content_id
+                         JOIN echo_agent_content_blob parts ON parts.content_id = m.content_id
+                         WHERE m.conversation_id = c.conversation_id AND parts.codec = ?3
+                       ) AS has_parts
+                     FROM echo_agent_conversation c
+                     LEFT JOIN echo_agent_conversation_projection p ON p.conversation_id = c.conversation_id
+                     WHERE (p.lifecycle IS NULL OR p.lifecycle = 'live') AND (direct_match OR has_parts)
+                     ORDER BY c.updated_at DESC",
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|error| memory_io_error("prepare current conversation search", error))?;
+                let rows = stmt.query_map(
+                    params![pattern, crate::sqlite::CODEC_TEXT, crate::sqlite::CODEC_MESSAGE_CONTENT],
+                    |row| Ok((ConversationMeta {
+                        id: row.get(0)?, conversation_id: row.get(1)?, user_id: row.get(2)?, title: row.get(3)?,
+                        created_at: row.get(4)?, updated_at: row.get(5)?,
+                        message_count: usize::try_from(row.get::<_, i64>(6)?)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(6, i64::MIN))?,
+                    }, row.get::<_, bool>(7)?)),
+                ).map_err(|error| memory_io_error("read current conversation search candidates", error))?;
+                let mut parts = conn.prepare(
+                    "SELECT m.content_id FROM echo_agent_message m
+                     JOIN echo_agent_message_version v ON v.version_id = m.native_version_id AND v.content_id = m.content_id
+                     JOIN echo_agent_content_blob body ON body.content_id = m.content_id
+                     WHERE m.conversation_id = ?1 AND body.codec = ?2 ORDER BY m.canonical_ordinal",
+                ).map_err(|error| memory_io_error("prepare original Parts search text", error))?;
+                let mut result = Vec::new();
+                for row in rows {
+                    let (conversation, direct_match) = row.map_err(|error| memory_io_error("decode conversation search candidate", error))?;
+                    let mut matches = direct_match;
+                    if !matches {
+                        let ids = parts.query_map(
+                            params![conversation.conversation_id, crate::sqlite::CODEC_MESSAGE_CONTENT],
+                            |row| row.get::<_, String>(0),
+                        ).map_err(|error| memory_io_error("read original Parts search references", error))?;
+                        for id in ids {
+                            let id = id.map_err(|error| memory_io_error("decode original Parts search reference", error))?;
+                            if let Some(text) = crate::sqlite::transcript::message_parts_search_text(conn, &id)? {
+                                matches = conn.query_row("SELECT ?1 LIKE ?2", params![text, pattern], |row| row.get::<_, bool>(0))
+                                    .map_err(|error| memory_io_error("match concatenated original Parts text", error))?;
+                                if matches { break; }
+                            }
+                        }
+                    }
+                    if matches {
+                        result.push(conversation);
+                        if result.len() == limit { break; }
+                    }
+                }
+                Ok(result)
+            }).await
+        })
+    }
+}
 
 impl ConversationStore for SqliteConversationStore {
     fn transaction_participant(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
@@ -806,79 +953,14 @@ impl ConversationStore for SqliteConversationStore {
         &'a self,
         filter: ConversationFilter,
     ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
-        Box::pin(async move {
-            self.read_db(move |conn| {
-            let mut sql = String::from(
-                "SELECT c.id, c.conversation_id, c.user_id, c.title, c.created_at, c.updated_at,
-                        (SELECT COUNT(*) FROM echo_agent_message m WHERE m.conversation_id = c.conversation_id) AS msg_count
-                 FROM echo_agent_conversation c
-                 LEFT JOIN echo_agent_conversation_projection p ON p.conversation_id = c.conversation_id
-                 WHERE (p.lifecycle IS NULL OR p.lifecycle = 'live')",
-            );
-            let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-            let mut param_idx = 1;
+        self.list_conversations_with_count(filter, true)
+    }
 
-            if let Some(user_id) = filter.user_id {
-                sql.push_str(&format!(" AND c.user_id = ?{param_idx}"));
-                param_values.push(Box::new(user_id));
-                param_idx += 1;
-            }
-            if let Some(agent_type) = filter.agent_type {
-                sql.push_str(&format!(" AND c.agent_type = ?{param_idx}"));
-                param_values.push(Box::new(agent_type));
-                param_idx += 1;
-            }
-
-            sql.push_str(" ORDER BY c.updated_at DESC");
-
-            if let Some(limit) = filter.limit {
-                sql.push_str(&format!(" LIMIT ?{param_idx}"));
-                param_values.push(Box::new(i64::try_from(limit).map_err(|_| {
-                    echo_core::error::MemoryError::SerializationError(
-                        "conversation limit exceeds SQLite range".to_string(),
-                    )
-                })?));
-                param_idx += 1;
-            }
-            if let Some(offset) = filter.offset {
-                sql.push_str(&format!(" OFFSET ?{param_idx}"));
-                param_values.push(Box::new(i64::try_from(offset).map_err(|_| {
-                    echo_core::error::MemoryError::SerializationError(
-                        "conversation offset exceeds SQLite range".to_string(),
-                    )
-                })?));
-            }
-
-            let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-                param_values.iter().map(|p| p.as_ref()).collect();
-
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| memory_io_error("failed to prepare query", e))?;
-
-            let rows = stmt
-                .query_map(params_refs.as_slice(), |row| {
-                    Ok(ConversationMeta {
-                        id: row.get(0)?,
-                        conversation_id: row.get(1)?,
-                        user_id: row.get(2)?,
-                        title: row.get(3)?,
-                        created_at: row.get(4)?,
-                        updated_at: row.get(5)?,
-                        message_count: usize::try_from(row.get::<_, i64>(6)?)
-                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(6, i64::MIN))?,
-                    })
-                })
-                .map_err(|e| memory_io_error("failed to query conversation list", e))?;
-
-            let mut result = Vec::new();
-            for row in rows {
-                let meta = row.map_err(|e| memory_io_error("failed to read row", e))?;
-                result.push(meta);
-            }
-            Ok(result)
-            }).await
-        })
+    fn list_conversation_summaries<'a>(
+        &'a self,
+        filter: ConversationFilter,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
+        self.list_conversations_with_count(filter, false)
     }
 
     fn update_conversation<'a>(
@@ -1820,81 +1902,15 @@ impl ConversationStore for SqliteConversationStore {
         query: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
-        Box::pin(async move {
-            let pattern = format!("%{}%", query);
-            // Validate the public limit just as the SQL-backed path does. Apply
-            // it after Parts matching so unmatched candidates cannot truncate
-            // later true matches or a requested result prefix.
-            i64::try_from(limit).map_err(|_| {
-                MemoryError::SerializationError(
-                    "conversation search limit exceeds SQLite range".to_string(),
-                )
-            })?;
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
-            self.read_db(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT c.id, c.conversation_id, c.user_id, c.title, c.created_at, c.updated_at,
-                       (SELECT COUNT(*) FROM echo_agent_message WHERE conversation_id = c.conversation_id) AS msg_count,
-                       (COALESCE(c.title LIKE ?1, 0) OR EXISTS (
-                         SELECT 1 FROM echo_agent_message m
-                         JOIN echo_agent_content_blob text_value ON text_value.content_id = m.content_id
-                         WHERE m.conversation_id = c.conversation_id AND text_value.codec = ?2
-                           AND CAST(text_value.payload AS TEXT) LIKE ?1
-                       )) AS direct_match,
-                       EXISTS (
-                         SELECT 1 FROM echo_agent_message m
-                         JOIN echo_agent_message_version v ON v.version_id = m.native_version_id AND v.content_id = m.content_id
-                         JOIN echo_agent_content_blob parts ON parts.content_id = m.content_id
-                         WHERE m.conversation_id = c.conversation_id AND parts.codec = ?3
-                       ) AS has_parts
-                     FROM echo_agent_conversation c
-                     LEFT JOIN echo_agent_conversation_projection p ON p.conversation_id = c.conversation_id
-                     WHERE (p.lifecycle IS NULL OR p.lifecycle = 'live') AND (direct_match OR has_parts)
-                     ORDER BY c.updated_at DESC",
-                ).map_err(|error| memory_io_error("prepare current conversation search", error))?;
-                let rows = stmt.query_map(
-                    params![pattern, crate::sqlite::CODEC_TEXT, crate::sqlite::CODEC_MESSAGE_CONTENT],
-                    |row| Ok((ConversationMeta {
-                        id: row.get(0)?, conversation_id: row.get(1)?, user_id: row.get(2)?, title: row.get(3)?,
-                        created_at: row.get(4)?, updated_at: row.get(5)?,
-                        message_count: usize::try_from(row.get::<_, i64>(6)?)
-                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(6, i64::MIN))?,
-                    }, row.get::<_, bool>(7)?)),
-                ).map_err(|error| memory_io_error("read current conversation search candidates", error))?;
-                let mut parts = conn.prepare(
-                    "SELECT m.content_id FROM echo_agent_message m
-                     JOIN echo_agent_message_version v ON v.version_id = m.native_version_id AND v.content_id = m.content_id
-                     JOIN echo_agent_content_blob body ON body.content_id = m.content_id
-                     WHERE m.conversation_id = ?1 AND body.codec = ?2 ORDER BY m.canonical_ordinal",
-                ).map_err(|error| memory_io_error("prepare original Parts search text", error))?;
-                let mut result = Vec::new();
-                for row in rows {
-                    let (conversation, direct_match) = row.map_err(|error| memory_io_error("decode conversation search candidate", error))?;
-                    let mut matches = direct_match;
-                    if !matches {
-                        let ids = parts.query_map(
-                            params![conversation.conversation_id, crate::sqlite::CODEC_MESSAGE_CONTENT],
-                            |row| row.get::<_, String>(0),
-                        ).map_err(|error| memory_io_error("read original Parts search references", error))?;
-                        for id in ids {
-                            let id = id.map_err(|error| memory_io_error("decode original Parts search reference", error))?;
-                            if let Some(text) = crate::sqlite::transcript::message_parts_search_text(conn, &id)? {
-                                matches = conn.query_row("SELECT ?1 LIKE ?2", params![text, pattern], |row| row.get::<_, bool>(0))
-                                    .map_err(|error| memory_io_error("match concatenated original Parts text", error))?;
-                                if matches { break; }
-                            }
-                        }
-                    }
-                    if matches {
-                        result.push(conversation);
-                        if result.len() == limit { break; }
-                    }
-                }
-                Ok(result)
-            }).await
-        })
+        self.search_conversations_with_count(query, limit, true)
+    }
+
+    fn search_conversation_summaries<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
+        self.search_conversations_with_count(query, limit, false)
     }
 
     fn ensure_conversation<'a>(

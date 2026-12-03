@@ -191,6 +191,25 @@ impl SqliteBackupReceipt {
             )
             .into());
         }
+        if database_kind == DatabaseKind::Workspace {
+            let ordinal_gap = connection
+                .prepare(
+                    "SELECT 1 FROM echo_agent_transcript_projection_ordinal
+                     GROUP BY conversation_id, generation_id
+                     HAVING MIN(ordinal) != 0 OR MAX(ordinal) != COUNT(*) - 1
+                     LIMIT 1",
+                )
+                .and_then(|mut statement| statement.exists([]))
+                .map_err(|error| {
+                    memory_io_error("verify backup transcript projection ordinals", error)
+                })?;
+            if ordinal_gap {
+                return Err(MemoryError::SerializationError(
+                    "backup transcript projection ordinals are not contiguous".into(),
+                )
+                .into());
+            }
+        }
         verify_content_hashes(&connection)?;
         let bytes = matching_existing_regular_len(path, &guard)
             .map_err(|error| memory_io_error("verify validated backup identity", error))?;
@@ -485,7 +504,11 @@ mod tests {
         let source =
             SqliteDatabase::open_user_core(root.path().join("source.sqlite"), "backup-test")?;
         source.transaction_blocking(None, |transaction| {
-            super::super::put_text(transaction, "body with valid global digest").map(|_| ())
+            super::super::put_text(
+                transaction,
+                &"a".repeat(super::super::CONTENT_HASH_WINDOW_BYTES + 1),
+            )
+            .map(|_| ())
         })?;
         let path = root.path().join("bad-window.sqlite");
         source.backup_to(&path)?;

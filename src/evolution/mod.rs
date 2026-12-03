@@ -66,11 +66,11 @@ pub use draft::{DraftResult, SkillDraftGenerator, SkillDraftPreview};
 pub use dreaming::{Dreaming, DreamingAction, DreamingConfig, DreamingDecision, DreamingReport};
 pub use health::{HealthBreakdown, HealthStatus, SkillHealthMonitor, SkillHealthReport};
 pub use layer::{
-    EvolutionObserver, HotEntryMeta, LayerChangeResult, MemoryActivationOutcome,
-    MemoryActivationProposal, MemoryActivationReceipt, MemoryFile, MemoryLayer, MemoryLayerManager,
-    MemoryRollbackConflict, MemoryRollbackHistoryUnavailable, MemoryRollbackOutcome,
-    MemoryRollbackPreview, MemoryRollbackPreviewOutcome, MemoryRollbackReceipt,
-    MemoryRollbackTarget, is_stale_memory_proposal_error,
+    EvolutionObserver, HotEntryMeta, LayerChangeResult, ManagedMemoryEntry,
+    MemoryActivationOutcome, MemoryActivationProposal, MemoryActivationReceipt, MemoryFile,
+    MemoryLayer, MemoryLayerManager, MemoryRollbackConflict, MemoryRollbackHistoryUnavailable,
+    MemoryRollbackOutcome, MemoryRollbackPreview, MemoryRollbackPreviewOutcome,
+    MemoryRollbackReceipt, MemoryRollbackTarget, is_stale_memory_proposal_error,
 };
 #[cfg(feature = "sqlite")]
 pub use memory_commit::SqliteMemoryMutationCommitter;

@@ -198,6 +198,7 @@ struct Header {
     result: Option<String>,
     native: Option<String>,
     envelope: Option<String>,
+    display_content: Option<String>,
 }
 fn invalid(message: impl Into<String>) -> echo_core::error::ReactError {
     MemoryError::SerializationError(message.into()).into()
@@ -310,9 +311,10 @@ fn header(row: &rusqlite::Row<'_>) -> rusqlite::Result<Header> {
         result: row.get(7)?,
         native: row.get(8)?,
         envelope: row.get(9)?,
+        display_content: row.get(10)?,
     })
 }
-const HEADER: &str = "id,canonical_ordinal,role,created_at,content_id,attachments_content_id,tool_calls_content_id,tool_result_content_id,native_version_id,native_envelope_content_id";
+const HEADER: &str = "id,canonical_ordinal,role,created_at,content_id,attachments_content_id,tool_calls_content_id,tool_result_content_id,native_version_id,native_envelope_content_id,display_content_id";
 fn blob_header(connection: &Connection, id: &str) -> Result<(String, u64, String)> {
     let (codec, length, sha): (String, i64, Vec<u8>) = connection
         .query_row(
@@ -364,6 +366,7 @@ fn physical_reference(
 fn content_owner(connection: &Connection, row: &Header, field: &str) -> Result<Option<String>> {
     match field {
         "content" => return Ok(row.content.clone()),
+        "display_content" => return Ok(row.display_content.clone()),
         "tool_calls_json" => return Ok(row.calls.clone()),
         "tool_result_json" => return Ok(row.result.clone()),
         "attachments_json" if row.native.is_none() => return Ok(row.attachments.clone()),
@@ -761,21 +764,20 @@ fn page_item(
     snapshot: &str,
     row: &Header,
     inline: usize,
+    dialogue: bool,
 ) -> Result<HistoryPageItem> {
-    let (content, content_ref) = text_field(
-        connection,
-        snapshot,
-        row,
-        "content",
-        row.content.as_ref(),
-        inline,
-    )?;
+    let (content_field, content_id) = match row.display_content.as_ref().filter(|_| dialogue) {
+        Some(id) => ("display_content", Some(id)),
+        None => ("content", row.content.as_ref()),
+    };
+    let (content, content_ref) =
+        text_field(connection, snapshot, row, content_field, content_id, inline)?;
     let (calls, calls_ref) = text_field(
         connection,
         snapshot,
         row,
         "tool_calls_json",
-        row.calls.as_ref(),
+        row.calls.as_ref().filter(|_| !dialogue),
         inline,
     )?;
     let (result, result_ref) = text_field(
@@ -783,7 +785,7 @@ fn page_item(
         snapshot,
         row,
         "tool_result_json",
-        row.result.as_ref(),
+        row.result.as_ref().filter(|_| !dialogue),
         inline,
     )?;
     let mut deferred = BTreeMap::new();
@@ -823,12 +825,13 @@ fn page_item(
             snapshot,
             row,
             "provider_response_coordinates",
-            response_coordinates,
+            response_coordinates.filter(|_| !dialogue),
             crate::sqlite::CODEC_JSON,
             2048,
         )?;
         info.metadata_extensions = Some(metadata::extensions_root(connection, snapshot, row)?);
         info.tool_calls = tool_count
+            .filter(|_| !dialogue)
             .map(|count| -> Result<_> {
                 Ok(StoreHistoryToolCallManifest {
                     count: u64::try_from(count)
@@ -838,8 +841,10 @@ fn page_item(
                 })
             })
             .transpose()?;
-        info.raw_blocks = view_count(connection, version, "raw", raw)?;
-        info.approved_blocks = view_count(connection, version, "approved", approved)?;
+        if !dialogue {
+            info.raw_blocks = view_count(connection, version, "raw", raw)?;
+            info.approved_blocks = view_count(connection, version, "approved", approved)?;
+        }
         info.execution_status = json_field(
             connection,
             snapshot,
@@ -854,7 +859,7 @@ fn page_item(
             snapshot,
             row,
             "provider_response",
-            response,
+            response.filter(|_| !dialogue),
             crate::sqlite::CODEC_JSON,
             2048,
         )?;
@@ -885,7 +890,13 @@ fn page_item(
                 inline.min(4096),
             )?,
         });
-        if let Some(metadata) = small_native_metadata(connection, row, &info, inline)? {
+        if dialogue
+            && row.role == "assistant"
+            && (raw || approved || !matches!(info.execution_coordinates, StoreHistoryField::Absent))
+        {
+            info.metadata_complete = false;
+            None
+        } else if let Some(metadata) = small_native_metadata(connection, row, &info, inline)? {
             Some(metadata)
         } else {
             info.metadata_complete = false;
@@ -1201,6 +1212,34 @@ impl SqliteConversationStore {
         context: PersistenceCallContext,
         request: StoreHistoryPageRequest,
     ) -> BoxFuture<'a, Result<StoreHistoryPage>> {
+        self.history_page_with_selection(context, request, None, None)
+    }
+
+    pub fn dialogue_history_page(
+        &self,
+        context: PersistenceCallContext,
+        request: StoreHistoryPageRequest,
+        include_internal: bool,
+    ) -> BoxFuture<'_, Result<StoreHistoryPage>> {
+        self.history_page_with_selection(context, request, Some(include_internal), None)
+    }
+
+    pub fn history_message(
+        &self,
+        context: PersistenceCallContext,
+        request: StoreHistoryPageRequest,
+        message_id: i64,
+    ) -> BoxFuture<'_, Result<StoreHistoryPage>> {
+        self.history_page_with_selection(context, request, None, Some(message_id))
+    }
+
+    fn history_page_with_selection<'a>(
+        &'a self,
+        context: PersistenceCallContext,
+        request: StoreHistoryPageRequest,
+        dialogue_include_internal: Option<bool>,
+        message_id: Option<i64>,
+    ) -> BoxFuture<'a, Result<StoreHistoryPage>> {
         let database = self.database.clone();
         let db = database.database_id().to_string();
         Box::pin(async move {
@@ -1214,17 +1253,53 @@ impl SqliteConversationStore {
             let Some(head)=frozen.o else{return Ok(page)};
             let limit=i64::try_from(request.limit.checked_add(1).ok_or_else(||invalid("history limit overflow"))?).map_err(|e|invalid(e.to_string()))?;
             let before_clause=if before.is_some(){"AND canonical_ordinal<?3"}else{""};
-            let mut statement=connection.prepare(&format!("SELECT {HEADER} FROM echo_agent_message WHERE conversation_id=?1 AND canonical_ordinal<=?2 {before_clause} ORDER BY canonical_ordinal DESC LIMIT ?4")).map_err(|e|memory_io_error("prepare history page",e))?;
-            let rows=statement.query_map(params![request.conversation_id,head,before,limit],header).map_err(|e|memory_io_error("select history page",e))?;
+            let dialogue = dialogue_include_internal.is_some();
+            let selected = if message_id.is_some() {
+                "AND id=?5"
+            } else if dialogue {
+                "AND (role='user' OR (role='assistant' AND (
+                    (native_version_id IS NULL AND (content_id IS NOT NULL OR display_content_id IS NOT NULL)
+                     AND tool_calls_content_id IS NULL AND tool_result_content_id IS NULL)
+                    OR EXISTS (
+                        SELECT 1 FROM echo_agent_message_version v
+                        LEFT JOIN echo_agent_content_blob coordinates ON coordinates.content_id=v.execution_coordinates_id
+                        WHERE v.version_id=echo_agent_message.native_version_id
+                          AND (CASE WHEN json_valid(CAST(coordinates.payload AS TEXT))
+                                    THEN json_extract(CAST(coordinates.payload AS TEXT),'$.status') END
+                               IN ('settled','cancelled','failed')
+                               OR (v.execution_status_content_id IS NULL AND v.raw_blocks_present=0
+                                   AND v.approved_blocks_present=0 AND v.tool_calls_count IS NULL
+                                   AND echo_agent_message.content_id IS NOT NULL))
+                    )
+                )))"
+            } else {
+                ""
+            };
+            let visibility = if dialogue_include_internal == Some(false) {
+                "AND internal_display=0"
+            } else {
+                ""
+            };
+            let mut statement = connection.prepare(&format!(
+                "SELECT {HEADER} FROM echo_agent_message WHERE conversation_id=?1 AND canonical_ordinal<=?2
+                 {before_clause} {visibility} {selected} ORDER BY canonical_ordinal DESC LIMIT ?4"
+            )).map_err(|e|memory_io_error("prepare history page",e))?;
+            let rows = if message_id.is_some() {
+                statement.query_map(params![request.conversation_id, head, before, limit, message_id], header)
+            } else {
+                statement.query_map(params![request.conversation_id, head, before, limit], header)
+            }.map_err(|e|memory_io_error("select history page",e))?;
             let headers=rows.collect::<std::result::Result<Vec<_>,_>>().map_err(|e|memory_io_error("read history page headers",e))?;
             if before.is_some_and(|before|before<0||before>head){return Err(invalid("history cursor is outside its frozen range"));}
+            if !dialogue && message_id.is_none() {
             let mut expected=before.map(|before|before-1).unwrap_or(head);
             if headers.is_empty()&&expected>=0{return Err(invalid("history canonical prefix is missing"));}
             for row in &headers {if row.ordinal!=expected{return Err(invalid("history canonical range has a gap"));}expected=expected.saturating_sub(1);}
             if headers.len()<request.limit.saturating_add(1)&&headers.last().is_some_and(|row|row.ordinal>0){return Err(invalid("history canonical prefix is missing"));}
+            }
             let inline=(request.byte_budget/request.limit).clamp(256,16384);let mut oldest=None;let mut accepted=0usize;
             for row in headers.iter().take(request.limit) {
-                let(mut message,body,deferred,info)=page_item(connection,&snapshot_id,row,inline)?;message.conversation_id=request.conversation_id.clone();let id=row.id.to_string();
+                let(mut message,body,deferred,info)=page_item(connection,&snapshot_id,row,inline,dialogue)?;message.conversation_id=request.conversation_id.clone();let id=row.id.to_string();
                 page.messages.push(message);
                 if let Some(body)=body { page.content_refs.insert(id.clone(),body); }
                 if !deferred.is_empty() { page.deferred_fields.insert(id.clone(),deferred); }

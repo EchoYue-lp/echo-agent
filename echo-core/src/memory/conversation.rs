@@ -1552,6 +1552,23 @@ pub trait ConversationStore: Send + Sync {
         filter: ConversationFilter,
     ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>>;
 
+    /// List navigation metadata. Message counts are unspecified on this path.
+    fn list_conversation_summaries(
+        &self,
+        filter: ConversationFilter,
+    ) -> BoxFuture<'_, Result<Vec<ConversationMeta>>> {
+        self.list_conversations(filter)
+    }
+
+    /// Search navigation metadata. Message counts are unspecified on this path.
+    fn search_conversation_summaries<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
+        self.search_conversations(query, limit)
+    }
+
     /// Update conversation (title / summary / compression boundary)
     fn update_conversation<'a>(
         &'a self,

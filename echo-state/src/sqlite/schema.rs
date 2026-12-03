@@ -2,9 +2,7 @@
 //!
 //! The DDL is transcribed from
 //! `docs/supreme/specs/2026-11-12T1749-SQLite会话存储与输出去重/chapters/01-数据库表设计.md`.
-//! It covers the framework-owned tables only; the app-owned projections
-//! (`history_entry`, `conversation_visibility`, `task_run_projection`) belong to
-//! the application crate and are declared there.
+//! The application crate declares its own business tables and projections.
 //!
 //! This is a *new format*. A database written by the previous file/`SqliteConversationStore`
 //! layout is rejected explicitly instead of being silently reinterpreted: the old
@@ -19,7 +17,7 @@ use super::db::DatabaseKind;
 use crate::util::memory_io_error;
 
 /// Current on-disk format version (`database_metadata.format_version`).
-pub const FORMAT_VERSION: i64 = 8;
+pub const FORMAT_VERSION: i64 = 9;
 
 /// Number of tables this module owns. Used by tests and by startup diagnostics.
 pub const FRAMEWORK_TABLE_COUNT: usize = 30;
@@ -271,6 +269,8 @@ CREATE TABLE IF NOT EXISTS echo_agent_message (
     tool_result_content_id TEXT REFERENCES echo_agent_content_blob(content_id),
     native_version_id TEXT REFERENCES echo_agent_message_version(version_id),
     native_envelope_content_id TEXT REFERENCES echo_agent_content_blob(content_id),
+    display_content_id TEXT REFERENCES echo_agent_content_blob(content_id),
+    internal_display INTEGER NOT NULL DEFAULT 0 CHECK (internal_display IN (0, 1)),
     created_at TEXT NOT NULL,
     UNIQUE (id, conversation_id)
 );
@@ -836,7 +836,10 @@ fn reject_legacy_format(connection: &Connection) -> Result<()> {
 
 /// Guard against a database that claims the new identity but kept old columns.
 fn verify_message_shape(connection: &Connection) -> Result<()> {
-    if !column_exists(connection, "echo_agent_message", "content_id")? {
+    if !column_exists(connection, "echo_agent_message", "content_id")?
+        || !column_exists(connection, "echo_agent_message", "display_content_id")?
+        || !column_exists(connection, "echo_agent_message", "internal_display")?
+    {
         return Err(MemoryError::Unsupported(
             "SQLite database has a message table without the shared content reference \
              columns; it cannot be reused by the current format"
@@ -1003,7 +1006,7 @@ mod tests {
             std::env::temp_dir().join(format!("echo-format-two-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory)
             .map_err(|e| memory_io_error("prepare old format fixture", e))?;
-        for prior_format in [2_i64, 3, 4, 5, 6, 7] {
+        for prior_format in [2_i64, 3, 4, 5, 6, 7, 8] {
             let path = directory.join(format!("state-{prior_format}.sqlite"));
             let database = SqliteDatabase::open_workspace(&path, "format-test", "workspace")?;
             database.transaction_blocking(None, move |connection| {
