@@ -4365,7 +4365,8 @@ mod transcript_filter_tests {
             database.clone(),
         )?);
         // A deferred FK is checked at physical COMMIT, not at savepoint release.
-        // It rejects the old prepare-only commit while allowing a joint append.
+        // Observe both prepare-only and direct settled checkpoint writes.
+        // Each checkpoint must acquire its next message before physical commit.
         database.transaction_blocking(None, |connection| {
             connection.execute_batch(
                 "CREATE TABLE echo_agent_joint_commit_probe (
@@ -4374,14 +4375,14 @@ mod transcript_filter_tests {
                         DEFERRABLE INITIALLY DEFERRED
                  );
                  CREATE TRIGGER echo_agent_joint_probe_insert AFTER INSERT ON echo_agent_agent_checkpoints
-                 WHEN NEW.conversation_id='joint-agent' AND NEW.pending_projection_content_id IS NOT NULL
+                 WHEN NEW.conversation_id='joint-agent'
                  BEGIN
                     INSERT INTO echo_agent_joint_commit_probe VALUES(NEW.conversation_id,
                         COALESCE((SELECT seq FROM sqlite_sequence WHERE name='echo_agent_message'),0)+1)
                     ON CONFLICT(runtime_id) DO UPDATE SET expected_message_id=excluded.expected_message_id;
                  END;
                  CREATE TRIGGER echo_agent_joint_probe_update AFTER UPDATE ON echo_agent_agent_checkpoints
-                 WHEN NEW.conversation_id='joint-agent' AND NEW.pending_projection_content_id IS NOT NULL
+                 WHEN NEW.conversation_id='joint-agent'
                  BEGIN
                     INSERT INTO echo_agent_joint_commit_probe VALUES(NEW.conversation_id,
                         COALESCE((SELECT seq FROM sqlite_sequence WHERE name='echo_agent_message'),0)+1)
@@ -4531,7 +4532,8 @@ mod transcript_filter_tests {
             .ok_or_else(|| crate::error::ReactError::Other("coordinator state missing".into()))?;
         assert_eq!(
             current.version,
-            crate::state::RuntimeStateVersion::Managed { revision: 4 }
+            // The original transaction writes one final checkpoint per append.
+            crate::state::RuntimeStateVersion::Managed { revision: 2 }
         );
         assert!(
             current

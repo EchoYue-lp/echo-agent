@@ -1398,6 +1398,13 @@ pub struct StoreHistoryContentChunk {
 ///
 /// Provides CRUD operations for conversations and messages, supporting different storage backends.
 pub trait ConversationStore: Send + Sync {
+    /// Opt in to receiving semantic blocks instead of transport fragments.
+    /// The Agent applies this before publishing approved events and saving the
+    /// model window. Live previews and standalone stores keep their contracts.
+    fn merge_assistant_deltas(&self) -> bool {
+        false
+    }
+
     /// Optional concrete adapter participation in a shared-owner transaction.
     /// Equal paths or persisted IDs alone do not prove transaction ownership.
     fn transaction_participant(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {

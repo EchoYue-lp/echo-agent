@@ -15,6 +15,34 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{Mutex, mpsc};
 
+// 只在本次模型请求内折叠相邻增量。保留首个 sequence，原生坐标、批准范围、
+// 完成标志和带签名/加密的结束块均按协议保留。预览直接观察原始 chunk。
+fn append_observation(
+    blocks: &mut Vec<echo_core::agent::AssistantMessageBlock>,
+    block: &echo_core::agent::AssistantMessageBlock,
+    merge: bool,
+) {
+    if merge
+        && let Some(previous) = blocks.last_mut()
+        && !previous.complete
+        && !block.block_id.is_empty()
+        && !block.request_id.is_empty()
+        && previous.block_id == block.block_id
+        && previous.request_id == block.request_id
+        && previous.provider == block.provider
+        && previous.provider_source == block.provider_source
+        && previous.phase == block.phase
+        && previous.reasoning.is_none()
+        && (block.reasoning.is_none() || (block.complete && block.delta.is_empty()))
+    {
+        previous.delta.push_str(&block.delta);
+        previous.complete = block.complete;
+        previous.reasoning.clone_from(&block.reasoning);
+    } else {
+        blocks.push(block.clone());
+    }
+}
+
 /// LLM-call phase: stream chunks, derive content / tool calls / token counts.
 ///
 /// Returns:
@@ -252,6 +280,11 @@ pub(crate) async fn run_think(
     let mut reasoning_buffer = String::new();
     let mut reasoning_blocks = Vec::new();
     let mut assistant_blocks = Vec::new();
+    let merge = snap
+        .conversation_store
+        .as_ref()
+        .is_some_and(|store| store.merge_assistant_deltas());
+    let mut boundary = false;
     let mut tool_call_map: super::super::processor::ToolCallFragments = HashMap::new();
     let mut last_usage = None;
     let mut provider_response = None;
@@ -431,7 +464,8 @@ pub(crate) async fn run_think(
             let native_blocks = choice.delta.assistant_blocks.as_deref().unwrap_or_default();
             for block in native_blocks {
                 // 原生块身份/阶段/顺序属于provider事实；正文在完整响应分类及校验前缓冲。
-                assistant_blocks.push(block.clone());
+                append_observation(&mut assistant_blocks, block, merge && !boundary);
+                boundary = false;
                 block_sequence = block_sequence.max(block.sequence.saturating_add(1));
                 if let Some(reasoning) = &block.reasoning
                     && !reasoning_blocks.contains(reasoning)
@@ -458,7 +492,8 @@ pub(crate) async fn run_think(
                         provider_source: None,
                         reasoning: None,
                     };
-                    assistant_blocks.push(block.clone());
+                    append_observation(&mut assistant_blocks, &block, merge && !boundary);
+                    boundary = false;
                     block_sequence = block_sequence.saturating_add(1);
                 }
                 for reasoning in choice.delta.reasoning_blocks.as_deref().unwrap_or_default() {
@@ -473,10 +508,15 @@ pub(crate) async fn run_think(
                         provider_source: None,
                         reasoning: Some(reasoning.clone()),
                     };
-                    assistant_blocks.push(block.clone());
+                    assistant_blocks.push(block);
                     block_sequence = block_sequence.saturating_add(1);
                 }
             }
+            boundary |= choice
+                .delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty());
             for reasoning in choice.delta.reasoning_blocks.as_deref().unwrap_or_default() {
                 if !reasoning_blocks.contains(reasoning) {
                     reasoning_blocks.push(reasoning.clone());
@@ -569,17 +609,21 @@ pub(crate) async fn run_think(
 
     if legacy_reasoning_open {
         // 旧reasoning_content协议以正常response完成补最后空增量；它只结束reasoning块。
-        assistant_blocks.push(echo_core::agent::AssistantMessageBlock {
-            block_id: format!("{request_id}:reasoning"),
-            request_id: request_id.clone(),
-            sequence: block_sequence,
-            phase: echo_core::agent::AssistantPhase::Reasoning,
-            delta: String::new(),
-            complete: true,
-            provider: snap.config.provider.clone(),
-            provider_source: None,
-            reasoning: None,
-        });
+        append_observation(
+            &mut assistant_blocks,
+            &echo_core::agent::AssistantMessageBlock {
+                block_id: format!("{request_id}:reasoning"),
+                request_id: request_id.clone(),
+                sequence: block_sequence,
+                phase: echo_core::agent::AssistantPhase::Reasoning,
+                delta: String::new(),
+                complete: true,
+                provider: snap.config.provider.clone(),
+                provider_source: None,
+                reasoning: None,
+            },
+            merge && !boundary,
+        );
         block_sequence = block_sequence.saturating_add(1);
     }
     // 没有原生正文身份的旧协议只补Unknown，不能因同响应有工具而改成commentary。
