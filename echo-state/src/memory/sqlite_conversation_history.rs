@@ -9,7 +9,9 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 #[path = "sqlite_conversation_metadata.rs"]
 mod metadata;
@@ -315,7 +317,7 @@ fn header(row: &rusqlite::Row<'_>) -> rusqlite::Result<Header> {
     })
 }
 const HEADER: &str = "id,canonical_ordinal,role,created_at,content_id,attachments_content_id,tool_calls_content_id,tool_result_content_id,native_version_id,native_envelope_content_id,display_content_id";
-fn blob_header(connection: &Connection, id: &str) -> Result<(String, u64, String)> {
+fn blob_header(connection: &Connection, id: &str) -> Result<BlobHeader> {
     let (codec, length, sha): (String, i64, Vec<u8>) = connection
         .query_row(
             "SELECT codec,byte_length,sha256 FROM echo_agent_content_blob WHERE content_id=?1",
@@ -327,6 +329,293 @@ fn blob_header(connection: &Connection, id: &str) -> Result<(String, u64, String
     let sha = sha.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok((codec, length, sha))
 }
+type BlobHeader = (String, u64, String);
+
+struct PageBlob {
+    head: BlobHeader,
+    payload: Option<Vec<u8>>,
+}
+
+struct PageContent(BTreeMap<String, PageBlob>);
+
+impl PageContent {
+    fn read(connection: &Connection, wanted: BTreeMap<&str, usize>) -> Result<Self> {
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT b.content_id,b.codec,b.byte_length,b.sha256,
+                        CASE WHEN b.byte_length<=wanted.value AND b.codec<>?2 THEN b.payload END
+                 FROM json_each(?1) wanted
+                 CROSS JOIN echo_agent_content_blob b ON b.content_id=wanted.key",
+            )
+            .map_err(|error| memory_io_error("prepare history contents", error))?;
+        let wanted = serde_json::to_string(&wanted)?;
+        let mut rows = statement
+            .query(params![wanted, crate::sqlite::CODEC_MESSAGE_CONTENT])
+            .map_err(|error| memory_io_error("select history contents", error))?;
+        let mut contents = BTreeMap::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| memory_io_error("read history contents", error))?
+        {
+            let (id, codec, length, digest, payload): (String, String, i64, Vec<u8>, _) =
+                (|| -> rusqlite::Result<_> {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })()
+                .map_err(|error| memory_io_error("decode history contents", error))?;
+            let length = u64::try_from(length).map_err(|error| invalid(error.to_string()))?;
+            let sha = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            contents.insert(
+                id,
+                PageBlob {
+                    head: (codec, length, sha),
+                    payload,
+                },
+            );
+        }
+        Ok(Self(contents))
+    }
+
+    fn blob(&self, id: &str) -> Result<&PageBlob> {
+        self.0
+            .get(id)
+            .ok_or_else(|| invalid("history content is missing"))
+    }
+
+    fn payload(&self, id: &str) -> Result<&[u8]> {
+        let blob = self.blob(id)?;
+        let payload = blob
+            .payload
+            .as_deref()
+            .ok_or_else(|| invalid("inline history content is missing"))?;
+        if u64::try_from(payload.len()).ok() != Some(blob.head.1)
+            || format!("{:x}", Sha256::digest(payload)) != blob.head.2
+        {
+            return Err(invalid("history content length or SHA-256 mismatch"));
+        }
+        Ok(payload)
+    }
+}
+
+trait HistoryContent {
+    fn head(&self, id: &str) -> Result<Cow<'_, BlobHeader>>;
+    fn payload(&self, id: &str) -> Result<Cow<'_, [u8]>>;
+}
+
+impl HistoryContent for PageContent {
+    fn head(&self, id: &str) -> Result<Cow<'_, BlobHeader>> {
+        Ok(Cow::Borrowed(&self.blob(id)?.head))
+    }
+
+    fn payload(&self, id: &str) -> Result<Cow<'_, [u8]>> {
+        PageContent::payload(self, id).map(Cow::Borrowed)
+    }
+}
+
+impl HistoryContent for Connection {
+    fn head(&self, id: &str) -> Result<Cow<'_, BlobHeader>> {
+        blob_header(self, id).map(Cow::Owned)
+    }
+
+    fn payload(&self, id: &str) -> Result<Cow<'_, [u8]>> {
+        let (_, payload) =
+            get_content(self, id)?.ok_or_else(|| invalid("inline history content is missing"))?;
+        Ok(Cow::Owned(payload))
+    }
+}
+
+fn want_content<'a>(wanted: &mut BTreeMap<&'a str, usize>, id: Option<&'a str>, limit: usize) {
+    if let Some(id) = id {
+        let maximum = wanted.entry(id).or_default();
+        *maximum = (*maximum).max(limit);
+    }
+}
+
+fn page_native_headers(
+    connection: &Connection,
+    rows: &[Header],
+) -> Result<BTreeMap<String, NativeMessageHeaderRow>> {
+    let versions: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|row| row.native.as_deref())
+        .collect();
+    if versions.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT v.version_id,v.raw_blocks_present,v.approved_blocks_present,
+                    v.execution_status_content_id,v.provider_response_content_id,
+                    v.tool_calls_count,v.execution_coordinates_id,v.provider_response_coordinates_id
+             FROM json_each(?1) wanted
+             CROSS JOIN echo_agent_message_version v ON v.version_id=wanted.value",
+        )
+        .map_err(|error| memory_io_error("prepare native message headers", error))?;
+    let rows = statement
+        .query_map([serde_json::to_string(&versions)?], |row| {
+            Ok((
+                row.get(0)?,
+                (
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ),
+            ))
+        })
+        .map_err(|error| memory_io_error("select native message headers", error))?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|error| memory_io_error("read native message headers", error).into())
+}
+
+#[derive(Default)]
+struct PageView {
+    count: u64,
+    parts: Vec<PartHeaderRow>,
+}
+
+type PageViews = BTreeMap<(String, String), PageView>;
+
+fn page_views(
+    connection: &Connection,
+    rows: &[Header],
+    versions: &BTreeMap<String, NativeMessageHeaderRow>,
+    dialogue: bool,
+) -> Result<PageViews> {
+    let mut wanted = BTreeSet::new();
+    for row in rows {
+        let Some(version) = row.native.as_deref() else {
+            continue;
+        };
+        let Some((raw, approved, _, _, _, coordinates, _)) = versions.get(version) else {
+            continue;
+        };
+        if *raw && !dialogue {
+            wanted.insert((version, "raw"));
+        }
+        if *approved && (!dialogue || (row.role == "assistant" && coordinates.is_none())) {
+            wanted.insert((version, "approved"));
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // The primary key bounds each requested view independently, even when a view has
+    // many thousands of blocks. Preserve empty views and the original prefix order.
+    let mut statement = connection
+        .prepare_cached(
+            "WITH wanted(version_id,view_kind) AS (
+             SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1)
+         )
+         SELECT r.position,d.delta_id,s.source_id,s.request_id,s.block_id,s.provider,
+                s.native_source_content_id,d.sequence,d.phase,d.delta_content_id,
+                d.reasoning_content_id,d.complete,d.canonical_publication_digest,
+                s.native_source_coordinates_id,w.version_id,w.view_kind,
+                (SELECT MAX(position) FROM echo_agent_message_block_ref
+                 WHERE version_id=w.version_id AND view_kind=w.view_kind)
+         FROM wanted w
+         LEFT JOIN echo_agent_message_block_ref r ON r.rowid IN (
+             SELECT p.rowid FROM echo_agent_message_block_ref p
+             JOIN echo_agent_output_delta delta ON delta.delta_id=p.delta_id
+             JOIN echo_agent_model_output_source source ON source.source_id=delta.source_id
+             WHERE p.version_id=w.version_id AND p.view_kind=w.view_kind
+             ORDER BY p.position LIMIT 17
+         )
+         LEFT JOIN echo_agent_output_delta d ON d.delta_id=r.delta_id
+         LEFT JOIN echo_agent_model_output_source s ON s.source_id=d.source_id
+         ORDER BY w.version_id,w.view_kind,r.position",
+        )
+        .map_err(|error| memory_io_error("prepare history native views", error))?;
+    let rows = statement
+        .query_map([serde_json::to_string(&wanted)?], |row| {
+            let part = row
+                .get::<_, Option<i64>>(0)?
+                .map(|_| part_header_row(row))
+                .transpose()?;
+            Ok(((row.get(14)?, row.get(15)?), row.get(16)?, part))
+        })
+        .map_err(|error| memory_io_error("select history native views", error))?;
+    let mut views = PageViews::new();
+    for row in rows {
+        let (key, last, part) =
+            row.map_err(|error| memory_io_error("read history native views", error))?;
+        let view = views.entry(key).or_default();
+        view.count = count_from_last_position(last)?;
+        view.parts.extend(part);
+    }
+    Ok(views)
+}
+
+struct HistoryPageRead {
+    versions: BTreeMap<String, NativeMessageHeaderRow>,
+    views: PageViews,
+    metadata: metadata::PageRoots,
+    contents: PageContent,
+}
+
+impl HistoryPageRead {
+    fn load(
+        connection: &Connection,
+        rows: &[Header],
+        inline: usize,
+        dialogue: bool,
+    ) -> Result<Self> {
+        let versions = page_native_headers(connection, rows)?;
+        let views = page_views(connection, rows, &versions, dialogue)?;
+        let metadata = metadata::PageRoots::load(connection, rows)?;
+        let mut wanted = BTreeMap::new();
+        for row in rows {
+            let (_, content) = page_text_content(row, dialogue);
+            want_content(&mut wanted, content.map(String::as_str), inline);
+            if !dialogue {
+                want_content(&mut wanted, row.calls.as_deref(), inline);
+                want_content(&mut wanted, row.result.as_deref(), inline);
+            }
+            if let Some(version) = &row.native {
+                want_content(&mut wanted, row.content.as_deref(), 0);
+                want_content(&mut wanted, row.envelope.as_deref(), 2048);
+                if let Some((_, _, status, response, _, coordinates, provider_coordinates)) =
+                    versions.get(version)
+                {
+                    want_content(&mut wanted, coordinates.as_deref(), 2048);
+                    want_content(&mut wanted, status.as_deref(), 2048);
+                    if !dialogue {
+                        want_content(&mut wanted, response.as_deref(), 2048);
+                        want_content(&mut wanted, provider_coordinates.as_deref(), 2048);
+                    }
+                }
+            } else {
+                want_content(&mut wanted, row.attachments.as_deref(), inline);
+            }
+        }
+        for view in views.values() {
+            for part in view.parts.iter().take(16) {
+                want_content(&mut wanted, part.native_source.as_deref(), 1024);
+                want_content(&mut wanted, part.source_coordinates.as_deref(), 1024);
+            }
+        }
+        let contents = PageContent::read(connection, wanted)?;
+        Ok(Self {
+            versions,
+            views,
+            metadata,
+            contents,
+        })
+    }
+
+    fn view(&self, version: &str, kind: &str) -> Option<&PageView> {
+        self.views.get(&(version.to_owned(), kind.to_owned()))
+    }
+}
+
 fn reference(
     snapshot_id: &str,
     row: &Header,
@@ -356,10 +645,20 @@ fn physical_reference(
     field: &str,
     id: &String,
 ) -> Result<StoreHistoryContentRef> {
-    let (_, bytes, sha) = blob_header(connection, id)?;
+    let head = blob_header(connection, id)?;
+    physical_reference_from_head(snapshot_id, row, field, id, &head)
+}
+
+fn physical_reference_from_head(
+    snapshot_id: &str,
+    row: &Header,
+    field: &str,
+    id: &String,
+    head: &BlobHeader,
+) -> Result<StoreHistoryContentRef> {
     let mut result = reference(snapshot_id, row, field, Some(id))?;
-    result.bytes = Some(bytes);
-    result.sha256 = Some(sha);
+    result.bytes = Some(head.1);
+    result.sha256 = Some(head.2.clone());
     Ok(result)
 }
 
@@ -507,7 +806,7 @@ fn expected_content_codec(field: &str) -> &'static str {
     }
 }
 fn text_field(
-    connection: &Connection,
+    contents: &impl HistoryContent,
     snapshot: &str,
     row: &Header,
     field: &str,
@@ -517,23 +816,29 @@ fn text_field(
     let Some(id) = id else {
         return Ok((None, None));
     };
-    let (codec, bytes, _) = blob_header(connection, id)?;
+    let head = contents.head(id)?;
+    let (codec, bytes, _) = head.as_ref();
     if codec == crate::sqlite::CODEC_MESSAGE_CONTENT {
         return Ok((None, None));
     }
     if codec != CODEC_TEXT {
         return Err(invalid("history text field has a non-text codec"));
     }
-    if bytes > u64::try_from(inline).map_err(|e| invalid(e.to_string()))? {
+    if *bytes > u64::try_from(inline).map_err(|e| invalid(e.to_string()))? {
         return Ok((
             None,
-            Some(physical_reference(connection, snapshot, row, field, id)?),
+            Some(physical_reference_from_head(
+                snapshot, row, field, id, &head,
+            )?),
         ));
     }
-    let (_, bytes) =
-        get_content(connection, id)?.ok_or_else(|| invalid("history text is missing"))?;
+    let bytes = contents.payload(id)?;
     Ok((
-        Some(String::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?),
+        Some(
+            std::str::from_utf8(&bytes)
+                .map_err(|e| invalid(e.to_string()))?
+                .to_owned(),
+        ),
         None,
     ))
 }
@@ -547,17 +852,22 @@ fn view_count(
         return Ok(None);
     };
     let last:Option<i64>=connection.query_row("SELECT MAX(position) FROM echo_agent_message_block_ref WHERE version_id=?1 AND view_kind=?2",params![version,kind],|r|r.get(0)).map_err(|e|memory_io_error("read history view count",e))?;
+    count_from_last_position(last).map(Some)
+}
+
+fn count_from_last_position(last: Option<i64>) -> Result<u64> {
     last.map(|last| {
         u64::try_from(last)
-            .map_err(|e| invalid(e.to_string()))?
+            .map_err(|error| invalid(error.to_string()))?
             .checked_add(1)
             .ok_or_else(|| invalid("history view count overflow"))
     })
     .transpose()
-    .map(|value| Some(value.unwrap_or(0)))
+    .map(|value| value.unwrap_or(0))
 }
+
 fn json_field<T: serde::de::DeserializeOwned>(
-    connection: &Connection,
+    contents: &impl HistoryContent,
     snapshot: &str,
     row: &Header,
     field: &str,
@@ -568,19 +878,16 @@ fn json_field<T: serde::de::DeserializeOwned>(
     let Some(id) = id else {
         return Ok(StoreHistoryField::Absent);
     };
-    let (actual, bytes, sha) = blob_header(connection, &id)?;
+    let head = contents.head(&id)?;
+    let (actual, bytes, _) = head.as_ref();
     if actual != codec {
         return Err(invalid("invalid native JSON field codec"));
     }
-    let reference = physical_reference(connection, snapshot, row, field, &id)?;
-    if bytes > u64::try_from(maximum).map_err(|e| invalid(e.to_string()))? {
+    let reference = physical_reference_from_head(snapshot, row, field, &id, &head)?;
+    if *bytes > u64::try_from(maximum).map_err(|e| invalid(e.to_string()))? {
         return Ok(StoreHistoryField::Deferred { reference });
     }
-    let (_, value) =
-        get_content(connection, &id)?.ok_or_else(|| invalid("native JSON field is missing"))?;
-    if format!("{:x}", Sha256::digest(&value)) != sha {
-        return Err(invalid("native JSON field digest mismatch"));
-    }
+    let value = contents.payload(&id)?;
     Ok(StoreHistoryField::Loaded {
         value: serde_json::from_slice(&value)?,
         reference,
@@ -588,40 +895,24 @@ fn json_field<T: serde::de::DeserializeOwned>(
 }
 
 fn native_view(
-    connection: &Connection,
+    contents: &PageContent,
     snapshot: &str,
     row: &Header,
     kind: &str,
-    count: Option<u64>,
+    view: Option<&PageView>,
     maximum: usize,
 ) -> Result<Option<StoreHistoryNativeView>> {
-    let Some(count) = count else {
+    let Some(view) = view else {
         return Ok(None);
     };
-    let version = row
-        .native
-        .as_deref()
-        .ok_or_else(|| invalid("native view has no version"))?;
-    // A bounded prefix of ordered parts yields hints, never whole-view approval.
-    let mut statement = connection
-        .prepare(PART_HEADERS_SQL)
-        .map_err(|e| memory_io_error("prepare native source hints", e))?;
-    let mut records = statement
-        .query(params![version, kind, -1_i64, 17_i64])
-        .map_err(|e| memory_io_error("read bounded native source hints", e))?;
     let mut sources = Vec::<StoreHistoryNativeSource>::new();
     let mut visited = 0_u64;
     let mut complete = true;
-    while let Some(record) = records
-        .next()
-        .map_err(|e| memory_io_error("read native hint row", e))?
-    {
+    for part in &view.parts {
         if visited == 16 {
             complete = false;
             break;
         }
-        let part =
-            part_header_row(record).map_err(|e| memory_io_error("decode native hint header", e))?;
         if part.position != i64::try_from(visited).map_err(|e| invalid(e.to_string()))? {
             return Err(invalid("native view hint positions are not contiguous"));
         }
@@ -645,11 +936,11 @@ fn native_view(
         } else {
             let field = format!("part_source:{kind}:{}:{}", part.position, part.delta);
             let provider_source = json_field(
-                connection,
+                contents,
                 snapshot,
                 row,
                 &field,
-                part.native_source,
+                part.native_source.clone(),
                 crate::sqlite::CODEC_PROVIDER_SOURCE,
                 1024,
             )?;
@@ -658,22 +949,22 @@ fn native_view(
                 part.position, part.delta
             );
             let provider_coordinates = json_field(
-                connection,
+                contents,
                 snapshot,
                 row,
                 &coordinates_field,
-                part.source_coordinates,
+                part.source_coordinates.clone(),
                 crate::sqlite::CODEC_JSON,
                 1024,
             )?;
             sources.push(StoreHistoryNativeSource {
                 provider_coordinates,
-                source_id: part.source,
+                source_id: part.source.clone(),
                 provider_source,
-                request_id: part.request,
-                block_id: part.block,
+                request_id: part.request.clone(),
+                block_id: part.block.clone(),
                 phase,
-                provider: part.provider,
+                provider: part.provider.clone(),
                 first_sequence: sequence.to_string(),
                 last_sequence: sequence.to_string(),
                 has_complete: part.complete,
@@ -686,10 +977,10 @@ fn native_view(
             break;
         }
     }
-    complete &= visited == count;
+    complete &= visited == view.count;
     Ok(Some(StoreHistoryNativeView {
         reference: reference(snapshot, row, kind, None)?.reference,
-        block_count: count,
+        block_count: view.count,
         sources,
         sources_complete: complete,
     }))
@@ -697,6 +988,7 @@ fn native_view(
 
 fn small_native_metadata(
     connection: &Connection,
+    contents: &PageContent,
     row: &Header,
     info: &StoreHistoryMessageInfo,
     limit: usize,
@@ -711,20 +1003,18 @@ fn small_native_metadata(
         return Ok(None);
     }
     if let Some(id) = row.content.as_ref()
-        && blob_header(connection, id)?.0 == crate::sqlite::CODEC_MESSAGE_CONTENT
+        && contents.blob(id)?.head.0 == crate::sqlite::CODEC_MESSAGE_CONTENT
     {
         return Ok(None);
     }
     let (Some(version), Some(envelope)) = (row.native.as_deref(), row.envelope.as_deref()) else {
         return Ok(None);
     };
-    let (_, envelope_bytes, _) = blob_header(connection, envelope)?;
+    let envelope_bytes = contents.blob(envelope)?.head.1;
     if envelope_bytes > 2048 {
         return Ok(None);
     }
-    let (_, bytes) =
-        get_content(connection, envelope)?.ok_or_else(|| invalid("native envelope is missing"))?;
-    let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let envelope: serde_json::Value = serde_json::from_slice(contents.payload(envelope)?)?;
     if envelope.get("kind").and_then(serde_json::Value::as_str) != Some("projection")
         || envelope.get("value").and_then(serde_json::Value::as_str) != Some("")
     {
@@ -759,21 +1049,51 @@ type HistoryPageItem = (
     StoreHistoryMessageInfo,
 );
 
+fn json_len(value: &impl Serialize) -> Result<usize> {
+    #[derive(Default)]
+    struct Counter(usize);
+
+    impl io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn history_entry_len(key: &str, value: &impl Serialize, needs_comma: bool) -> Result<usize> {
+    Ok(json_len(&key)? + 1 + json_len(value)? + usize::from(needs_comma))
+}
+
+fn page_text_content(row: &Header, dialogue: bool) -> (&'static str, Option<&String>) {
+    match row.display_content.as_ref().filter(|_| dialogue) {
+        Some(id) => ("display_content", Some(id)),
+        None => ("content", row.content.as_ref()),
+    }
+}
+
 fn page_item(
     connection: &Connection,
+    read: &HistoryPageRead,
     snapshot: &str,
     row: &Header,
     inline: usize,
     dialogue: bool,
 ) -> Result<HistoryPageItem> {
-    let (content_field, content_id) = match row.display_content.as_ref().filter(|_| dialogue) {
-        Some(id) => ("display_content", Some(id)),
-        None => ("content", row.content.as_ref()),
-    };
+    let contents = &read.contents;
+    let (content_field, content_id) = page_text_content(row, dialogue);
     let (content, content_ref) =
-        text_field(connection, snapshot, row, content_field, content_id, inline)?;
+        text_field(contents, snapshot, row, content_field, content_id, inline)?;
     let (calls, calls_ref) = text_field(
-        connection,
+        contents,
         snapshot,
         row,
         "tool_calls_json",
@@ -781,7 +1101,7 @@ fn page_item(
         inline,
     )?;
     let (result, result_ref) = text_field(
-        connection,
+        contents,
         snapshot,
         row,
         "tool_result_json",
@@ -796,6 +1116,7 @@ fn page_item(
         deferred.insert("tool_result_json".into(), value);
     }
     let mut info = StoreHistoryMessageInfo {
+        confirmed_answer: None,
         metadata_extensions: None,
         execution_coordinates: StoreHistoryField::Absent,
         provider_response_coordinates: StoreHistoryField::Absent,
@@ -810,9 +1131,21 @@ fn page_item(
         tool_calls: None,
     };
     let attachments = if let Some(version) = row.native.as_deref() {
-        let(raw,approved,status,response,tool_count,execution_coordinates,response_coordinates):NativeMessageHeaderRow=connection.query_row("SELECT raw_blocks_present,approved_blocks_present,execution_status_content_id,provider_response_content_id,tool_calls_count,execution_coordinates_id,provider_response_coordinates_id FROM echo_agent_message_version WHERE version_id=?1",[version],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(|e|memory_io_error("read native message header",e))?;
+        let (
+            raw,
+            approved,
+            status,
+            response,
+            tool_count,
+            execution_coordinates,
+            response_coordinates,
+        ) = read
+            .versions
+            .get(version)
+            .cloned()
+            .ok_or_else(|| invalid("native message header is missing"))?;
         info.execution_coordinates = json_field(
-            connection,
+            contents,
             snapshot,
             row,
             "execution_coordinates",
@@ -821,7 +1154,7 @@ fn page_item(
             2048,
         )?;
         info.provider_response_coordinates = json_field(
-            connection,
+            contents,
             snapshot,
             row,
             "provider_response_coordinates",
@@ -829,7 +1162,7 @@ fn page_item(
             crate::sqlite::CODEC_JSON,
             2048,
         )?;
-        info.metadata_extensions = Some(metadata::extensions_root(connection, snapshot, row)?);
+        info.metadata_extensions = Some(read.metadata.extensions_root(contents, snapshot, row)?);
         info.tool_calls = tool_count
             .filter(|_| !dialogue)
             .map(|count| -> Result<_> {
@@ -841,12 +1174,21 @@ fn page_item(
                 })
             })
             .transpose()?;
-        if !dialogue {
-            info.raw_blocks = view_count(connection, version, "raw", raw)?;
-            info.approved_blocks = view_count(connection, version, "approved", approved)?;
-        }
+        let raw_view = (!dialogue && raw)
+            .then(|| read.view(version, "raw"))
+            .flatten();
+        // Progress rows without a terminal coordinate need the approved view
+        // header so the GUI can recover their original publication.
+        let approved_view = (approved
+            && (!dialogue
+                || (row.role == "assistant"
+                    && matches!(info.execution_coordinates, StoreHistoryField::Absent))))
+        .then(|| read.view(version, "approved"))
+        .flatten();
+        info.raw_blocks = raw_view.map(|view| view.count);
+        info.approved_blocks = approved_view.map(|view| view.count);
         info.execution_status = json_field(
-            connection,
+            contents,
             snapshot,
             row,
             "execution_status",
@@ -855,7 +1197,7 @@ fn page_item(
             2048,
         )?;
         info.provider_response = json_field(
-            connection,
+            contents,
             snapshot,
             row,
             "provider_response",
@@ -864,29 +1206,25 @@ fn page_item(
             2048,
         )?;
         let candidate_content = match row.content.as_ref() {
-            Some(id) if blob_header(connection, id)?.0 == CODEC_TEXT => Some(physical_reference(
-                connection, snapshot, row, "content", id,
-            )?),
-            _ => None,
+            Some(id) => {
+                let head = &contents.blob(id)?.head;
+                (head.0 == CODEC_TEXT)
+                    .then(|| physical_reference_from_head(snapshot, row, "content", id, head))
+                    .transpose()?
+            }
+            None => None,
         };
         info.native_manifest = Some(StoreHistoryNativeManifest {
             version_id: version.into(),
             message_digest: version.strip_prefix("msg:").unwrap_or(version).into(),
             candidate_content,
-            raw: native_view(
-                connection,
-                snapshot,
-                row,
-                "raw",
-                info.raw_blocks,
-                inline.min(4096),
-            )?,
+            raw: native_view(contents, snapshot, row, "raw", raw_view, inline.min(4096))?,
             approved: native_view(
-                connection,
+                contents,
                 snapshot,
                 row,
                 "approved",
-                info.approved_blocks,
+                approved_view,
                 inline.min(4096),
             )?,
         });
@@ -896,7 +1234,9 @@ fn page_item(
         {
             info.metadata_complete = false;
             None
-        } else if let Some(metadata) = small_native_metadata(connection, row, &info, inline)? {
+        } else if let Some(metadata) =
+            small_native_metadata(connection, contents, row, &info, inline)?
+        {
             Some(metadata)
         } else {
             info.metadata_complete = false;
@@ -905,7 +1245,7 @@ fn page_item(
         }
     } else {
         let (value, pending) = text_field(
-            connection,
+            contents,
             snapshot,
             row,
             "attachments_json",
@@ -1267,6 +1607,11 @@ impl SqliteConversationStore {
                           AND (CASE WHEN json_valid(CAST(coordinates.payload AS TEXT))
                                     THEN json_extract(CAST(coordinates.payload AS TEXT),'$.status') END
                                IN ('settled','cancelled','failed')
+                               OR (v.execution_coordinates_id IS NULL AND (
+                                   v.tool_calls_count>0 OR EXISTS (
+                                       SELECT 1 FROM echo_agent_message_block_ref part
+                                       WHERE part.version_id=v.version_id AND part.view_kind='approved'
+                                   )))
                                OR (v.execution_status_content_id IS NULL AND v.raw_blocks_present=0
                                    AND v.approved_blocks_present=0 AND v.tool_calls_count IS NULL
                                    AND echo_agent_message.content_id IS NOT NULL))
@@ -1280,7 +1625,7 @@ impl SqliteConversationStore {
             } else {
                 ""
             };
-            let mut statement = connection.prepare(&format!(
+            let mut statement = connection.prepare_cached(&format!(
                 "SELECT {HEADER} FROM echo_agent_message WHERE conversation_id=?1 AND canonical_ordinal<=?2
                  {before_clause} {visibility} {selected} ORDER BY canonical_ordinal DESC LIMIT ?4"
             )).map_err(|e|memory_io_error("prepare history page",e))?;
@@ -1297,20 +1642,48 @@ impl SqliteConversationStore {
             for row in &headers {if row.ordinal!=expected{return Err(invalid("history canonical range has a gap"));}expected=expected.saturating_sub(1);}
             if headers.len()<request.limit.saturating_add(1)&&headers.last().is_some_and(|row|row.ordinal>0){return Err(invalid("history canonical prefix is missing"));}
             }
-            let inline=(request.byte_budget/request.limit).clamp(256,16384);let mut oldest=None;let mut accepted=0usize;
-            for row in headers.iter().take(request.limit) {
-                let(mut message,body,deferred,info)=page_item(connection,&snapshot_id,row,inline,dialogue)?;message.conversation_id=request.conversation_id.clone();let id=row.id.to_string();
+            let inline = (request.byte_budget / request.limit).clamp(256, 16384);
+            let candidates = &headers[..headers.len().min(request.limit)];
+            let read = HistoryPageRead::load(connection, candidates, inline, dialogue)?;
+            // Budget every prefix with its continuation, including the final candidate.
+            page.has_more = true;
+            let mut size_without_cursor = json_len(&page)? - b"null".len();
+            for row in candidates {
+                let (mut message, body, deferred, info) =
+                    page_item(connection, &read, &snapshot_id, row, inline, dialogue)?;
+                message.conversation_id = request.conversation_id.clone();
+                let id = row.id.to_string();
+                let cursor = token("hb2", &Before { s: checksum.clone(), o: row.ordinal })?;
+                let mut item_size = json_len(&message)? + usize::from(!page.messages.is_empty());
+                item_size += history_entry_len(&id, &info, !page.message_info.is_empty())?;
+                if let Some(body) = &body {
+                    item_size += history_entry_len(&id, body, !page.content_refs.is_empty())?;
+                }
+                if !deferred.is_empty() {
+                    item_size += history_entry_len(&id, &deferred, !page.deferred_fields.is_empty())?;
+                }
+                if size_without_cursor + item_size + json_len(&cursor)? > request.byte_budget {
+                    if page.messages.is_empty() {
+                        return Err(invalid("history budget cannot fit one bounded row"));
+                    }
+                    break;
+                }
+                size_without_cursor += item_size;
                 page.messages.push(message);
                 if let Some(body)=body { page.content_refs.insert(id.clone(),body); }
                 if !deferred.is_empty() { page.deferred_fields.insert(id.clone(),deferred); }
-                page.message_info.insert(id.clone(),info);
-                page.has_more=true;page.next_before_id=Some(token("hb2",&Before{s:checksum.clone(),o:row.ordinal})?);
-                if serde_json::to_vec(&page)?.len()>request.byte_budget {page.messages.pop();page.content_refs.remove(&id);page.deferred_fields.remove(&id);page.message_info.remove(&id);if accepted==0{return Err(invalid("history budget cannot fit one bounded row"));}break;}
-                oldest=Some(row.ordinal);accepted=accepted.checked_add(1).ok_or_else(||invalid("history row count overflow"))?;
+                page.message_info.insert(id, info);
+                page.next_before_id = Some(cursor);
             }
-            page.has_more=headers.len()>accepted;
-            page.next_before_id=if page.has_more {oldest.map(|o|token("hb2",&Before{s:checksum,o})).transpose()?}else{None};
-            page.messages.reverse();Ok(page)
+            page.has_more = headers.len() > page.messages.len();
+            if !page.has_more {
+                page.next_before_id = None;
+            }
+            page.messages.reverse();
+            if json_len(&page)? > request.byte_budget {
+                return Err(invalid("history page exceeds byte budget"));
+            }
+            Ok(page)
         })).await
         })
     }

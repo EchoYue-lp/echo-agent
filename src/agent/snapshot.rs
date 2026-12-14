@@ -1767,8 +1767,8 @@ impl<'a> AgentPersistenceCoordinator<'a> {
                     runtime,
                     projection,
                 }) => {
-                    let expected_final_revision = pending.base_runtime_revision.checked_add(1);
-                    let expected_final_scope = scope_revision.checked_add(2);
+                    let expected_final_revision = pending.base_runtime_revision;
+                    let expected_final_scope = scope_revision.checked_add(1);
                     if !matches!(
                         runtime.status,
                         crate::state::RuntimeCheckpointCasStatus::Applied
@@ -1778,7 +1778,7 @@ impl<'a> AgentPersistenceCoordinator<'a> {
                         || runtime.scope.conversation_epoch != Some(epoch.authority.epoch)
                         || runtime.scope.lifecycle != crate::state::RuntimeScopeLifecycle::Active
                         || Some(runtime.scope.revision) != expected_final_scope
-                        || !matches!(runtime.version, crate::state::RuntimeStateVersion::Managed { revision } if Some(revision) == expected_final_revision)
+                        || !matches!(runtime.version, crate::state::RuntimeStateVersion::Managed { revision } if revision == expected_final_revision)
                         || projection.operation_id != batch.operation_id
                         || projection.payload_digest != batch.payload_digest
                         || projection.authority.conversation_id != scope_id

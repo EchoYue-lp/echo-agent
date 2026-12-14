@@ -1039,6 +1039,9 @@ pub struct StoreHistoryContentRef {
 /// Native view presence remains known without loading its large block arrays.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreHistoryMessageInfo {
+    /// Display authorization recorded with the original product turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_answer: Option<StoreHistoryConfirmedAnswer>,
     /// A verified index of metadata beyond the canonical typed projection.
     pub metadata_extensions: Option<StoreHistoryMetadataRoot>,
     pub execution_coordinates: StoreHistoryField<StoreHistoryExecutionCoordinates>,
@@ -1053,6 +1056,16 @@ pub struct StoreHistoryMessageInfo {
     pub provider_response: StoreHistoryField<crate::llm::types::ProviderResponseMetadata>,
     /// Original typed native Message tool calls. `native == false` has no such view.
     pub tool_calls: Option<StoreHistoryToolCallManifest>,
+}
+
+/// Coordinates of the original settled execution whose text was confirmed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryConfirmedAnswer {
+    pub root_turn_id: String,
+    pub turn_id: String,
+    pub execution_id: String,
+    pub request_id: Option<String>,
+    pub sequence: String,
 }
 
 /// A bounded immutable native source manifest; candidate content is never
@@ -1400,6 +1413,36 @@ pub trait ConversationStore: Send + Sync {
         Box::pin(async {
             Err(MemoryError::Unsupported(
                 "bounded frozen history is not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Bounded dialogue selection from the same frozen history.
+    fn get_dialogue_history_page<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryPageRequest,
+        _include_internal: bool,
+    ) -> BoxFuture<'a, Result<StoreHistoryPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded dialogue history is not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Select an exact message under the requested history boundary.
+    fn get_history_message<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryPageRequest,
+        _message_id: i64,
+    ) -> BoxFuture<'a, Result<StoreHistoryPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded exact message history is not supported by this store".into(),
             )
             .into())
         })

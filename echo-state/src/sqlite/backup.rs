@@ -16,7 +16,7 @@ use echo_core::utils::fs::{
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
-use super::schema::{FORMAT_VERSION, SchemaScope, inspect_existing_schema};
+use super::schema::{OwnerSchema, SchemaScope, SqliteApplicationSchema};
 use super::{DatabaseKind, SqliteDatabase};
 use crate::util::memory_io_error;
 
@@ -96,7 +96,7 @@ impl SqliteDatabase {
         file.sync_all()
             .map_err(|error| memory_io_error("sync SQLite backup", error))?;
         drop(file);
-        let mut receipt = SqliteBackupReceipt::inspect(&snapshot)?;
+        let mut receipt = SqliteBackupReceipt::inspect_schema(&snapshot, self.schema())?;
         if receipt.database_id != self.database_id()
             || receipt.database_kind != self.kind()
             || receipt.product_data_generation != self.product_data_generation()
@@ -136,7 +136,18 @@ impl SqliteBackupReceipt {
     /// Inspect a standalone backup read-only. Old schemas, corrupt content and
     /// broken foreign keys fail without modifying the supplied file.
     pub fn inspect(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::inspect_schema(path.as_ref(), OwnerSchema::Framework(SchemaScope::Core))
+    }
+
+    /// Inspect an application backup through its own format contract.
+    pub fn inspect_application(
+        path: impl AsRef<Path>,
+        schema: &'static SqliteApplicationSchema,
+    ) -> Result<Self> {
+        Self::inspect_schema(path.as_ref(), OwnerSchema::Application(schema))
+    }
+
+    fn inspect_schema(path: &Path, schema: OwnerSchema) -> Result<Self> {
         let guard = open_existing_regular_guard(path)
             .map_err(|error| memory_io_error("bind backup for validation", error))?;
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -156,17 +167,13 @@ impl SqliteBackupReceipt {
             )
             .map_err(|error| memory_io_error("read backup format identity", error))?;
         let database_kind = DatabaseKind::parse(&kind)?;
-        let inspected = inspect_existing_schema(
+        let inspected = schema.core().inspect(
             &connection,
             database_kind,
             &generation,
             workspace_id.as_deref(),
-            SchemaScope::Core,
         )?;
-        if database_id.trim().is_empty()
-            || inspected.as_deref() != Some(database_id.as_str())
-            || format_version != FORMAT_VERSION
-        {
+        if database_id.trim().is_empty() || inspected.as_deref() != Some(database_id.as_str()) {
             return Err(MemoryError::SerializationError(
                 "backup has no valid current-format database identity".into(),
             )
@@ -191,7 +198,7 @@ impl SqliteBackupReceipt {
             )
             .into());
         }
-        if database_kind == DatabaseKind::Workspace {
+        if database_kind == DatabaseKind::Workspace && matches!(schema, OwnerSchema::Framework(_)) {
             let ordinal_gap = connection
                 .prepare(
                     "SELECT 1 FROM echo_agent_transcript_projection_ordinal
@@ -210,6 +217,7 @@ impl SqliteBackupReceipt {
                 .into());
             }
         }
+        schema.validate_snapshot(&connection, database_kind)?;
         verify_content_hashes(&connection)?;
         let bytes = matching_existing_regular_len(path, &guard)
             .map_err(|error| memory_io_error("verify validated backup identity", error))?;
@@ -420,7 +428,7 @@ mod tests {
         })?;
         let path = root.path().join("prior.sqlite");
         source.backup_to(&path)?;
-        let prior = FORMAT_VERSION
+        let prior = crate::sqlite::FORMAT_VERSION
             .checked_sub(1)
             .ok_or_else(|| MemoryError::Unsupported("test format underflow".into()))?;
         let connection = Connection::open(&path)

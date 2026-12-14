@@ -30,7 +30,7 @@ pub use content::{
 pub use db::{DatabaseKind, SqliteDatabase};
 pub use schema::{
     FORMAT_VERSION, FRAMEWORK_CORE_TABLE_COUNT, FRAMEWORK_TABLE_COUNT, SchemaScope,
-    ensure_core_schema, ensure_journal_schema, ensure_schema,
+    SqliteApplicationSchema, ensure_core_schema, ensure_journal_schema, ensure_schema,
 };
 
 pub use transcript::{

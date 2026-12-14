@@ -30,7 +30,7 @@ pub use conversation::{
     ManagedConversationMetadataUpdateReceipt, ManagedConversationMetadataUpdateStatus,
     NewConversation, PersistenceCallCapability, PersistenceCallContext, StoreHistoryContentChunk,
     StoreHistoryContentRef, StoreHistoryContentRequest, StoreHistoryExecutionCoordinates,
-    StoreHistoryField, StoreHistoryMessageInfo, StoreHistoryMetadataKind,
+    StoreHistoryConfirmedAnswer, StoreHistoryField, StoreHistoryMessageInfo, StoreHistoryMetadataKind,
     StoreHistoryMetadataLookup, StoreHistoryMetadataNode, StoreHistoryMetadataNodes,
     StoreHistoryMetadataNodesRequest, StoreHistoryMetadataPage, StoreHistoryMetadataPageRequest,
     StoreHistoryMetadataRoot, StoreHistoryMetadataSelector, StoreHistoryNativeManifest,

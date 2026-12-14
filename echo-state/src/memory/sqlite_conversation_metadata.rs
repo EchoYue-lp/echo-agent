@@ -105,13 +105,19 @@ fn index_root(connection: &Connection, row: &Header) -> Result<String> {
     }
     let key = metadata_node_key("");
     let node=connection.query_row(&format!("SELECT {COLUMNS} FROM echo_agent_metadata_node WHERE root_content_id=?1 AND node_key=?2"),params![root,&key[..]],node_row).optional().map_err(|e|memory_io_error("read metadata index root",e))?.ok_or_else(||invalid("metadata index root is unprepared or missing"))?;
-    if kind(&node)? != StoreHistoryMetadataKind::Object
+    checked_root_count(&node)?;
+    Ok(root.clone())
+}
+
+fn checked_root_count(node: &NodeRow) -> Result<i64> {
+    if kind(node)? != StoreHistoryMetadataKind::Object
         || !node.path.is_empty()
         || node.position != 0
     {
         return Err(invalid("invalid metadata extension root"));
     }
-    Ok(root.clone())
+    node.count
+        .ok_or_else(|| invalid("metadata root count is missing"))
 }
 // A missing extension must not turn a broken parent index into a local-source claim.
 // Small object membership is checked with at most 51 index entries. Larger
@@ -240,19 +246,62 @@ fn describe(
         logical_pointer: row.pointer,
     })
 }
-pub(super) fn extensions_root(
-    connection: &Connection,
-    snapshot: &str,
-    row: &Header,
-) -> Result<StoreHistoryMetadataRoot> {
-    let root = index_root(connection, row)?;
-    let key = metadata_node_key("");
-    let count:i64=connection.query_row("SELECT child_count FROM echo_agent_metadata_node WHERE root_content_id=?1 AND node_key=?2",params![root,&key[..]],|record|record.get(0)).map_err(|e|memory_io_error("read metadata root count",e))?;
-    Ok(StoreHistoryMetadataRoot {
-        reference: node_reference(snapshot, row, &key)?,
-        child_count: count.to_string(),
-    })
+pub(super) struct PageRoots(BTreeMap<String, NodeRow>);
+
+impl PageRoots {
+    pub(super) fn load(connection: &Connection, rows: &[Header]) -> Result<Self> {
+        let roots: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.native.is_some())
+            .filter_map(|row| row.envelope.as_deref())
+            .collect();
+        if roots.is_empty() {
+            return Ok(Self(BTreeMap::new()));
+        }
+        let mut statement = connection
+            .prepare_cached(concat!(
+                "SELECT node.node_key,node.path,node.position,node.item_name,node.node_kind,node.child_count,",
+                "node.value_content_id,node.logical_pointer,node.root_content_id ",
+                "FROM json_each(?1) wanted CROSS JOIN echo_agent_metadata_node node ",
+                "ON node.root_content_id=wanted.value AND node.node_key=?2",
+            ))
+            .map_err(|error| memory_io_error("prepare history metadata roots", error))?;
+        let rows = statement
+            .query_map(
+                params![serde_json::to_string(&roots)?, &metadata_node_key("")[..]],
+                |row| Ok((row.get(8)?, node_row(row)?)),
+            )
+            .map_err(|error| memory_io_error("select history metadata roots", error))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map(Self)
+            .map_err(|error| memory_io_error("read history metadata roots", error).into())
+    }
+
+    pub(super) fn extensions_root(
+        &self,
+        contents: &PageContent,
+        snapshot: &str,
+        row: &Header,
+    ) -> Result<StoreHistoryMetadataRoot> {
+        let envelope = row
+            .envelope
+            .as_ref()
+            .ok_or_else(|| invalid("native metadata envelope is missing"))?;
+        if contents.blob(envelope)?.head.0 != ENVELOPE_CODEC {
+            return Err(invalid("unsupported metadata index envelope codec"));
+        }
+        let node = self
+            .0
+            .get(envelope)
+            .ok_or_else(|| invalid("metadata index root is unprepared or missing"))?;
+        let count = checked_root_count(node)?;
+        Ok(StoreHistoryMetadataRoot {
+            reference: node_reference(snapshot, row, &node.key)?,
+            child_count: count.to_string(),
+        })
+    }
 }
+
 pub(super) fn content_owner(
     connection: &Connection,
     message: &Header,

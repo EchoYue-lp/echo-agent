@@ -39,7 +39,7 @@ pub use echo_core::memory::conversation::{
     ManagedConversationMetadataUpdateReceipt, ManagedConversationMetadataUpdateStatus,
     NewConversation, PersistenceCallCapability, PersistenceCallContext, StoreHistoryContentChunk,
     StoreHistoryContentRef, StoreHistoryContentRequest, StoreHistoryExecutionCoordinates,
-    StoreHistoryField, StoreHistoryMessageInfo, StoreHistoryMetadataKind,
+    StoreHistoryConfirmedAnswer, StoreHistoryField, StoreHistoryMessageInfo, StoreHistoryMetadataKind,
     StoreHistoryMetadataLookup, StoreHistoryMetadataNode, StoreHistoryMetadataNodes,
     StoreHistoryMetadataNodesRequest, StoreHistoryMetadataPage, StoreHistoryMetadataPageRequest,
     StoreHistoryMetadataRoot, StoreHistoryMetadataSelector, StoreHistoryNativeManifest,
@@ -71,7 +71,7 @@ pub use embedding_store::EmbeddingStore;
 pub use file_conversation::FileConversationStore;
 pub use snapshot::{SnapshotManager, SnapshotPolicy, StateSnapshot};
 #[cfg(feature = "sqlite")]
-pub use sqlite_conversation::SqliteConversationStore;
+pub use sqlite_conversation::{SqliteConversationStore, SqliteConversationTransaction};
 #[cfg(feature = "sqlite")]
 pub use sqlite_store::{
     MEMORY_KV_DDL, MEMORY_KV_FTS_DDL, SqliteMemoryKeySnapshot, SqliteMemoryKeyWitness,

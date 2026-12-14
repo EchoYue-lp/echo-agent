@@ -833,7 +833,6 @@ impl RuntimeTranscriptAckRequest {
         if self
             .checkpoint
             .restore_managed_runtime_payload()?
-            .clone()
             .pending_transcript_projection
             .is_some()
         {
@@ -1338,7 +1337,7 @@ fn persisted_delete_receipt(
     }
 }
 
-/// Result of the original prepare/apply/ACK units sharing one physical commit.
+/// Result of committing a transcript and its final checkpoint together.
 /// Rejected outcomes carry only records that remain valid after rollback.
 #[derive(Debug, Clone)]
 pub enum RuntimeTranscriptCommitOutcome {

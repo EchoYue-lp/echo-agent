@@ -35,9 +35,7 @@ use echo_core::error::{MemoryError, Result};
 use echo_core::memory::conversation::PersistenceCallContext;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
-use super::schema::{
-    SchemaScope, ensure_core_schema, ensure_journal_schema, ensure_schema, inspect_existing_schema,
-};
+use super::schema::{OwnerSchema, SchemaScope, SqliteApplicationSchema, ensure_journal_schema};
 use crate::util::{expand_tilde, memory_io_error};
 
 /// Upper bound for one call's SQLite busy wait.
@@ -86,6 +84,7 @@ struct DatabaseInner {
     kind: DatabaseKind,
     product_data_generation: String,
     workspace_id: Option<String>,
+    schema: OwnerSchema,
     file_guard: Option<ExistingRegularFileGuard>,
     connection: Mutex<Connection>,
     connection_identity: AtomicUsize,
@@ -111,6 +110,35 @@ impl SqliteDatabase {
         path: impl AsRef<Path>,
         product_data_generation: &str,
         workspace_id: &str,
+    ) -> Result<bool> {
+        Self::remove_closed_workspace_with_schema(
+            path,
+            product_data_generation,
+            workspace_id,
+            OwnerSchema::Framework(SchemaScope::Core),
+        )
+    }
+
+    /// Remove a retired application database using its own identity validator.
+    pub fn remove_closed_application_workspace(
+        path: impl AsRef<Path>,
+        product_data_generation: &str,
+        workspace_id: &str,
+        schema: &'static SqliteApplicationSchema,
+    ) -> Result<bool> {
+        Self::remove_closed_workspace_with_schema(
+            path,
+            product_data_generation,
+            workspace_id,
+            OwnerSchema::Application(schema),
+        )
+    }
+
+    fn remove_closed_workspace_with_schema(
+        path: impl AsRef<Path>,
+        product_data_generation: &str,
+        workspace_id: &str,
+        schema: OwnerSchema,
     ) -> Result<bool> {
         let requested = expand_tilde(path.as_ref());
         let metadata = match std::fs::symlink_metadata(&requested) {
@@ -151,14 +179,14 @@ impl SqliteDatabase {
                 .map_err(|error| memory_io_error("inspect retired workspace SQLite", error))?;
         // Removal only needs the always-present core identity; a journal-free
         // (Echo) database must still be removable.
-        if super::schema::inspect_existing_schema(
-            &connection,
-            DatabaseKind::Workspace,
-            product_data_generation,
-            Some(workspace_id),
-            SchemaScope::Core,
-        )?
-        .is_none()
+        if schema
+            .inspect(
+                &connection,
+                DatabaseKind::Workspace,
+                product_data_generation,
+                Some(workspace_id),
+            )?
+            .is_none()
         {
             return Err(MemoryError::Unsupported(
                 "workspace SQLite removal has no owned format identity".into(),
@@ -215,7 +243,7 @@ impl SqliteDatabase {
             DatabaseKind::Workspace,
             product_data_generation.into(),
             Some(workspace_id),
-            SchemaScope::Full,
+            OwnerSchema::Framework(SchemaScope::Full),
         )
     }
 
@@ -233,7 +261,24 @@ impl SqliteDatabase {
             DatabaseKind::Workspace,
             product_data_generation.into(),
             Some(workspace_id),
-            SchemaScope::Core,
+            OwnerSchema::Framework(SchemaScope::Core),
+        )
+    }
+
+    /// Open or create a database managed by an application format.
+    pub fn open_application(
+        path: impl AsRef<Path>,
+        kind: DatabaseKind,
+        product_data_generation: impl Into<String>,
+        workspace_id: Option<&str>,
+        schema: &'static SqliteApplicationSchema,
+    ) -> Result<Self> {
+        Self::open(
+            path,
+            kind,
+            product_data_generation.into(),
+            workspace_id,
+            OwnerSchema::Application(schema),
         )
     }
 
@@ -248,6 +293,35 @@ impl SqliteDatabase {
         path: impl AsRef<Path>,
         product_data_generation: impl Into<String>,
         workspace_id: &str,
+    ) -> Result<Option<Self>> {
+        Self::open_existing_workspace_with_schema(
+            path,
+            product_data_generation,
+            workspace_id,
+            OwnerSchema::Framework(SchemaScope::Core),
+        )
+    }
+
+    /// Open an existing application workspace without creating or repairing it.
+    pub fn open_existing_application_workspace(
+        path: impl AsRef<Path>,
+        product_data_generation: impl Into<String>,
+        workspace_id: &str,
+        schema: &'static SqliteApplicationSchema,
+    ) -> Result<Option<Self>> {
+        Self::open_existing_workspace_with_schema(
+            path,
+            product_data_generation,
+            workspace_id,
+            OwnerSchema::Application(schema),
+        )
+    }
+
+    fn open_existing_workspace_with_schema(
+        path: impl AsRef<Path>,
+        product_data_generation: impl Into<String>,
+        workspace_id: &str,
+        schema: OwnerSchema,
     ) -> Result<Option<Self>> {
         if workspace_id.is_empty() {
             return Err(MemoryError::Unsupported(
@@ -275,7 +349,7 @@ impl SqliteDatabase {
                 DatabaseKind::Workspace,
                 &generation,
                 Some(workspace_id),
-                SchemaScope::Core,
+                schema,
             )
             .map(Some);
         }
@@ -295,17 +369,19 @@ impl SqliteDatabase {
                 .map_err(|error| memory_io_error("acquire SQLite owner lifetime lease", error))?,
         );
         let connection = open_existing_connection(&path, &requested, &file_guard)?;
-        let database_id = inspect_existing_schema(
-            &connection,
-            DatabaseKind::Workspace,
-            &generation,
-            Some(workspace_id),
-            SchemaScope::Core,
-        )?
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| {
-            MemoryError::Unsupported("existing SQLite file has no current-format identity".into())
-        })?;
+        let database_id = schema
+            .inspect(
+                &connection,
+                DatabaseKind::Workspace,
+                &generation,
+                Some(workspace_id),
+            )?
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                MemoryError::Unsupported(
+                    "existing SQLite file has no current-format identity".into(),
+                )
+            })?;
         configure_connection(&connection)?;
         matching_existing_regular_len(&requested, &file_guard).map_err(|error| {
             memory_io_error("existing SQLite file changed during admission", error)
@@ -319,6 +395,7 @@ impl SqliteDatabase {
             generation,
             Some(workspace_id),
             database_id,
+            schema,
             Some(file_guard),
             &mut lifetime_lease,
         )?;
@@ -336,7 +413,7 @@ impl SqliteDatabase {
             DatabaseKind::User,
             product_data_generation.into(),
             None,
-            SchemaScope::Full,
+            OwnerSchema::Framework(SchemaScope::Full),
         )
     }
 
@@ -350,7 +427,7 @@ impl SqliteDatabase {
             DatabaseKind::User,
             product_data_generation.into(),
             None,
-            SchemaScope::Core,
+            OwnerSchema::Framework(SchemaScope::Core),
         )
     }
 
@@ -359,7 +436,7 @@ impl SqliteDatabase {
         kind: DatabaseKind,
         product_data_generation: String,
         workspace_id: Option<&str>,
-        scope: SchemaScope,
+        schema: OwnerSchema,
     ) -> Result<Self> {
         let path = expand_tilde(path.as_ref());
         if let Some(parent) = path.parent()
@@ -384,7 +461,7 @@ impl SqliteDatabase {
                 kind,
                 &product_data_generation,
                 workspace_id,
-                scope,
+                schema,
             );
         }
         let mut lifetime_lease = Some(
@@ -400,7 +477,7 @@ impl SqliteDatabase {
             product_data_generation,
             workspace_id,
             &mut lifetime_lease,
-            scope,
+            schema,
         )?;
         owners.insert(path, Arc::downgrade(&database.inner));
         Ok(database)
@@ -411,11 +488,12 @@ impl SqliteDatabase {
         kind: DatabaseKind,
         product_data_generation: &str,
         workspace_id: Option<&str>,
-        scope: SchemaScope,
+        schema: OwnerSchema,
     ) -> Result<Self> {
         if inner.kind != kind
             || inner.product_data_generation != product_data_generation
             || inner.workspace_id.as_deref() != workspace_id
+            || !inner.schema.same_format(schema)
         {
             return Err(MemoryError::Unsupported(
                 "SQLite owner scope, workspace or product generation mismatch".into(),
@@ -423,19 +501,16 @@ impl SqliteDatabase {
             .into());
         }
         inner.run(None, |connection| {
-            let identity = inspect_existing_schema(
-                connection,
-                kind,
-                product_data_generation,
-                workspace_id,
-                SchemaScope::Core,
-            )?;
+            let identity =
+                schema
+                    .core()
+                    .inspect(connection, kind, product_data_generation, workspace_id)?;
             if identity.as_deref() != Some(inner.database_id.as_str()) {
                 return Err(
                     MemoryError::Unsupported("live SQLite owner identity changed".into()).into(),
                 );
             }
-            if scope == SchemaScope::Full {
+            if matches!(schema, OwnerSchema::Framework(SchemaScope::Full)) {
                 // Full consumers alone opt in after Core authority is valid.
                 ensure_journal_schema(connection, kind)?;
             }
@@ -458,7 +533,7 @@ impl SqliteDatabase {
             kind,
             product_data_generation,
             workspace_id,
-            SchemaScope::Full,
+            OwnerSchema::Framework(SchemaScope::Full),
         )
     }
 
@@ -472,7 +547,7 @@ impl SqliteDatabase {
             kind,
             product_data_generation,
             workspace_id,
-            SchemaScope::Core,
+            OwnerSchema::Framework(SchemaScope::Core),
         )
     }
 
@@ -480,7 +555,7 @@ impl SqliteDatabase {
         kind: DatabaseKind,
         product_data_generation: impl Into<String>,
         workspace_id: Option<&str>,
-        scope: SchemaScope,
+        schema: OwnerSchema,
     ) -> Result<Self> {
         let connection = Connection::open_in_memory()
             .map_err(|error| memory_io_error("failed to open in-memory SQLite database", error))?;
@@ -491,7 +566,7 @@ impl SqliteDatabase {
             product_data_generation.into(),
             workspace_id,
             &mut None,
-            scope,
+            schema,
         )
     }
 
@@ -502,27 +577,13 @@ impl SqliteDatabase {
         product_data_generation: String,
         workspace_id: Option<&str>,
         lifetime_lease: &mut Option<SharedFileLease>,
-        scope: SchemaScope,
+        schema: OwnerSchema,
     ) -> Result<Self> {
-        super::schema::inspect_existing_schema(
-            &connection,
-            kind,
-            &product_data_generation,
-            workspace_id,
-            scope,
-        )?;
-        // Durability and safety settings are applied before any schema work so a
-        // half-created database is never published under weaker settings.
+        schema.inspect(&connection, kind, &product_data_generation, workspace_id)?;
+        // Apply durability settings before creating any schema or publishing its owner.
         configure_connection(&connection)?;
-
-        let database_id = match scope {
-            SchemaScope::Full => {
-                ensure_schema(&connection, kind, &product_data_generation, workspace_id)?
-            }
-            SchemaScope::Core => {
-                ensure_core_schema(&connection, kind, &product_data_generation, workspace_id)?
-            }
-        };
+        let database_id =
+            schema.initialize(&connection, kind, &product_data_generation, workspace_id)?;
 
         let file_guard = if path == Path::new(":memory:") {
             None
@@ -539,6 +600,7 @@ impl SqliteDatabase {
             product_data_generation,
             workspace_id,
             database_id,
+            schema,
             file_guard,
             lifetime_lease,
         )
@@ -552,6 +614,7 @@ impl SqliteDatabase {
         product_data_generation: String,
         workspace_id: Option<&str>,
         database_id: String,
+        schema: OwnerSchema,
         file_guard: Option<ExistingRegularFileGuard>,
         lifetime_lease: &mut Option<SharedFileLease>,
     ) -> Result<Self> {
@@ -562,6 +625,7 @@ impl SqliteDatabase {
                 kind,
                 product_data_generation,
                 workspace_id: workspace_id.map(str::to_string),
+                schema,
                 file_guard,
                 connection: Mutex::new(connection),
                 connection_identity: AtomicUsize::new(0),
@@ -582,6 +646,15 @@ impl SqliteDatabase {
             );
         }
         Ok(database)
+    }
+
+    pub(super) fn schema(&self) -> OwnerSchema {
+        self.inner.schema
+    }
+
+    /// Test whether this owner was opened with the given application schema.
+    pub fn uses_application_schema(&self, schema: &'static SqliteApplicationSchema) -> bool {
+        self.schema().same_format(OwnerSchema::Application(schema))
     }
 
     /// Retain a request's existing resources through its actual blocking I/O.
@@ -1395,14 +1468,14 @@ mod tests {
                 kind,
                 "head-owner".into(),
                 workspace,
-                SchemaScope::Core,
+                OwnerSchema::Framework(SchemaScope::Core),
             )?;
             let core = SqliteDatabase::open(
                 &path,
                 kind,
                 "head-owner".into(),
                 workspace,
-                SchemaScope::Core,
+                OwnerSchema::Framework(SchemaScope::Core),
             )?;
             assert!(first.same_owner(&core));
             first.read_blocking(None, |connection| {
@@ -1416,7 +1489,7 @@ mod tests {
                 kind,
                 "head-owner".into(),
                 workspace,
-                SchemaScope::Full,
+                OwnerSchema::Framework(SchemaScope::Full),
             )?;
             assert!(first.same_owner(&full));
             full.read_blocking(None, |connection| {
@@ -1446,7 +1519,7 @@ mod tests {
                 kind,
                 "head-owner".into(),
                 workspace,
-                SchemaScope::Core,
+                OwnerSchema::Framework(SchemaScope::Core),
             )?;
             first.transaction_blocking(None, |transaction| {
                 super::super::put_text(transaction, "body")?;
@@ -1469,14 +1542,19 @@ mod tests {
             let before_wal = std::fs::read(&wal)
                 .map_err(|error| memory_io_error("read original missing-head WAL", error))?;
             for scope in [SchemaScope::Core, SchemaScope::Full] {
-                let error =
-                    SqliteDatabase::open(&path, kind, "head-owner".into(), workspace, scope)
-                        .err()
-                        .ok_or_else(|| {
-                            MemoryError::SerializationError(
-                                "live owner accepted a missing current head".into(),
-                            )
-                        })?;
+                let error = SqliteDatabase::open(
+                    &path,
+                    kind,
+                    "head-owner".into(),
+                    workspace,
+                    OwnerSchema::Framework(scope),
+                )
+                .err()
+                .ok_or_else(|| {
+                    MemoryError::SerializationError(
+                        "live owner accepted a missing current head".into(),
+                    )
+                })?;
                 assert!(
                     error
                         .to_string()
@@ -1704,6 +1782,160 @@ mod tests {
             Ok(count)
         })?;
         assert_eq!(count, 0, "failed transaction must not leave rows behind");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod application_schema_tests {
+    use super::*;
+    use crate::sqlite::SqliteBackupReceipt;
+
+    fn scratch_directory() -> Result<PathBuf> {
+        let directory =
+            std::env::temp_dir().join(format!("echo-app-schema-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory)
+            .map_err(|error| memory_io_error("create test directory", error))?;
+        Ok(directory)
+    }
+
+    fn create(transaction: &Transaction<'_>, _: DatabaseKind) -> Result<()> {
+        transaction
+            .execute_batch(
+                "CREATE TABLE echo_agent_test_item(id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+            )
+            .map_err(|error| memory_io_error("create test application schema", error))?;
+        Ok(())
+    }
+
+    fn validate(connection: &Connection, _: DatabaseKind) -> Result<()> {
+        connection
+            .prepare("SELECT id,label FROM echo_agent_test_item LIMIT 0")
+            .map_err(|error| memory_io_error("validate test application schema", error))?;
+        Ok(())
+    }
+
+    fn validate_snapshot(connection: &Connection, _: DatabaseKind) -> Result<()> {
+        let bad = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM echo_agent_test_item WHERE label='invalid')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| memory_io_error("validate test application snapshot", error))?;
+        if bad {
+            return Err(MemoryError::Unsupported("invalid test application item".into()).into());
+        }
+        Ok(())
+    }
+
+    static APPLICATION: SqliteApplicationSchema =
+        SqliteApplicationSchema::new(11, create, validate, validate_snapshot);
+
+    #[test]
+    fn application_format_uses_one_owner_and_validates_its_snapshot() -> Result<()> {
+        let directory = scratch_directory()?;
+        let path = directory.join("app.sqlite");
+        let snapshot = directory.join("snapshot.sqlite");
+        let database = SqliteDatabase::open_application(
+            &path,
+            DatabaseKind::Workspace,
+            "test-generation",
+            Some("test-workspace"),
+            &APPLICATION,
+        )?;
+        let owner = SqliteDatabase::open_existing_application_workspace(
+            &path,
+            "test-generation",
+            "test-workspace",
+            &APPLICATION,
+        )?
+        .ok_or_else(|| MemoryError::IoError("application owner missing".into()))?;
+        assert!(owner.same_owner(&database));
+        assert!(
+            SqliteDatabase::open_workspace_core(&path, "test-generation", "test-workspace")
+                .is_err()
+        );
+        database.read_blocking(None, |connection| {
+            let framework_table: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='echo_agent_message_version')",
+                [],
+                |row| row.get(0),
+            ).map_err(|error| memory_io_error("inspect application table set", error))?;
+            assert!(!framework_table);
+            Ok(())
+        })?;
+        assert_eq!(database.backup_to(&snapshot)?.format_version, 11);
+        assert!(SqliteBackupReceipt::inspect(&snapshot).is_err());
+        assert_eq!(
+            SqliteBackupReceipt::inspect_application(&snapshot, &APPLICATION)?.database_id,
+            database.database_id()
+        );
+        drop(owner);
+        drop(database);
+        assert!(SqliteDatabase::remove_closed_application_workspace(
+            &path,
+            "test-generation",
+            "test-workspace",
+            &APPLICATION,
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn application_format_rejects_framework_files_and_partial_schemas() -> Result<()> {
+        let directory = scratch_directory()?;
+        let framework = directory.join("framework.sqlite");
+        drop(SqliteDatabase::open_workspace_core(
+            &framework,
+            "generation",
+            "workspace",
+        )?);
+        let app = directory.join("application.sqlite");
+        let database = SqliteDatabase::open_application(
+            &app,
+            DatabaseKind::Workspace,
+            "generation",
+            Some("workspace"),
+            &APPLICATION,
+        )?;
+        database.transaction_blocking(None, |connection| {
+            connection
+                .execute_batch("INSERT INTO echo_agent_test_item VALUES (1, 'invalid')")
+                .map_err(|error| memory_io_error("insert bad item", error))?;
+            Ok(())
+        })?;
+        assert!(
+            database
+                .backup_to(directory.join("invalid.sqlite"))
+                .is_err()
+        );
+        drop(database);
+        let connection =
+            Connection::open(&app).map_err(|error| memory_io_error("open test database", error))?;
+        connection
+            .execute_batch("DROP TABLE echo_agent_test_item")
+            .map_err(|error| memory_io_error("make test database incomplete", error))?;
+        drop(connection);
+        for path in [&framework, &app] {
+            let before = std::fs::read(path)
+                .map_err(|error| memory_io_error("read test database", error))?;
+            assert!(
+                SqliteDatabase::open_application(
+                    path,
+                    DatabaseKind::Workspace,
+                    "generation",
+                    Some("workspace"),
+                    &APPLICATION,
+                )
+                .is_err()
+            );
+            assert_eq!(
+                std::fs::read(path)
+                    .map_err(|error| memory_io_error("read test database", error))?,
+                before
+            );
+        }
         Ok(())
     }
 }

@@ -167,19 +167,31 @@ pub fn store_message(
 
     insert_tool_call_headers(connection, &version_id, message.tool_calls.as_deref())?;
 
-    let raw_index = insert_view(
-        connection,
-        &version_id,
-        VIEW_RAW,
-        message.assistant_blocks.as_deref(),
-    )?;
-    insert_view_with_origin(
-        connection,
-        &version_id,
-        VIEW_APPROVED,
-        message.approved_assistant_blocks.as_deref(),
-        &raw_index,
-    )?;
+    let raw = message.assistant_blocks.as_deref();
+    let approved = message.approved_assistant_blocks.as_deref();
+    let raw_index =
+        insert_view_with_origin(connection, &version_id, VIEW_RAW, raw, &HashMap::new())?;
+    if let Some(raw) = raw.filter(|blocks| !blocks.is_empty() && Some(*blocks) == approved) {
+        // Equality includes every provider and reasoning field, plus the order.
+        // The approved view can reference the already written raw deltas in one statement.
+        let copied = connection
+            .execute(
+                "INSERT INTO echo_agent_message_block_ref (version_id, view_kind, position, delta_id)
+                 SELECT version_id, ?2, position, delta_id
+                 FROM echo_agent_message_block_ref
+                 WHERE version_id = ?1 AND view_kind = ?3",
+                params![version_id, VIEW_APPROVED, VIEW_RAW],
+            )
+            .map_err(|error| memory_io_error("failed to reference identical approved blocks", error))?;
+        if copied != raw.len() {
+            return Err(MemoryError::SerializationError(
+                "raw output reference count changed while storing the approved view".into(),
+            )
+            .into());
+        }
+    } else {
+        insert_view_with_origin(connection, &version_id, VIEW_APPROVED, approved, &raw_index)?;
+    }
 
     Ok(StoredMessageVersion {
         version_id,
@@ -446,13 +458,24 @@ pub fn load_message(connection: &Connection, version_id: &str) -> Result<Option<
             "execution_status",
         )?),
     };
+    let mut verified_blocks = (raw_present == 1 && approved_present == 1).then(HashMap::new);
     let assistant_blocks = if raw_present == 1 {
-        Some(load_view(connection, version_id, VIEW_RAW)?)
+        Some(load_view(
+            connection,
+            version_id,
+            VIEW_RAW,
+            verified_blocks.as_mut(),
+        )?)
     } else {
         None
     };
     let approved_assistant_blocks = if approved_present == 1 {
-        Some(load_view(connection, version_id, VIEW_APPROVED)?)
+        Some(load_view(
+            connection,
+            version_id,
+            VIEW_APPROVED,
+            verified_blocks.as_mut(),
+        )?)
     } else {
         None
     };
@@ -884,15 +907,6 @@ fn decode_json<T: for<'de> serde::Deserialize<'de>>(
     })
 }
 
-fn insert_view(
-    connection: &Connection,
-    version_id: &str,
-    view: &str,
-    blocks: Option<&[AssistantMessageBlock]>,
-) -> Result<HashMap<(String, String, u64), String>> {
-    insert_view_with_origin(connection, version_id, view, blocks, &HashMap::new())
-}
-
 fn insert_view_with_origin(
     connection: &Connection,
     version_id: &str,
@@ -904,6 +918,12 @@ fn insert_view_with_origin(
     let Some(blocks) = blocks else {
         return Ok(index);
     };
+    let mut statement = connection
+        .prepare_cached(
+            "INSERT INTO echo_agent_message_block_ref (version_id, view_kind, position, delta_id)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|error| memory_io_error("failed to prepare block references", error))?;
     for (position, block) in blocks.iter().enumerate() {
         let coordinates = (
             block.request_id.clone(),
@@ -918,12 +938,8 @@ fn insert_view_with_origin(
         let position = i64::try_from(position).map_err(|error| {
             MemoryError::Unsupported(format!("block position exceeds SQLite range: {error}"))
         })?;
-        connection
-            .execute(
-                "INSERT INTO echo_agent_message_block_ref (version_id, view_kind, position, delta_id)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![version_id, view, position, delta_id],
-            )
+        statement
+            .execute(params![version_id, view, position, delta_id])
             .map_err(|error| memory_io_error("failed to insert block reference", error))?;
         index.entry(coordinates).or_insert(delta_id);
     }
@@ -1025,8 +1041,7 @@ fn ensure_output_source(connection: &Connection, block: &AssistantMessageBlock) 
     let identity_bytes = serde_json::to_vec(&identity).map_err(|error| {
         MemoryError::SerializationError(format!("failed to serialize output source: {error}"))
     })?;
-    let source_key = hex(&Sha256::digest(&identity_bytes));
-    let source_id = format!("source:{source_key}");
+    let source_id = format!("source:{}", hex(&Sha256::digest(&identity_bytes)));
 
     let existing = connection
         .query_row(
@@ -1060,12 +1075,11 @@ fn ensure_output_source(connection: &Connection, block: &AssistantMessageBlock) 
             connection
                 .execute(
                     "INSERT INTO echo_agent_model_output_source
-                        (source_id, source_key, request_id, block_id, provider,
+                        (source_id, request_id, block_id, provider,
                          native_source_content_id, native_source_coordinates_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
                         source_id,
-                        source_key,
                         block.request_id,
                         block.block_id,
                         block.provider,
@@ -1083,12 +1097,13 @@ fn load_view(
     connection: &Connection,
     version_id: &str,
     view: &str,
+    mut verified_blocks: Option<&mut HashMap<String, AssistantMessageBlock>>,
 ) -> Result<Vec<AssistantMessageBlock>> {
     let mut statement = connection
         .prepare(
             "SELECT s.request_id, s.block_id, s.provider, s.native_source_content_id,
                     d.sequence, d.phase, d.delta_content_id, d.complete, d.reasoning_content_id,
-                    d.canonical_publication_digest
+                    d.canonical_publication_digest, d.delta_id
              FROM echo_agent_message_block_ref r
              JOIN echo_agent_output_delta d ON d.delta_id = r.delta_id
              JOIN echo_agent_model_output_source s ON s.source_id = d.source_id
@@ -1105,6 +1120,20 @@ fn load_view(
         .next()
         .map_err(|error| memory_io_error("failed to read block row", error))?
     {
+        // References in either view still select their own order and delta ID.
+        // A shared immutable delta needs one body read and digest check per message.
+        let delta_id: Option<String> = verified_blocks
+            .as_ref()
+            .map(|_| row.get(10))
+            .transpose()
+            .map_err(|error| memory_io_error("failed to read delta identity", error))?;
+        if let Some(block) = verified_blocks
+            .as_ref()
+            .and_then(|cache| cache.get(delta_id.as_deref()?))
+        {
+            blocks.push(block.clone());
+            continue;
+        }
         let native_source_content_id: Option<String> = row
             .get(3)
             .map_err(|error| memory_io_error("failed to read source id", error))?;
@@ -1171,6 +1200,9 @@ fn load_view(
                 "canonical publication digest mismatch".to_string(),
             )
             .into());
+        }
+        if let (Some(cache), Some(delta_id)) = (verified_blocks.as_mut(), delta_id) {
+            cache.insert(delta_id, block.clone());
         }
         blocks.push(block);
     }

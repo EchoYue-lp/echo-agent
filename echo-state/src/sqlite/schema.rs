@@ -17,13 +17,160 @@ use super::db::DatabaseKind;
 use crate::util::memory_io_error;
 
 /// Current on-disk format version (`database_metadata.format_version`).
-pub const FORMAT_VERSION: i64 = 9;
+pub const FORMAT_VERSION: i64 = 10;
 
 /// Number of tables this module owns. Used by tests and by startup diagnostics.
-pub const FRAMEWORK_TABLE_COUNT: usize = 30;
+pub const FRAMEWORK_TABLE_COUNT: usize = 29;
 
 /// Number of tables in [`SchemaScope::Core`] (business tables, no journal).
 pub const FRAMEWORK_CORE_TABLE_COUNT: usize = FRAMEWORK_TABLE_COUNT - 6;
+
+/// An application-owned schema sharing the Framework's SQLite owner and content pool.
+pub struct SqliteApplicationSchema {
+    version: i64,
+    create: fn(&rusqlite::Transaction<'_>, DatabaseKind) -> Result<()>,
+    validate: fn(&Connection, DatabaseKind) -> Result<()>,
+    validate_snapshot: fn(&Connection, DatabaseKind) -> Result<()>,
+}
+
+impl SqliteApplicationSchema {
+    /// Register the DDL, read-only schema check and backup-specific data check.
+    /// The owner writes its identity in the same transaction as the DDL.
+    pub const fn new(
+        version: i64,
+        create: fn(&rusqlite::Transaction<'_>, DatabaseKind) -> Result<()>,
+        validate: fn(&Connection, DatabaseKind) -> Result<()>,
+        validate_snapshot: fn(&Connection, DatabaseKind) -> Result<()>,
+    ) -> Self {
+        Self {
+            version,
+            create,
+            validate,
+            validate_snapshot,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OwnerSchema {
+    Framework(SchemaScope),
+    Application(&'static SqliteApplicationSchema),
+}
+
+impl OwnerSchema {
+    pub(super) fn core(self) -> Self {
+        match self {
+            Self::Framework(_) => Self::Framework(SchemaScope::Core),
+            application => application,
+        }
+    }
+
+    pub(super) fn same_format(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Framework(_), Self::Framework(_)) => true,
+            (Self::Application(left), Self::Application(right)) => std::ptr::eq(left, right),
+            _ => false,
+        }
+    }
+
+    pub(super) fn inspect(
+        self,
+        connection: &Connection,
+        kind: DatabaseKind,
+        generation: &str,
+        workspace: Option<&str>,
+    ) -> Result<Option<String>> {
+        match self {
+            Self::Framework(scope) => {
+                inspect_existing_schema(connection, kind, generation, workspace, scope)
+            }
+            Self::Application(format) => {
+                if format.version <= 0 || format.version == FORMAT_VERSION {
+                    return Err(MemoryError::Unsupported(
+                        "invalid application SQLite format version".into(),
+                    )
+                    .into());
+                }
+                let id = inspect_schema_identity(
+                    connection,
+                    kind,
+                    generation,
+                    workspace,
+                    format.version,
+                )?;
+                if id.is_some() {
+                    connection.prepare("SELECT content_id,codec,payload,byte_length,sha256 FROM echo_agent_content_blob LIMIT 0")
+                        .map_err(|error| memory_io_error("verify application content pool", error))?;
+                    connection.prepare("SELECT content_id,window_index,byte_length,sha256 FROM echo_agent_content_hash_window LIMIT 0")
+                        .map_err(|error| memory_io_error("verify application content windows", error))?;
+                    connection.prepare("SELECT scope_id,key,semantic_revision,present,tip_operation_id FROM echo_agent_memory_kv_head LIMIT 0")
+                        .map_err(|error| memory_io_error("verify application memory KV head", error))?;
+                    (format.validate)(connection, kind)?;
+                }
+                Ok(id)
+            }
+        }
+    }
+
+    pub(super) fn initialize(
+        self,
+        connection: &Connection,
+        kind: DatabaseKind,
+        generation: &str,
+        workspace: Option<&str>,
+    ) -> Result<String> {
+        match self {
+            Self::Framework(scope) => {
+                ensure_scoped_schema(connection, kind, generation, workspace, scope)
+            }
+            Self::Application(format) => {
+                if let Some(id) = self.inspect(connection, kind, generation, workspace)? {
+                    return Ok(id);
+                }
+                let transaction = connection
+                    .unchecked_transaction()
+                    .map_err(|error| memory_io_error("begin application SQLite schema", error))?;
+                for table in TABLES.iter().filter(|table| {
+                    matches!(
+                        table.name,
+                        "echo_agent_database_metadata"
+                            | "echo_agent_content_blob"
+                            | "echo_agent_content_hash_window"
+                            | "echo_agent_memory_kv_head"
+                    )
+                }) {
+                    transaction.execute_batch(table.sql).map_err(|error| {
+                        memory_io_error("create shared SQLite application tables", error)
+                    })?;
+                }
+                (format.create)(&transaction, kind)?;
+                let id = insert_schema_identity(
+                    &transaction,
+                    kind,
+                    generation,
+                    workspace,
+                    format.version,
+                )?;
+                (format.validate)(&transaction, kind)?;
+                transaction
+                    .commit()
+                    .map_err(|error| memory_io_error("commit application SQLite schema", error))?;
+                Ok(id)
+            }
+        }
+    }
+
+    pub(super) fn validate_snapshot(
+        self,
+        connection: &Connection,
+        kind: DatabaseKind,
+    ) -> Result<()> {
+        if let Self::Application(format) = self {
+            (format.validate_snapshot)(connection, kind)?;
+        }
+        Ok(())
+    }
+}
 
 struct TableDefinition {
     name: &'static str,
@@ -124,7 +271,6 @@ CREATE INDEX IF NOT EXISTS idx_metadata_value_locator
         sql: r#"
 CREATE TABLE IF NOT EXISTS echo_agent_model_output_source (
     source_id TEXT PRIMARY KEY,
-    source_key TEXT NOT NULL UNIQUE,
     request_id TEXT NOT NULL,
     block_id TEXT NOT NULL,
     provider TEXT,
@@ -379,23 +525,9 @@ CREATE TABLE IF NOT EXISTS echo_agent_runtime_state_versions (
     scope_lifecycle_json TEXT NOT NULL,
     cas_expected_state_version_json TEXT,
     cas_expected_scope_revision TEXT,
-    transcript_ack_proof_json TEXT,
-    UNIQUE (runtime_state_id, scope_id)
+    transcript_ack_proof_json TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_runtime_state_versions_scope ON echo_agent_runtime_state_versions(scope_id);
-"#,
-    },
-    TableDefinition {
-        name: "echo_agent_runtime_state_scopes",
-        shared: false,
-        sql: r#"
-CREATE TABLE IF NOT EXISTS echo_agent_runtime_state_scopes (
-    scope_id TEXT NOT NULL REFERENCES echo_agent_runtime_state_authorities(scope_id),
-    runtime_state_id TEXT NOT NULL UNIQUE,
-    PRIMARY KEY (scope_id, runtime_state_id),
-    FOREIGN KEY (runtime_state_id, scope_id)
-        REFERENCES echo_agent_runtime_state_versions(runtime_state_id, scope_id) ON DELETE CASCADE
-);
+CREATE INDEX IF NOT EXISTS idx_runtime_state_versions_scope ON echo_agent_runtime_state_versions(scope_id, runtime_state_id);
 "#,
     },
     TableDefinition {
@@ -662,8 +794,13 @@ fn ensure_scoped_schema(
         .unchecked_transaction()
         .map_err(|e| memory_io_error("failed to begin schema creation", e))?;
     create_tables(&transaction, kind, scope)?;
-    let id = format!("db-{}", Uuid::new_v4());
-    transaction.execute("INSERT INTO echo_agent_database_metadata(singleton,database_id,database_kind,format_version,product_data_generation,workspace_id,created_at) VALUES(1,?1,?2,?3,?4,?5,?6)",params![id,kind.as_str(),FORMAT_VERSION,product_data_generation,workspace_id,now_timestamp()]).map_err(|e|memory_io_error("failed to record database identity",e))?;
+    let id = insert_schema_identity(
+        &transaction,
+        kind,
+        product_data_generation,
+        workspace_id,
+        FORMAT_VERSION,
+    )?;
     transaction
         .commit()
         .map_err(|e| memory_io_error("failed to commit schema creation", e))?;
@@ -678,31 +815,16 @@ pub(crate) fn inspect_existing_schema(
     workspace_id: Option<&str>,
     scope: SchemaScope,
 ) -> Result<Option<String>> {
-    validate_scope(kind, workspace_id)?;
-    if !table_exists(connection, "echo_agent_database_metadata")? {
-        reject_legacy_format(connection)?;
+    let Some(id) = inspect_schema_identity(
+        connection,
+        kind,
+        product_data_generation,
+        workspace_id,
+        FORMAT_VERSION,
+    )?
+    else {
         return Ok(None);
-    }
-    reject_unprefixed_tables(connection)?;
-    let recorded=connection.query_row("SELECT database_id,database_kind,product_data_generation,workspace_id,format_version FROM echo_agent_database_metadata WHERE singleton=1",[],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,i64>(4)?))).optional().map_err(|e|memory_io_error("failed to read database identity",e))?;
-    let (id, recorded_kind, generation, workspace, version) = recorded.ok_or_else(|| {
-        MemoryError::SerializationError("initialized SQLite database has no identity".into())
-    })?;
-    if version != FORMAT_VERSION {
-        return Err(MemoryError::Unsupported(format!(
-            "unsupported SQLite format version {version}; expected {FORMAT_VERSION}"
-        ))
-        .into());
-    }
-    if DatabaseKind::parse(&recorded_kind)? != kind
-        || generation != product_data_generation
-        || workspace.as_deref() != workspace_id
-    {
-        return Err(MemoryError::Unsupported(
-            "SQLite scope, workspace or product generation does not match this owner".into(),
-        )
-        .into());
-    }
+    };
     for table in TABLES
         .iter()
         .filter(|table| table_in_scope(table, kind, scope))
@@ -719,8 +841,68 @@ pub(crate) fn inspect_existing_schema(
         .map_err(|error| memory_io_error("verify required memory KV head shape", error))?;
     if kind == DatabaseKind::Workspace {
         verify_message_shape(connection)?;
+        if table_exists(connection, "echo_agent_runtime_state_scopes")?
+            || column_exists(connection, "echo_agent_model_output_source", "source_key")?
+        {
+            return Err(MemoryError::Unsupported(
+                "SQLite database still has retired runtime scope or output source storage".into(),
+            )
+            .into());
+        }
     }
     Ok(Some(id))
+}
+
+fn inspect_schema_identity(
+    connection: &Connection,
+    kind: DatabaseKind,
+    product_data_generation: &str,
+    workspace_id: Option<&str>,
+    expected_version: i64,
+) -> Result<Option<String>> {
+    validate_scope(kind, workspace_id)?;
+    if !table_exists(connection, "echo_agent_database_metadata")? {
+        reject_legacy_format(connection)?;
+        return Ok(None);
+    }
+    reject_unprefixed_tables(connection)?;
+    let recorded=connection.query_row("SELECT database_id,database_kind,product_data_generation,workspace_id,format_version FROM echo_agent_database_metadata WHERE singleton=1",[],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,i64>(4)?))).optional().map_err(|e|memory_io_error("failed to read database identity",e))?;
+    let (id, recorded_kind, generation, workspace, version) = recorded.ok_or_else(|| {
+        MemoryError::SerializationError("initialized SQLite database has no identity".into())
+    })?;
+    if version != expected_version {
+        return Err(MemoryError::Unsupported(format!(
+            "unsupported SQLite format version {version}; expected {expected_version}"
+        ))
+        .into());
+    }
+    if DatabaseKind::parse(&recorded_kind)? != kind
+        || generation != product_data_generation
+        || workspace.as_deref() != workspace_id
+    {
+        return Err(MemoryError::Unsupported(
+            "SQLite scope, workspace or product generation does not match this owner".into(),
+        )
+        .into());
+    }
+    if id.trim().is_empty() {
+        return Err(
+            MemoryError::Unsupported("SQLite database has an empty identity".into()).into(),
+        );
+    }
+    Ok(Some(id))
+}
+
+fn insert_schema_identity(
+    connection: &Connection,
+    kind: DatabaseKind,
+    product_data_generation: &str,
+    workspace_id: Option<&str>,
+    version: i64,
+) -> Result<String> {
+    let id = format!("db-{}", Uuid::new_v4());
+    connection.execute("INSERT INTO echo_agent_database_metadata(singleton,database_id,database_kind,format_version,product_data_generation,workspace_id,created_at) VALUES(1,?1,?2,?3,?4,?5,?6)",params![id,kind.as_str(),version,product_data_generation,workspace_id,now_timestamp()]).map_err(|e|memory_io_error("failed to record database identity",e))?;
+    Ok(id)
 }
 
 fn create_tables(connection: &Connection, kind: DatabaseKind, scope: SchemaScope) -> Result<()> {

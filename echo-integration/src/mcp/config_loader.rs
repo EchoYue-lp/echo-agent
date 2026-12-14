@@ -106,6 +106,10 @@ pub struct McpServerEntry {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
 
+    /// Names to copy from the parent process. Explicit `env` entries take precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough: Vec<String>,
+
     /// Optional working directory for stdio processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -118,6 +122,14 @@ pub struct McpServerEntry {
     /// HTTP 请求头（如 `Authorization: Bearer <token>`）
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
+
+    /// Environment variable containing the token for the Authorization header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token_env_var: Option<String>,
+
+    /// HTTP header names mapped to environment variable names.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env_http_headers: HashMap<String, String>,
 
     /// HTTP 传输类型（仅在提供 `url` 时有效）
     ///
@@ -151,6 +163,12 @@ impl fmt::Debug for McpServerEntry {
 }
 
 impl McpServerEntry {
+    /// Validate the stored definition independently of the connection environment.
+    pub fn validate_config(&self, name: &str) -> Result<()> {
+        self.build_server_config(name, |_| Ok(String::new()))
+            .map(|_| ())
+    }
+
     /// 将此配置项转换为 [`McpServerConfig`]
     pub fn to_server_config(&self, name: &str) -> Result<McpServerConfig> {
         // 检查是否被禁用
@@ -160,32 +178,68 @@ impl McpServerEntry {
             ))));
         }
 
+        self.build_server_config(name, |variable| {
+            std::env::var(variable).map_err(|_| {
+                protocol_error(format!(
+                    "MCP environment variable '{variable}' is unavailable"
+                ))
+            })
+        })
+    }
+
+    fn build_server_config(
+        &self,
+        name: &str,
+        mut read_env: impl FnMut(&str) -> Result<String>,
+    ) -> Result<McpServerConfig> {
+        let mut resolve_env = |variable: &str| {
+            if variable.trim().is_empty() || variable.contains(['\0', '=']) {
+                return Err(protocol_error(
+                    "Invalid MCP environment variable name".to_string(),
+                ));
+            }
+            read_env(variable)
+        };
+
         if let Some(command) = &self.command {
             validate_stdio_command(command)?;
 
-            let env: Vec<(String, String)> = self
-                .env
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let mut env = self.env.clone();
+            for variable in &self.env_passthrough {
+                if !env.contains_key(variable) {
+                    env.insert(variable.clone(), resolve_env(variable)?);
+                }
+            }
             Ok(McpServerConfig {
                 name: name.to_string(),
                 transport: TransportConfig::Stdio {
                     command: command.clone(),
                     args: self.args.clone(),
-                    env,
+                    env: env.into_iter().collect(),
                     cwd: self.cwd.as_ref().map(PathBuf::from),
                 },
             })
         } else if let Some(url) = &self.url {
+            let mut headers = self.headers.clone();
+            for (header, variable) in &self.env_http_headers {
+                headers.retain(|key, _| !key.eq_ignore_ascii_case(header));
+                headers.insert(header.clone(), resolve_env(variable)?);
+            }
+            if let Some(variable) = &self.bearer_token_env_var {
+                headers.retain(|key, _| !key.eq_ignore_ascii_case("authorization"));
+                headers.insert(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", resolve_env(variable)?),
+                );
+            }
             let transport = match self.server_type.as_deref().or(self.transport.as_deref()) {
                 Some("sse") => TransportConfig::Sse {
                     base_url: url.clone(),
-                    headers: self.headers.clone(),
+                    headers,
                 },
                 _ => TransportConfig::Http {
                     base_url: url.clone(),
-                    headers: self.headers.clone(),
+                    headers,
                 },
             };
             Ok(McpServerConfig {
@@ -404,10 +458,7 @@ fn parse_agent_plugin_server(
                 args,
                 env,
                 cwd: Some(cwd.to_string_lossy().into_owned()),
-                url: None,
-                headers: HashMap::new(),
-                transport: None,
-                disabled: false,
+                ..Default::default()
             })
         }
         "streamable-http" | "sse" => {
@@ -420,14 +471,9 @@ fn parse_agent_plugin_server(
             };
             Ok(McpServerEntry {
                 server_type: Some(transport.to_string()),
-                command: None,
-                args: Vec::new(),
-                env: HashMap::new(),
-                cwd: None,
                 url: Some(raw.url),
                 headers: raw.headers,
-                transport: None,
-                disabled: false,
+                ..Default::default()
             })
         }
         other => Err(format!("unsupported transport type '{other}'")),
@@ -591,6 +637,49 @@ pub fn validate_stdio_command(command: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_server_environment_references_resolve_only_for_connections() -> Result<()> {
+        let config = McpConfigFile::parse(
+            r#"{
+            "mcpServers": {
+                "local": {"command":"node","args":["server.js"],"cwd":"/project",
+                    "env":{"OVERRIDE":"fixed"},"env_passthrough":["PASSED","OVERRIDE"]},
+                "remote": {"url":"https://example.invalid/mcp","headers":{"authorization":"old"},
+                    "bearer_token_env_var":"TOKEN","env_http_headers":{"X-Test":"HEADER"}}
+            }
+        }"#,
+        )?;
+        for (name, entry) in &config.mcp_servers {
+            entry.validate_config(name)?;
+        }
+        let resolve = |name: &str| Ok(format!("value:{name}"));
+        let local = config.mcp_servers["local"].build_server_config("local", resolve)?;
+        let TransportConfig::Stdio { args, env, cwd, .. } = local.transport else {
+            panic!("expected stdio transport");
+        };
+        assert_eq!(args, ["server.js"]);
+        assert_eq!(cwd, Some(PathBuf::from("/project")));
+        let env = env.into_iter().collect::<HashMap<_, _>>();
+        assert_eq!(env["PASSED"], "value:PASSED");
+        assert_eq!(env["OVERRIDE"], "fixed");
+
+        let entry = &config.mcp_servers["remote"];
+        let remote = entry.build_server_config("remote", resolve)?;
+        let TransportConfig::Http { headers, .. } = remote.transport else {
+            panic!("expected Streamable HTTP transport");
+        };
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers["Authorization"], "Bearer value:TOKEN");
+        assert_eq!(headers["X-Test"], "value:HEADER");
+        assert!(
+            entry
+                .build_server_config("remote", |_| Err(protocol_error("missing variable".into())))
+                .is_err()
+        );
+        assert_eq!(entry.bearer_token_env_var.as_deref(), Some("TOKEN"));
+        Ok(())
+    }
 
     fn plugin_directories() -> std::result::Result<(tempfile::TempDir, PathBuf, PathBuf), String> {
         let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;

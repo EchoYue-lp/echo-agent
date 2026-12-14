@@ -65,6 +65,80 @@ pub struct SqliteConversationStore {
     persistence_call_context: Option<PersistenceCallContext>,
 }
 
+type AppendTranscript = fn(
+    &Transaction<'_>,
+    TranscriptProjectionBatch,
+    Option<PersistenceCallContext>,
+) -> Result<TranscriptProjectionApplyReceipt>;
+type LookupTranscript = fn(
+    &Transaction<'_>,
+    &TranscriptProjectionBatch,
+) -> Result<Option<TranscriptProjectionApplyReceipt>>;
+
+/// Operations for joining a transcript append to its original SQLite owner.
+#[derive(Clone)]
+pub struct SqliteConversationTransaction {
+    database: SqliteDatabase,
+    append: AppendTranscript,
+    lookup: LookupTranscript,
+}
+
+impl SqliteConversationTransaction {
+    pub fn new(database: SqliteDatabase, append: AppendTranscript, lookup: LookupTranscript) -> Self {
+        Self {
+            database,
+            append,
+            lookup,
+        }
+    }
+
+    pub fn for_store(store: &dyn ConversationStore) -> Option<Self> {
+        let participant = store.transaction_participant()?;
+        if let Some(transaction) = participant.downcast_ref::<Self>() {
+            return Some(transaction.clone());
+        }
+        let store = participant.downcast_ref::<SqliteConversationStore>()?;
+        Some(Self::new(
+            store.database().clone(),
+            SqliteConversationStore::apply_transcript_projection_in_transaction,
+            SqliteConversationStore::lookup_transcript_projection_in_transaction,
+        ))
+    }
+
+    pub fn database(&self) -> &SqliteDatabase {
+        &self.database
+    }
+
+    pub fn append(
+        &self,
+        transaction: &Transaction<'_>,
+        batch: TranscriptProjectionBatch,
+        context: Option<PersistenceCallContext>,
+    ) -> Result<TranscriptProjectionApplyReceipt> {
+        self.validate_owner(transaction)?;
+        (self.append)(transaction, batch, context)
+    }
+
+    pub fn lookup(
+        &self,
+        transaction: &Transaction<'_>,
+        batch: &TranscriptProjectionBatch,
+    ) -> Result<Option<TranscriptProjectionApplyReceipt>> {
+        self.validate_owner(transaction)?;
+        (self.lookup)(transaction, batch)
+    }
+
+    fn validate_owner(&self, transaction: &Transaction<'_>) -> Result<()> {
+        if self.database.owns_transaction(transaction) {
+            return Ok(());
+        }
+        Err(MemoryError::Unsupported(
+            "conversation transaction belongs to another SQLite owner".into(),
+        )
+        .into())
+    }
+}
+
 impl SqliteConversationStore {
     /// Open or create the SQLite database, auto-creating tables
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
@@ -691,6 +765,25 @@ impl ConversationStore for SqliteConversationStore {
     ) -> BoxFuture<'a, Result<echo_core::memory::StoreHistoryPage>> {
         self.history_page(context, request)
     }
+
+    fn get_dialogue_history_page<'a>(
+        &'a self,
+        context: PersistenceCallContext,
+        request: echo_core::memory::StoreHistoryPageRequest,
+        include_internal: bool,
+    ) -> BoxFuture<'a, Result<echo_core::memory::StoreHistoryPage>> {
+        self.dialogue_history_page(context, request, include_internal)
+    }
+
+    fn get_history_message<'a>(
+        &'a self,
+        context: PersistenceCallContext,
+        request: echo_core::memory::StoreHistoryPageRequest,
+        message_id: i64,
+    ) -> BoxFuture<'a, Result<echo_core::memory::StoreHistoryPage>> {
+        self.history_message(context, request, message_id)
+    }
+
     fn get_history_part_page<'a>(
         &'a self,
         context: PersistenceCallContext,
@@ -4182,6 +4275,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frozen_history_budget_counts_escaped_text_and_deferred_entries() -> Result<()> {
+        let store = SqliteConversationStore::from_database(SqliteDatabase::open_in_memory(
+            DatabaseKind::Workspace,
+            "history-budget",
+            Some("workspace"),
+        )?)?;
+        store.create_conversation(new_conversation("history")).await?;
+        let rows = (1..=3)
+            .map(|id| {
+                let mut row = stored_message("history", Some(id), &"中文🙂\n\"\\".repeat(90));
+                row.attachments_json = Some(serde_json::json!({"oversized": "x".repeat(20_000)}).to_string());
+                row
+            })
+            .collect::<Vec<_>>();
+        store.save_messages("history", &rows).await?;
+        let context = PersistenceCallContext::with_timeout(std::time::Duration::from_secs(5))?;
+        let request = history_request("history", None, None, 2, 16_384);
+        let page = store.get_history_page(context, request.clone()).await?;
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.deferred_fields.len(), 2);
+        assert!(page.has_more);
+        let expected = serde_json::to_vec(&page)?;
+
+        let mut request = StoreHistoryPageRequest {
+            snapshot: Some(page.snapshot.snapshot_id.clone()),
+            byte_budget: expected.len(),
+            ..request
+        };
+        let exact = store.get_history_page(context, request.clone()).await?;
+        assert_eq!(serde_json::to_vec(&exact)?, expected);
+
+        request.byte_budget -= 1;
+        let trimmed = store.get_history_page(context, request.clone()).await?;
+        assert!(trimmed.has_more);
+        assert_eq!(trimmed.messages.len(), 1);
+        assert_eq!(trimmed.messages[0].id, rows[2].id);
+        request.before = trimmed.next_before_id;
+        let older = store.get_history_page(context, request).await?;
+        assert_eq!(older.messages.last().and_then(|row| row.id), rows[1].id);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn frozen_history_content_is_utf8_complete_and_replacement_invalidates_snapshot()
     -> Result<()> {
         let database = SqliteDatabase::open_in_memory(
@@ -4482,6 +4618,41 @@ mod tests {
             conversation: new_conversation(conversation_id),
             expected_tombstone_epoch,
         }
+    }
+
+    #[tokio::test]
+    async fn transcript_transaction_cannot_append_to_a_different_database_owner() -> Result<()> {
+        let database = SqliteDatabase::open_in_memory_core(
+            DatabaseKind::Workspace,
+            "transaction-test",
+            Some("workspace"),
+        )?;
+        let foreign = SqliteDatabase::open_in_memory_core(
+            DatabaseKind::Workspace,
+            "transaction-test",
+            Some("workspace"),
+        )?;
+        let conversation = SqliteConversationStore::from_database(database.clone())?;
+        let ep = conversation
+            .ensure_projection_epoch(ensure_projection_request("conversation", None))
+            .await?;
+        let batch = projection_batch("conversation", ep.authority.epoch, "generation", 0, &["body"])?;
+        let participant = SqliteConversationTransaction::for_store(&conversation)
+            .ok_or_else(|| MemoryError::Unsupported("missing SQLite participant".into()))?;
+        foreign.transaction_blocking(None, |transaction| {
+            assert!(participant.lookup(transaction, &batch).is_err());
+            assert!(participant.append(transaction, batch.clone(), None).is_err());
+            Ok(())
+        })?;
+        database.transaction_blocking(None, |transaction| {
+            assert!(participant.lookup(transaction, &batch)?.is_none());
+            let receipt = participant.append(transaction, batch.clone(), None)?;
+            assert_eq!(receipt.status, TranscriptProjectionApplyStatus::Applied);
+            assert!(participant.lookup(transaction, &batch)?.is_some());
+            Ok(())
+        })?;
+        assert_eq!(conversation.count_messages("conversation").await?, 1);
+        Ok(())
     }
 
     fn managed_import(
