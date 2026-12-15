@@ -13,3 +13,6 @@ pub use channel::{WeixinChannel, WeixinConfig, WeixinDeliveryHandle};
 pub use codec::{WeixinTarget, decode_target, encode_target};
 pub use state::WeixinContextRef;
 pub use wire::{WeixinMessage, WeixinPollStatus, WeixinSendOutcome, WeixinUpdates};
+
+#[cfg(test)]
+pub(super) use state::tests::store as test_store;

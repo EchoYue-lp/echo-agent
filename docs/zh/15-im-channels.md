@@ -6,6 +6,14 @@ echo-agent 支持将 Agent 接入 QQ Bot、飞书等 IM 平台，通过插件化
 
 `OutboundSendObserver` 分别观察队列准入、实际网络准入与原发送结果。确定未开始 HTTP 的失败为 `NotSent`，在途请求缺少可确认回执为 `Unknown`；应用决定恢复策略。QQ／飞书原 sender 观察已入队请求的回执，调用者退出不取消该观察。停止时关闭新准入、结算未发送项并等待已开始 HTTP，自然 join 原任务；仅原关闭分支产生的未发送结果属于正常退出，存储或 token 错误仍单独保留。
 
+## 企业微信智能机器人
+
+如需扫码获取机器人凭据，调用 `wecom::bot_qr::BotQrApi::new()`，通过 `generate().await` 获取本次授权，再在本机将 `challenge.qr_content()` 编码为二维码。按 `POLL_INTERVAL` 调用 `query(&challenge).await`，整个流程以 `LIFETIME` 为限。仅在收到 `Progress::Authorized` 时保存 Bot ID 和密钥。取消、超时或替换二维码时丢弃旧请求及其结果。请勿记录或分享二维码、授权链接、查询码或密钥。
+
+在 `channels` feature 下使用 `echo_agent::channels::wecom::{WecomAccess, WecomChannel, WecomConfig}`。通过 `WecomChannel::new(config, store)` 注入支持原子条件写入的独立 Store，注册到 ChannelManager。宿主通过 `WecomConfig.access` 指定对话范围。`WecomAccess::All` 接受所有单聊和群内 @ 机器人的文字，`DirectOnly` 只接受单聊，`Allowlist` 要求成员在名单中，单聊还需开启 `direct`，群聊还需群 ID 匹配。名单模式下空成员名单拒绝所有人。每个机器人同一时间只连接一个实例，确认 `WecomSubscribed` 后才可使用。
+
+入口只处理普通文字。回复以已公开的完整片段更新，主动推送使用原实例的 `sender().push(...)`，要求目标已经与机器人交互。发送者需检查 SendResult，保留未发送、平台接纳、拒绝及未知的区别。可运行 `cargo test -p echo_integration --features channels --lib channels::channels::wecom` 验证本地协议。详见 [ADR 0116](../adr/0116-wecom-channel.md)。
+
 ## 架构概览
 
 ```

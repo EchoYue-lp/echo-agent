@@ -611,6 +611,7 @@ pub enum ChannelTransportEvidence {
     FeishuWebSocketHandshake,
     LocalWebhookListener,
     WeixinAuthenticatedPoll,
+    WecomSubscribed,
 }
 
 /// A latest-value observation. It neither admits work nor schedules retries.

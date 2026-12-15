@@ -1,5 +1,6 @@
 pub mod feishu;
 pub mod qq;
+pub mod wecom;
 pub mod weixin;
 
 use super::types::*;
