@@ -45,6 +45,9 @@ fn sort_value(value: &mut serde_json::Value) {
                 }
             }
         }
+        // serde_json 1.0.157 now preserves integer -0. Keep the previous
+        // digest representation while retaining -0.0 and exponent spellings.
+        serde_json::Value::Number(n) if n.as_str() == "-0" => *n = 0.into(),
         serde_json::Value::Null
         | serde_json::Value::Bool(_)
         | serde_json::Value::Number(_)
