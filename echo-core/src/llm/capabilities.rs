@@ -1586,10 +1586,7 @@ fn has_built_in_facts(
     // Model-family naming alone is not authority. A gateway with an unknown
     // provider label must submit explicit facts instead of inheriting a
     // built-in model catalog entry by string resemblance.
-    if ProviderCapabilities::built_in_for_protocol(provider, api_protocol).is_none() {
-        return false;
-    }
-    true
+    ProviderCapabilities::built_in_for_protocol(provider, api_protocol).is_some()
 }
 
 fn legacy_metadata(source: ModelFactSource, entry_point: &str) -> ModelFactMetadata {

@@ -162,10 +162,7 @@ impl ProtectedPathChecker {
             }
         }
         // 前缀匹配（如 ".env." 匹配 ".env.production"）
-        if pattern.ends_with('.') && p_lower.contains(&pat_lower) {
-            return true;
-        }
-        false
+        pattern.ends_with('.') && p_lower.contains(&pat_lower)
     }
 }
 

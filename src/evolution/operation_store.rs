@@ -65,7 +65,7 @@ impl MutationPhase {
         )
     }
 
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(test, feature = "sqlite"))]
     pub(crate) fn parse(value: &str) -> Result<Self> {
         match value {
             "prepared" => Ok(Self::Prepared),

@@ -32,7 +32,7 @@ use super::layer::EvolutionObserver;
 use super::operation_store::{
     MutationOperationRecord, MutationOperationStore, MutationPhase, mutation_payload_digest,
 };
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
 use super::sqlite_audit::SqliteMutationOperations;
 use crate::error::Result;
 
