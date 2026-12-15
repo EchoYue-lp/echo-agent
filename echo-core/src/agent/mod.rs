@@ -7,6 +7,7 @@ mod event_envelope;
 pub mod factory;
 pub mod intervention;
 mod output_projection;
+mod preview;
 pub mod prompt_template;
 mod types;
 
@@ -25,6 +26,10 @@ pub use event_envelope::{
     validate_envelope_trajectory, validate_event_trajectory,
 };
 pub use output_projection::{AgentOutputProjection, AssistantTextDelta};
+pub use preview::{
+    AssistantPreviewEvent, AssistantPreviewRequest, AssistantPreviewResetReason,
+    AssistantPreviewSink,
+};
 pub use types::{Critique, CritiqueOutput, critique_output_schema};
 
 use crate::error::{ReactError, Result};
@@ -37,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 pub use tokio_util::sync::CancellationToken;
 
 /// Product-neutral usage facts for one finite Agent execution.
@@ -462,6 +468,9 @@ pub struct ToolInvocation {
 /// Value-scoped metadata for one streaming agent invocation.
 #[derive(Clone, Default)]
 pub struct AgentInvocationContext {
+    /// Optional host scope carried by this exact invocation into its tools.
+    /// It is never inferred from opaque retention guards or a process registry.
+    pub tool_execution_scope: Option<std::sync::Arc<dyn crate::tools::ToolExecutionScope>>,
     /// Run metadata propagated into the invocation's tool context.
     pub runtime: Option<crate::tools::ExternalRunContext>,
     /// Optional runtime checkpoint identity distinct from the product
@@ -525,6 +534,10 @@ pub struct AgentInvocationContext {
 impl std::fmt::Debug for AgentInvocationContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentInvocationContext")
+            .field(
+                "has_tool_execution_scope",
+                &self.tool_execution_scope.is_some(),
+            )
             .field("runtime_state_id", &self.runtime_state_id)
             .field("transcript_generation_id", &self.transcript_generation_id)
             .field(
@@ -1185,6 +1198,20 @@ impl ToolVisibilityPolicy {
 }
 
 pub trait Agent: Send + Sync {
+    /// 为原协调者创建本TaskExecution的独立可变窗口，复用原执行引擎和宿主资源。
+    /// 不支持该能力的实现明确拒绝，调用方不能退回并发执行父窗口。
+    fn fork_task_execution<'a>(
+        &'a self,
+        _runtime_state_id: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn Agent>>> {
+        Box::pin(async {
+            Err(crate::error::RuntimeStateError::Unsupported(
+                "independent task execution projection".into(),
+            )
+            .into())
+        })
+    }
+
     /// Human-readable agent name used in logs, events, and orchestration.
     fn name(&self) -> &str;
     /// Model identifier currently bound to the agent.
@@ -1352,6 +1379,18 @@ pub trait Agent: Send + Sync {
         Box::pin(async { Err(ReactError::Other("canonical typed chat invocation".into())) })
     }
 
+    /// Optional transient text observer. Existing implementations retain their
+    /// canonical producer and do not acquire a new observation obligation.
+    fn chat_stream_message_with_preview<'a>(
+        &'a self,
+        message: Message,
+        cancel: CancellationToken,
+        invocation: AgentInvocationContext,
+        _preview: Option<AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        self.chat_stream_message_with_invocation_context(message, cancel, invocation)
+    }
+
     fn execute_stream_message_with_cancel<'a>(
         &'a self,
         message: Message,
@@ -1380,6 +1419,17 @@ pub trait Agent: Send + Sync {
                 "canonical typed execute invocation".into(),
             ))
         })
+    }
+
+    /// Fresh execution with an optional, nonauthoritative text observer.
+    fn execute_stream_message_with_preview<'a>(
+        &'a self,
+        message: Message,
+        cancel: CancellationToken,
+        invocation: AgentInvocationContext,
+        _preview: Option<AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        self.execute_stream_message_with_invocation_context(message, cancel, invocation)
     }
 
     /// Reset in-memory conversational state.
@@ -1593,6 +1643,16 @@ impl Agent for Box<dyn Agent> {
         self.as_ref()
             .chat_stream_message_with_invocation_context(message, cancel, invocation)
     }
+    fn chat_stream_message_with_preview<'a>(
+        &'a self,
+        message: Message,
+        cancel: CancellationToken,
+        invocation: AgentInvocationContext,
+        preview: Option<AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        self.as_ref()
+            .chat_stream_message_with_preview(message, cancel, invocation, preview)
+    }
     fn execute_stream_message_with_cancel<'a>(
         &'a self,
         message: Message,
@@ -1609,6 +1669,16 @@ impl Agent for Box<dyn Agent> {
     ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
         self.as_ref()
             .execute_stream_message_with_invocation_context(message, cancel, invocation)
+    }
+    fn execute_stream_message_with_preview<'a>(
+        &'a self,
+        message: Message,
+        cancel: CancellationToken,
+        invocation: AgentInvocationContext,
+        preview: Option<AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        self.as_ref()
+            .execute_stream_message_with_preview(message, cancel, invocation, preview)
     }
     fn current_run_id(&self) -> Option<String> {
         self.as_ref().current_run_id()
@@ -1916,6 +1986,116 @@ mod canonical_agent_runtime_contract_tests {
         ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
             self.source(true, message, invocation)
         }
+    }
+
+    #[tokio::test]
+    async fn optional_preview_default_preserves_external_typed_agent() -> Result<()> {
+        let agent = NativeAgent::default();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let calls = observed.clone();
+        let preview: AssistantPreviewSink = Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+        });
+        let events = agent
+            .chat_stream_message_with_preview(
+                Message::user("原生中文🙂".to_string()),
+                CancellationToken::new(),
+                AgentInvocationContext::default(),
+                Some(preview.clone()),
+            )
+            .await?
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(events.len(), 3);
+        let events = agent
+            .execute_stream_message_with_preview(
+                Message::user("原执行".to_string()),
+                CancellationToken::new(),
+                AgentInvocationContext::default(),
+                Some(preview),
+            )
+            .await?
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(events.len(), 3);
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
+        let calls = agent
+            .calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(calls[0].chat);
+        assert!(!calls[1].chat);
+        assert_eq!(agent.text_calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boxed_agent_preserves_preview_override_and_canonical_source() -> Result<()> {
+        #[derive(Default)]
+        struct PreviewAgent(NativeAgent);
+        impl Agent for PreviewAgent {
+            fn name(&self) -> &str {
+                "preview-custom-agent"
+            }
+            fn model_name(&self) -> &str {
+                "fixture"
+            }
+            fn system_prompt(&self) -> &str {
+                ""
+            }
+            fn execute<'a>(&'a self, task: &'a str) -> BoxFuture<'a, Result<String>> {
+                self.0.execute(task)
+            }
+            fn execute_stream<'a>(
+                &'a self,
+                task: &'a str,
+            ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+                self.0.execute_stream(task)
+            }
+            fn chat_stream_message_with_preview<'a>(
+                &'a self,
+                message: Message,
+                cancel: CancellationToken,
+                invocation: AgentInvocationContext,
+                preview: Option<AssistantPreviewSink>,
+            ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+                if let Some(preview) = preview {
+                    preview(AssistantPreviewEvent::Begin {
+                        request: AssistantPreviewRequest {
+                            request_id: "original-model-request".into(),
+                            request_index: 1,
+                        },
+                    });
+                }
+                self.0
+                    .chat_stream_message_with_invocation_context(message, cancel, invocation)
+            }
+        }
+        let agent: Box<dyn Agent> = Box::new(PreviewAgent::default());
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = observed.clone();
+        let events = agent
+            .chat_stream_message_with_preview(
+                Message::user("原消息".to_string()),
+                CancellationToken::new(),
+                AgentInvocationContext::default(),
+                Some(Arc::new(move |event| {
+                    output
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(event);
+                })),
+            )
+            .await?
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(events.len(), 3);
+        let observed = observed.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(
+            matches!(observed.as_slice(), [AssistantPreviewEvent::Begin { request }]
+            if request.request_id == "original-model-request" && request.request_index == 1)
+        );
+        Ok(())
     }
 
     #[tokio::test]

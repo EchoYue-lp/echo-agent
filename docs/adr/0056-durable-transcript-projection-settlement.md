@@ -195,3 +195,60 @@ recovery, pre-compaction blocking, terminal classes, consumer disconnect, and
 observation-before-terminal ordering. Issue #106 closes when these framework
 paths, evidence, documentation, examples, and framework merge gates are
 complete on framework `main`.
+
+## Amendment 2026-11-10: settle cost, not the contract
+
+本节只补记 ACK 结算路径的成本与投影降级，不改变上文已 Accepted 的合同：
+operation identity、payload digest、conversation epoch、scope revision、cursor、
+retirement fence、proof 与 receipt 形状均保持原样。该行为在本分支源码实现；定向、根库、合并门禁、A/B 性能矩阵与 App 验收按各自实际回执分别记录。
+
+### 背景：一次真实超时
+
+一次真实故障暴露了超时预算被非权威工作耗尽：transcript apply 本身耗时约
+1.9 秒；ACK 成功之后，实现又对同一 scope 做了一次全量 owner scan，并同步
+重写 `_scope_index`，最终把共享的 10 秒结算预算用尽。协调器因此按超时给出
+`Deferred`，但 runtime owner 与 transcript 在磁盘上已经提交——产品显示未
+确认，事实却已落盘。需要修正的是 ACK 的成本，而不是合同本身。
+
+### 决策
+
+1. **同操作解析结果复用。** CAS 和 ACK 的请求解析放入原 keyed blocking 执行器，
+   目标 owner 读取/校验返回其已解析 payload，transition、proof 与 writer 使用同一个
+   不可变结果。带 ACK proof 的 owner 不重复恢复 payload；冷恢复的原目标同样复用。
+   operation/digest、epoch/revision、cursor、原生正文、技能、阻塞原因和 cwd 的校验均保留，
+   不能跨 revision 复用旧结果。scope admission 仍校验本 scope 的实际 generation。
+2. **提交后不再同步物化 `_scope_index`。** prepare CAS 与 ACK 都只等待必要的 runtime
+   owner 和 scope owner 耐久提交；可重建索引由原枚举/恢复入口按需补全。索引缺失、损坏
+   或慢写不进入这两个正常回执路径。目录恢复准入与短临界区见 ADR 0006。
+3. **ACK 超时后用原请求再核对一次。** effect deadline（总预算减去 2 秒的
+   `PERSISTENCE_FAILURE_RECORD_RESERVE`）到期时，仅当总 deadline 仍有剩余预算，
+   协调器才在剩余预算内至多再用同一 `RuntimeTranscriptAckRequest`（同一
+   operation）调用一次 `acknowledge_transcript_projection_with_context`；重放
+   预算不超过剩余预算的一半，保证失败分类仍有时间。取得 `Applied`/
+   `AlreadyCurrent` 才按正常成功收敛，只按该 receipt 推进一次 revision，不重复
+   apply、不重放工具；其它结果或预算耗尽仍走原失败分类与
+   `Deferred`/`OutcomeUnknown`。这是对同一 operation 提交结果的核对，不是业务
+   重试：不重新 dispatch transcript batch，也不因为“可能已落盘”把未知改判成功。
+
+不新增公开 API，不改 wire 字段，不改 checkpoint 格式。这些成本优化落在
+File 后端与通用 coordinator；SQLite 路径的既有事务语义与 receipt 不变。
+
+### 被拒绝的替代方案
+
+- **提高默认 timeout。** 只是把相同的重复扫描与解析推迟到更长的预算里，产品
+  等待更久，apply 的真实成本仍然无界。
+- **在 GUI 侧另建保存队列。** 等于在应用层重建框架已拥有的 retry 与终态权威，
+  会出现两套确认语义和重复写入。
+- **用 `_scope_index` 判定保存成功。** 索引是投影，损坏、缺失或只读都不代表
+  权威提交结果；据此判定会撤销已提交事实或伪造未提交。
+
+### 影响
+
+ACK 返回的仍是真实 receipt（`Applied`/`AlreadyCurrent`/`RevisionConflict`/
+`GenerationRetired`/`ScopeFenced`），状态取自 owner/scope 权威而非投影。
+`_scope_index` 降级为纯投影，其可写性不再进入保存确认。超时后的一次同请求
+核对只查询同一 operation 的提交结果，不等于自动重试业务：不重新 dispatch
+transcript batch、不重放工具、不重复 apply、不产生第二个 revision。
+
+`examples/` 本次不适用：改动不新增或修改公开 API，既有示例（含
+`echo-agent-learning/examples`）无需同步，其编译链路保持原样。

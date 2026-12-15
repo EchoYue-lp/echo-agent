@@ -6,7 +6,7 @@
 
 远程文件提供者若为每次 stat/read/list 重新建立子通道，通用加载算法会放大连接开销。永久连接池会扩大退出、重连和写入语义；由产品按文件提供者类型向下转换则破坏已有抽象。
 
-采用 `FileSystem::begin_read_session`，默认返回 `None`；支持批次复用的提供者返回 `FileSystemReadSession`，暴露当前目标内的 `files()`，并通过可失败的 `finish` 结算。它表达有界只读传输借用，不承诺事务快照、不缓存跨调用内容、不含任何 SSH 或 Eclip 产品字段。
+采用 `FileSystem::begin_read_session`，默认返回 `None`；支持批次复用的提供者返回 `FileSystemReadSession`，暴露当前目标内的 `files()`，并通过可失败的 `finish` 结算。它表达有界只读传输借用，不承诺事务快照、不缓存跨调用内容、不含任何 SSH 或 Echo 产品字段。
 
 ## 契约与取舍
 
@@ -16,4 +16,4 @@
 
 ## 影响与验收
 
-新增默认只读会话和有序 `first_existing_path` trait 方法及一个对象安全的会话 trait，没有依赖变更。编译文档展示使用方式；Eclip 消费者验证一次准备复用、多消息刷新、失败时关闭和真实本地 SFTP 协议。SDK Protocol 和 Host 合同未变化；没有删除现有公共能力。
+新增默认只读会话和有序 `first_existing_path` trait 方法及一个对象安全的会话 trait，没有依赖变更。编译文档展示使用方式；Echo 消费者验证一次准备复用、多消息刷新、失败时关闭和真实本地 SFTP 协议。SDK Protocol 和 Host 合同未变化；没有删除现有公共能力。

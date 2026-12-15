@@ -27,6 +27,7 @@ static PROCESS_OWNER: LazyLock<Result<tokio::runtime::Runtime, std::io::Error>> 
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("echo-file-owner")
+            .enable_time()
             .build()
     });
 static KEY_TAILS: LazyLock<Mutex<HashMap<BlockingFileOperationKey, KeyTail>>> =
@@ -79,6 +80,8 @@ impl BlockingFileOperationKey {
 /// Infrastructure failure outside the submitted file closure.
 #[derive(Debug, thiserror::Error)]
 pub enum BlockingFileOperationError {
+    #[error("blocking file operation deadline elapsed before execution")]
+    DeadlineExceeded,
     #[error("blocking file operation admission is closed")]
     AdmissionClosed,
     #[error("blocking file operation execution is closed")]
@@ -111,38 +114,87 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    run_keyed_file_operation_with_deadline(key, None, operation).await
+}
+
+/// Bound admission, prior-key and execution-slot waiting. Once the closure
+/// starts, return its actual result; its own backend controls running I/O.
+pub async fn run_keyed_file_operation_with_deadline<T, F>(
+    key: BlockingFileOperationKey,
+    deadline: Option<std::time::Instant>,
+    operation: F,
+) -> Result<T, BlockingFileOperationError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
     tokio::runtime::Handle::try_current()
         .map_err(|_| BlockingFileOperationError::RuntimeUnavailable)?;
     let owner = PROCESS_OWNER
         .as_ref()
-        .map_err(|error| BlockingFileOperationError::ProcessOwnerUnavailable(error.to_string()))?;
-    let admission = ADMISSION
-        .clone()
-        .acquire_owned()
-        .await
+        .map_err(|e| BlockingFileOperationError::ProcessOwnerUnavailable(e.to_string()))?;
+    ensure_before_deadline(deadline)?;
+    let admission = wait_before_deadline(deadline, ADMISSION.clone().acquire_owned())
+        .await?
         .map_err(|_| BlockingFileOperationError::AdmissionClosed)?;
     let (previous, completion_tx, generation) = enqueue_key(&key)?;
     let (result_tx, result_rx) = oneshot::channel();
-    let owner_key = key.clone();
     owner.spawn(async move {
-        previous.await;
-        let outcome = match EXECUTION.clone().acquire_owned().await {
-            Ok(execution) => tokio::task::spawn_blocking(move || {
+        if let Err(error) = wait_before_deadline(deadline, previous.clone()).await {
+            // Report a never-started rejection now, retaining only the FIFO
+            // completion barrier until its predecessor physically settles.
+            drop(operation);
+            let _ = result_tx.send(Err(error));
+            previous.await;
+            let _ = completion_tx.send(());
+            finish_key(&key, generation);
+            drop(admission);
+            return;
+        }
+        let outcome = match wait_before_deadline(deadline, EXECUTION.clone().acquire_owned()).await
+        {
+            Ok(Ok(execution)) => tokio::task::spawn_blocking(move || {
                 let _execution = execution;
-                operation()
+                ensure_before_deadline(deadline)?;
+                Ok(operation())
             })
             .await
-            .map_err(|error| BlockingFileOperationError::Join(error.to_string())),
-            Err(_) => Err(BlockingFileOperationError::ExecutionClosed),
+            .map_err(|e| BlockingFileOperationError::Join(e.to_string()))
+            .and_then(|result| result),
+            Ok(Err(_)) => Err(BlockingFileOperationError::ExecutionClosed),
+            Err(error) => Err(error),
         };
-        let _ignored = completion_tx.send(());
-        finish_key(&owner_key, generation);
+        let _ = completion_tx.send(());
+        finish_key(&key, generation);
         drop(admission);
-        let _ignored = result_tx.send(outcome);
+        let _ = result_tx.send(outcome);
     });
     result_rx
         .await
         .map_err(|_| BlockingFileOperationError::OwnerClosed)?
+}
+
+fn ensure_before_deadline(
+    deadline: Option<std::time::Instant>,
+) -> Result<(), BlockingFileOperationError> {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        Err(BlockingFileOperationError::DeadlineExceeded)
+    } else {
+        Ok(())
+    }
+}
+
+async fn wait_before_deadline<F: std::future::Future>(
+    deadline: Option<std::time::Instant>,
+    future: F,
+) -> Result<F::Output, BlockingFileOperationError> {
+    ensure_before_deadline(deadline)?;
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), future)
+            .await
+            .map_err(|_| BlockingFileOperationError::DeadlineExceeded),
+        None => Ok(future.await),
+    }
 }
 
 fn enqueue_key(
@@ -198,6 +250,111 @@ mod tests {
             PathBuf::from("process-owner"),
             BlockingFileOperationScope::Entity(scope.into()),
         )
+    }
+
+    #[tokio::test]
+    async fn queued_deadline_settles_without_running_or_reordering() -> Result<(), String> {
+        let _serial = ASYNC_TEST_SERIAL.lock().await;
+        let key = entity_key("queued-deadline");
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first = tokio::spawn(run_keyed_file_operation(key.clone(), move || {
+            let _ = entered_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|e| e.to_string())
+        }));
+        entered_rx.await.map_err(|e| e.to_string())?;
+        let ran = Arc::new(AtomicBool::new(false));
+        let mark = ran.clone();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            run_keyed_file_operation_with_deadline(
+                key.clone(),
+                Some(std::time::Instant::now() + Duration::from_millis(20)),
+                move || mark.store(true, Ordering::Release),
+            ),
+        )
+        .await;
+        let third_started = Arc::new(AtomicBool::new(false));
+        let third_mark = third_started.clone();
+        let third = tokio::spawn(run_keyed_file_operation(key, move || {
+            third_mark.store(true, Ordering::Release)
+        }));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let kept_order = !third_started.load(Ordering::Acquire);
+        release_tx.send(()).map_err(|e| e.to_string())?;
+        first
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+        third
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            outcome,
+            Ok(Err(BlockingFileOperationError::DeadlineExceeded))
+        ));
+        assert!(!ran.load(Ordering::Acquire));
+        assert!(kept_order);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admission_deadline_does_not_wait_for_capacity() -> Result<(), String> {
+        let _serial = ASYNC_TEST_SERIAL.lock().await;
+        let count = u32::try_from(PROCESS_FILE_OPERATION_CAPACITY).map_err(|e| e.to_string())?;
+        let held = ADMISSION
+            .clone()
+            .acquire_many_owned(count)
+            .await
+            .map_err(|e| e.to_string())?;
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            run_keyed_file_operation_with_deadline(
+                entity_key("admission-deadline"),
+                Some(std::time::Instant::now() + Duration::from_millis(20)),
+                || (),
+            ),
+        )
+        .await;
+        drop(held);
+        assert!(matches!(
+            outcome,
+            Ok(Err(BlockingFileOperationError::DeadlineExceeded))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn started_operation_reports_its_result_after_deadline() -> Result<(), String> {
+        let _serial = ASYNC_TEST_SERIAL.lock().await;
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let operation = tokio::spawn(run_keyed_file_operation_with_deadline(
+            entity_key("commit-result"),
+            Some(deadline),
+            move || {
+                let _ = entered_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|e| e.to_string())?;
+                Ok::<u64, String>(17)
+            },
+        ));
+        entered_rx.await.map_err(|e| e.to_string())?;
+        tokio::time::sleep_until((deadline + Duration::from_millis(20)).into()).await;
+        release_tx.send(()).map_err(|e| e.to_string())?;
+        let result = operation
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+        assert_eq!(result, 17);
+        Ok(())
     }
 
     #[test]

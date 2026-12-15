@@ -144,6 +144,13 @@ mod tests {
         drops: Arc<AtomicUsize>,
     ) -> echo_core::tools::ExternalRunContext {
         echo_core::tools::ExternalRunContext {
+            delegation_scope: None,
+            agent_session_id: None,
+            parent_conversation_id: None,
+            parent_turn_id: None,
+            parent_message_id: None,
+            agent_session_resume: false,
+
             conversation_id: Some(format!("conversation-{label}")),
             run_id: Some(label.to_string()),
             turn_id: Some(format!("turn-{label}")),

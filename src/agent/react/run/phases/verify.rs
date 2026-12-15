@@ -163,10 +163,16 @@ pub(crate) async fn verify_final_text(
             Ok(verified) => verified,
             Err(error) => {
                 // 此Future仍在原取消select里；durable失败结算交原driver在select外完整等待。
+                if let Some(preview) = snap.assistant_preview.as_ref() {
+                    preview.reset_current(echo_core::agent::AssistantPreviewResetReason::Failed);
+                }
                 return Err(error);
             }
         };
     if !verified {
+        if let Some(preview) = snap.assistant_preview.as_ref() {
+            preview.reset_current(echo_core::agent::AssistantPreviewResetReason::CriticRejected);
+        }
         // Push the LLM's answer to context so it can see its own attempt
         let mut message = with_reasoning_content(
             Message::assistant(content_buffer),

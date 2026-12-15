@@ -433,6 +433,21 @@ impl SkillRegistry {
     }
 
     /// Return the canonical process-local activation authority.
+    /// 同一逻辑Agent的执行投影保留完整已准备定义及原激活权威。
+    /// 不重新发现磁盘Skill，不把父对话消息复制为子窗口。
+    pub fn execution_view(&self) -> Self {
+        Self {
+            descriptors: self.descriptors.clone(),
+            prepared_documents: self.prepared_documents.clone(),
+            file_sources: self.file_sources.clone(),
+            activation: self.activation.clone(),
+            code_skills: self.code_skills.clone(),
+            sandbox: self.sandbox.clone(),
+            by_source: self.by_source.clone(),
+            plugin_variables: self.plugin_variables.clone(),
+        }
+    }
+
     pub fn activation_handle(&self) -> SkillActivationHandle {
         self.activation.clone()
     }

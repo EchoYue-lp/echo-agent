@@ -22,6 +22,18 @@ impl Drop for ExclusiveFileLease {
     }
 }
 
+/// Lifetime-held shared lease; exclusive retirement waits for every holder.
+#[derive(Debug)]
+pub struct SharedFileLease {
+    file: std::fs::File,
+}
+
+impl Drop for SharedFileLease {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Create a directory tree and durably publish every newly created ancestor.
 ///
 /// Creation proceeds from the nearest existing ancestor toward `path`. Each
@@ -30,6 +42,98 @@ impl Drop for ExclusiveFileLease {
 /// failure that happened after `mkdir` but before its directory-entry barrier.
 pub fn create_dir_all_durable(path: &Path) -> std::io::Result<()> {
     create_dir_all_durable_with(path, sync_parent_directory)
+}
+
+/// Create a new directory for private data. On Unix restrict access to its
+/// owner. On macOS also suppress inherited ACLs at creation.
+pub fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return private_directory_macos::create(path);
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
+#[cfg(target_os = "macos")]
+mod private_directory_macos {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::{NonNull, null_mut};
+
+    // Darwin SDK sys/acl.h, sys/fcntl.h and sys/stat.h.
+    const ACL_FLAG_NO_INHERIT: libc::c_uint = 1 << 17;
+    const FILESEC_MODE: libc::c_uint = 4;
+    const FILESEC_ACL: libc::c_uint = 5;
+
+    unsafe extern "C" {
+        fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_flagset_np(acl: *mut libc::c_void, flags: *mut *mut libc::c_void)
+        -> libc::c_int;
+        fn acl_add_flag_np(flags: *mut libc::c_void, flag: libc::c_uint) -> libc::c_int;
+        fn filesec_init() -> *mut libc::c_void;
+        fn filesec_free(security: *mut libc::c_void);
+        fn filesec_set_property(
+            security: *mut libc::c_void,
+            property: libc::c_uint,
+            value: *const libc::c_void,
+        ) -> libc::c_int;
+        fn mkdirx_np(path: *const libc::c_char, security: *mut libc::c_void) -> libc::c_int;
+    }
+
+    struct Acl(NonNull<libc::c_void>);
+
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            // SAFETY: this ACL was allocated by acl_init and has one owner.
+            unsafe { acl_free(self.0.as_ptr()) };
+        }
+    }
+
+    struct FileSecurity(NonNull<libc::c_void>);
+
+    impl Drop for FileSecurity {
+        fn drop(&mut self) {
+            // SAFETY: this object was allocated by filesec_init and has one owner.
+            unsafe { filesec_free(self.0.as_ptr()) };
+        }
+    }
+
+    pub(super) fn create(path: &Path) -> Result<()> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "directory path contains a NUL"))?;
+        // SAFETY: a successful acl_init returns an owned, empty ACL.
+        let acl = Acl(NonNull::new(unsafe { acl_init(0) }).ok_or_else(Error::last_os_error)?);
+        // SAFETY: filesec_init returns an owned object on success.
+        let security =
+            FileSecurity(NonNull::new(unsafe { filesec_init() }).ok_or_else(Error::last_os_error)?);
+        let acl_ptr = acl.0.as_ptr();
+        let security_ptr = security.0.as_ptr();
+        let mut flags = null_mut();
+        let mode: libc::mode_t = 0o700;
+        // SAFETY: flags points into the live ACL after a successful lookup.
+        // Each property receives a pointer to the type documented by Darwin.
+        // The ACL, security object and C string outlive mkdirx_np.
+        unsafe {
+            if acl_get_flagset_np(acl_ptr, &mut flags) != 0
+                || acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) != 0
+                || filesec_set_property(security_ptr, FILESEC_MODE, (&raw const mode).cast()) != 0
+                || filesec_set_property(security_ptr, FILESEC_ACL, (&raw const acl_ptr).cast()) != 0
+                || mkdirx_np(path.as_ptr(), security_ptr) != 0
+            {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn create_dir_all_durable_with(
@@ -106,6 +210,58 @@ fn create_dir_all_durable_with(
 pub fn try_exclusive_file_lease(authority_path: &Path) -> std::io::Result<ExclusiveFileLease> {
     use fs2::FileExt;
 
+    let (path, file) = open_authority_lease_file(authority_path)?;
+    file.try_lock_exclusive().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "file-backed authority {} is already open in another process: {error}",
+                authority_path.display()
+            ),
+        )
+    })?;
+    Ok(ExclusiveFileLease { file, path })
+}
+
+/// Allow concurrent users while excluding an authority's destructive cleanup.
+///
+/// The stable sidecar is shared with `try_exclusive_file_lease` and must never
+/// be unlinked during cleanup: existing holders and future openers must lock
+/// the same file. This is an advisory protocol for cooperating owners.
+pub fn try_shared_file_lease(authority_path: &Path) -> std::io::Result<SharedFileLease> {
+    let (_, file) = open_authority_lease_file(authority_path)?;
+    lock_shared_authority_file(authority_path, file)
+}
+
+/// Acquire the same shared lease without creating an absent parent directory.
+///
+/// Existing-file callers first bind their authority's physical file and retain
+/// that guard through admission. A concurrent directory removal must fail this
+/// open instead of recreating an empty authority namespace.
+pub fn try_shared_file_lease_existing_parent(
+    authority_path: &Path,
+) -> std::io::Result<SharedFileLease> {
+    let (_, file) = open_authority_lease_file_in_parent(authority_path)?;
+    lock_shared_authority_file(authority_path, file)
+}
+
+fn lock_shared_authority_file(
+    authority_path: &Path,
+    file: std::fs::File,
+) -> std::io::Result<SharedFileLease> {
+    fs2::FileExt::try_lock_shared(&file).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "authority {} has an active exclusive cleanup lease: {error}",
+                authority_path.display()
+            ),
+        )
+    })?;
+    Ok(SharedFileLease { file })
+}
+
+fn open_authority_lease_file(authority_path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let parent = authority_path.parent().ok_or_else(|| {
         std::io::Error::other(format!(
             "authority path has no parent: {}",
@@ -113,6 +269,18 @@ pub fn try_exclusive_file_lease(authority_path: &Path) -> std::io::Result<Exclus
         ))
     })?;
     std::fs::create_dir_all(parent)?;
+    open_authority_lease_file_in_parent(authority_path)
+}
+
+fn open_authority_lease_file_in_parent(
+    authority_path: &Path,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let parent = authority_path.parent().ok_or_else(|| {
+        std::io::Error::other(format!(
+            "authority path has no parent: {}",
+            authority_path.display()
+        ))
+    })?;
     let name = authority_path
         .file_name()
         .and_then(|value| value.to_str())
@@ -124,16 +292,7 @@ pub fn try_exclusive_file_lease(authority_path: &Path) -> std::io::Result<Exclus
         .read(true)
         .write(true)
         .open(&path)?;
-    file.try_lock_exclusive().map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "file-backed authority {} is already open in another process: {error}",
-                authority_path.display()
-            ),
-        )
-    })?;
-    Ok(ExclusiveFileLease { file, path })
+    Ok((path, file))
 }
 
 /// Validate an external identifier before using it as one filesystem segment.

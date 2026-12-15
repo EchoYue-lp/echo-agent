@@ -741,7 +741,7 @@ impl Tool for ReadArtifactTool {
                     ));
                 }
             };
-            let config = match ctx.output_artifacts.clone() {
+            let mut config = match ctx.output_artifacts.clone() {
                 Some(config) => config,
                 None => {
                     return Ok(ToolResult::failure(
@@ -750,7 +750,7 @@ impl Tool for ReadArtifactTool {
                     ));
                 }
             };
-            let requested_path = PathBuf::from(path_value);
+            let mut requested_path = PathBuf::from(path_value);
             let cursor = parameters
                 .get("cursor")
                 .and_then(Value::as_str)
@@ -759,22 +759,83 @@ impl Tool for ReadArtifactTool {
                 .get("expected_sha256")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let original_requested_path = requested_path.clone();
+            let parsed_cursor = match cursor.as_deref().map(ArtifactCursor::parse).transpose() {
+                Ok(value) => value,
+                Err(message) => {
+                    return Ok(ToolResult::failure(
+                        ToolFailureCategory::InvalidArguments,
+                        message,
+                    ));
+                }
+            };
+            let expected_sha256 = expected_sha256.or_else(|| {
+                parsed_cursor
+                    .as_ref()
+                    .map(|value| value.expected_sha256.clone())
+            });
+            let read_resolution = if let Some(scope) = ctx.tool_execution_scope.as_ref() {
+                match scope
+                    .resolve_artifact(ctx, &original_requested_path, expected_sha256.as_deref())
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return Ok(ToolResult::failure(
+                            ToolFailureCategory::Unavailable,
+                            error.to_string(),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(resolution) = read_resolution.as_ref() {
+                if !resolution.root.is_absolute()
+                    || resolution.path.is_absolute()
+                    || resolution.path.components().any(|component| {
+                        matches!(
+                            component,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                    || resolution.sha256.len() != 64
+                    || !resolution.sha256.chars().all(|ch| ch.is_ascii_hexdigit())
+                    || expected_sha256
+                        .as_deref()
+                        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&resolution.sha256))
+                {
+                    return Ok(ToolResult::failure(
+                        ToolFailureCategory::InvalidArguments,
+                        "resolved artifact does not match its original reference",
+                    ));
+                }
+                config.root_dir = resolution.root.clone();
+                requested_path = resolution.path.clone();
+            }
+            let expected_sha256 = expected_sha256
+                .or_else(|| read_resolution.as_ref().map(|value| value.sha256.clone()));
             let read = tokio::task::spawn_blocking(move || {
-                let parsed_cursor = cursor
-                    .as_deref()
-                    .map(ArtifactCursor::parse)
-                    .transpose()
-                    .map_err(|message| {
-                        ArtifactReadError::new(ArtifactReadErrorKind::InvalidCursor, message)
-                    })?;
-                let effective_sha256 = expected_sha256.as_deref().or_else(|| {
-                    parsed_cursor
-                        .as_ref()
-                        .map(|value| value.expected_sha256.as_str())
-                });
-                let (artifact, initial_verified_identity) =
-                    artifact_ref_for_tool_request(&config, &requested_path, effective_sha256)?;
-                let path = artifact.path.clone();
+                let (artifact, initial_verified_identity) = artifact_ref_for_tool_request(
+                    &config,
+                    &requested_path,
+                    expected_sha256.as_deref(),
+                )?;
+                if read_resolution.as_ref().is_some_and(|resolution| {
+                    artifact.artifact_bytes != resolution.byte_length
+                        || !artifact.sha256.eq_ignore_ascii_case(&resolution.sha256)
+                }) {
+                    return Err(ArtifactReadError::new(
+                        ArtifactReadErrorKind::Changed,
+                        "resolved artifact differs from the captured package length or SHA-256",
+                    ));
+                }
+                let path = read_resolution
+                    .as_ref()
+                    .map(|_| original_requested_path.clone())
+                    .unwrap_or_else(|| artifact.path.clone());
                 let page = read_artifact_page_inner(
                     &config,
                     &artifact,
@@ -846,6 +907,9 @@ impl Tool for ReadArtifactTool {
 mod tests {
     use super::*;
     use echo_core::tools::artifact::{ToolOutputArtifactIdentity, persist_tool_output};
+    use echo_core::tools::{ArtifactReadResolution, ToolContext, ToolExecutionScope};
+    use futures::future::BoxFuture;
+    use std::sync::Arc;
 
     fn test_root(label: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
@@ -875,6 +939,268 @@ mod tests {
             content,
         )?
         .ok_or_else(|| echo_core::error::ReactError::Other("artifact was not created".to_string()))
+    }
+
+    struct PackageArtifactScope {
+        source: PathBuf,
+        resolution: ArtifactReadResolution,
+        calls: AtomicUsize,
+    }
+
+    impl ToolExecutionScope for PackageArtifactScope {
+        fn resolve_artifact<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            original_path: &'a Path,
+            expected_sha256: Option<&'a str>,
+        ) -> BoxFuture<'a, echo_core::error::Result<Option<ArtifactReadResolution>>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if original_path != self.source {
+                    return Err(ToolError::InvalidParameter {
+                        name: "path".into(),
+                        message: "artifact is not present in the captured verified package".into(),
+                    }
+                    .into());
+                }
+                if expected_sha256
+                    .is_some_and(|expected| !expected.eq_ignore_ascii_case(&self.resolution.sha256))
+                {
+                    return Err(ToolError::InvalidParameter {
+                        name: "expected_sha256".into(),
+                        message: "artifact SHA-256 differs from the captured package".into(),
+                    }
+                    .into());
+                }
+                Ok(Some(self.resolution.clone()))
+            })
+        }
+
+        fn scope<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            future: BoxFuture<'a, echo_core::error::Result<ToolResult>>,
+        ) -> BoxFuture<'a, echo_core::error::Result<ToolResult>> {
+            future
+        }
+    }
+
+    fn read_artifact_parameters(
+        path: &Path,
+        cursor: Option<&str>,
+        sha256: Option<&str>,
+    ) -> ToolParameters {
+        let mut parameters = ToolParameters::new();
+        parameters.insert("path".into(), Value::String(path.display().to_string()));
+        if let Some(cursor) = cursor {
+            parameters.insert("cursor".into(), Value::String(cursor.to_string()));
+        }
+        if let Some(sha256) = sha256 {
+            parameters.insert("expected_sha256".into(), Value::String(sha256.to_string()));
+        }
+        parameters.insert("max_tokens".into(), Value::Number(16.into()));
+        parameters
+    }
+
+    #[tokio::test]
+    async fn verified_scope_reads_restored_artifact_pages_without_source_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for kind in ["tool-output", "user-input"] {
+            let root = test_root(&format!("verified-package-{kind}"));
+            let package_root = root.join("application-backup/files").join(kind);
+            std::fs::create_dir_all(&package_root)?;
+            let body = "原始文件已不可用🙂".repeat(64);
+            let package_file = package_root.join("output.log");
+            std::fs::write(&package_file, &body)?;
+            let source = root.join("unavailable-source/output.log");
+            assert!(!source.exists());
+            let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
+            let scope = Arc::new(PackageArtifactScope {
+                source: source.clone(),
+                resolution: ArtifactReadResolution {
+                    root: package_root.clone(),
+                    path: PathBuf::from("output.log"),
+                    byte_length: u64::try_from(body.len())?,
+                    sha256: sha256.clone(),
+                },
+                calls: AtomicUsize::new(0),
+            });
+            let context = ToolContext {
+                output_artifacts: Some(ToolOutputArtifactConfig::new(
+                    root.join("missing-original-artifact-root"),
+                    "conversation_or_30d",
+                )),
+                tool_execution_scope: Some(scope.clone()),
+                ..ToolContext::default()
+            };
+            let tool = ReadArtifactTool;
+            let mut cursor = None;
+            let mut collected = String::new();
+            loop {
+                let result = tool
+                    .execute_with_context(
+                        read_artifact_parameters(&source, cursor.as_deref(), Some(&sha256)),
+                        &context,
+                    )
+                    .await?;
+                assert!(result.success, "{}", result.error.as_deref().unwrap_or(""));
+                let page_content = result
+                    .output
+                    .split_once("\n\n[Artifact page:")
+                    .or_else(|| result.output.split_once("\n\n[Artifact complete:"))
+                    .map(|(content, _)| content)
+                    .unwrap_or(&result.output);
+                collected.push_str(page_content);
+                cursor = result.metadata.get("next_cursor").cloned();
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(collected, body);
+            assert!(
+                scope.calls.load(Ordering::SeqCst) > 1,
+                "restored artifact should page"
+            );
+
+            let wrong_sha = "0".repeat(64);
+            let refused_sha = tool
+                .execute_with_context(
+                    read_artifact_parameters(&source, None, Some(&wrong_sha)),
+                    &context,
+                )
+                .await?;
+            assert!(!refused_sha.success);
+            assert_eq!(
+                refused_sha.failure.as_ref().map(|failure| failure.category),
+                Some(ToolFailureCategory::Unavailable)
+            );
+            assert!(
+                refused_sha
+                    .error
+                    .unwrap_or_default()
+                    .contains("captured package")
+            );
+
+            let original_config = context
+                .output_artifacts
+                .as_ref()
+                .ok_or("original config missing")?;
+            let stale = create_artifact(
+                &original_config.root_dir,
+                "stale source must not be a package fallback",
+            )?;
+            let unknown = stale.path;
+            let refused = tool
+                .execute_with_context(read_artifact_parameters(&unknown, None, None), &context)
+                .await?;
+            assert!(!refused.success);
+            assert_eq!(
+                refused.failure.as_ref().map(|failure| failure.category),
+                Some(ToolFailureCategory::Unavailable)
+            );
+            assert!(
+                refused
+                    .error
+                    .unwrap_or_default()
+                    .contains("captured verified package")
+            );
+            assert!(
+                unknown.exists(),
+                "unknown existing source must remain unread and unchanged"
+            );
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_scope_reads_empty_artifacts_without_source_or_cursor_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for kind in ["tool-output", "user-input"] {
+            let root = test_root(&format!("verified-empty-{kind}"));
+            let package_root = root.join("application-backup/files").join(kind);
+            std::fs::create_dir_all(&package_root)?;
+            std::fs::write(package_root.join("empty.log"), [])?;
+            let source = root.join("unavailable-source/empty.log");
+            let sha256 = format!("{:x}", Sha256::digest([]));
+            let scope = Arc::new(PackageArtifactScope {
+                source: source.clone(),
+                resolution: ArtifactReadResolution {
+                    root: package_root,
+                    path: PathBuf::from("empty.log"),
+                    byte_length: 0,
+                    sha256: sha256.clone(),
+                },
+                calls: AtomicUsize::new(0),
+            });
+            let context = ToolContext {
+                output_artifacts: Some(ToolOutputArtifactConfig::new(
+                    root.join("missing-original-root"),
+                    "test",
+                )),
+                tool_execution_scope: Some(scope),
+                ..Default::default()
+            };
+            let result = ReadArtifactTool
+                .execute_with_context(
+                    read_artifact_parameters(&source, None, Some(&sha256)),
+                    &context,
+                )
+                .await?;
+            assert!(result.success, "{}", result.error.as_deref().unwrap_or(""));
+            assert!(!result.truncated);
+            assert_eq!(result.output, "\n\n[Artifact complete: bytes 0-0 of 0.]");
+            assert!(!result.metadata.contains_key("next_cursor"));
+            assert!(!source.exists());
+            let invalid_cursor = ReadArtifactTool
+                .execute_with_context(
+                    read_artifact_parameters(
+                        &source,
+                        Some("not-an-artifact-cursor"),
+                        Some(&sha256),
+                    ),
+                    &context,
+                )
+                .await?;
+            assert!(
+                !invalid_cursor.success,
+                "empty files must still validate opaque cursors"
+            );
+            let wrong_sha = ReadArtifactTool
+                .execute_with_context(
+                    read_artifact_parameters(&source, None, Some(&"0".repeat(64))),
+                    &context,
+                )
+                .await?;
+            assert!(!wrong_sha.success, "empty files must still match their SHA");
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scopeless_reader_keeps_the_existing_artifact_root_contract()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = test_root("scopeless-tool");
+        let artifact = create_artifact(&root, "existing source remains readable")?;
+        let context = ToolContext {
+            output_artifacts: Some(ToolOutputArtifactConfig::new(&root, "test")),
+            ..ToolContext::default()
+        };
+        let result = ReadArtifactTool
+            .execute_with_context(
+                read_artifact_parameters(&artifact.path, None, Some(&artifact.sha256)),
+                &context,
+            )
+            .await?;
+        assert!(result.success, "{}", result.error.as_deref().unwrap_or(""));
+        assert!(
+            result
+                .output
+                .starts_with("existing source remains readable")
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

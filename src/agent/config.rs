@@ -165,6 +165,89 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
+    /// 捕获已配置的原协调Agent。可变路径/产物策略锁独立，值与原owner一致。
+    pub(crate) fn capture_task_execution(
+        &self,
+        runtime_state_id: &str,
+    ) -> crate::error::Result<Self> {
+        Ok(Self {
+            model_name: self.model_name.clone(),
+            system_prompt: self.system_prompt.clone(),
+            agent_name: self.agent_name.clone(),
+            max_iterations: self.max_iterations,
+            run_budget: self.run_budget.clone(),
+            model_profile: self.model_profile.clone(),
+            model_streaming: self.model_streaming,
+            allowed_tools: self.allowed_tools.clone(),
+            enable_tool: self.enable_tool,
+            #[cfg(feature = "files")]
+            file_system: self.file_system.clone(),
+            #[cfg(feature = "files")]
+            content_search_provider: self.content_search_provider.clone(),
+            readonly_tools: self.readonly_tools,
+            command_cells: self.command_cells.clone(),
+            enable_human_in_loop: self.enable_human_in_loop,
+            enable_subagent: self.enable_subagent,
+            subagent_timeout_secs: self.subagent_timeout_secs,
+            #[cfg(feature = "subagent")]
+            subagent_isolation_provider: self.subagent_isolation_provider.clone(),
+            #[cfg(feature = "subagent")]
+            subagent_prompt_compiler: self.subagent_prompt_compiler.clone(),
+            register_agent_dispatch_tool: self.register_agent_dispatch_tool,
+            #[cfg(feature = "subagent")]
+            register_subagent_message_tools: self.register_subagent_message_tools,
+            token_limit: self.token_limit,
+            token_limit_explicit: self.token_limit_explicit,
+            stream_buffer_size: self.stream_buffer_size,
+            callbacks: self.callbacks.clone(),
+            llm_max_retries: self.llm_max_retries,
+            llm_retry_delay_ms: self.llm_retry_delay_ms,
+            tool_error_feedback: self.tool_error_feedback,
+            force_read_before_edit: self.force_read_before_edit,
+            plan_mode: self.plan_mode,
+            _reasoning_effort: self._reasoning_effort.clone(),
+            tool_execution: self.tool_execution.clone(),
+            enable_memory: self.enable_memory,
+            memory_path: self.memory_path.clone(),
+            session_id: Some(runtime_state_id.to_string()),
+            conversation_id: Some(runtime_state_id.to_string()),
+            response_format: self.response_format.clone(),
+            max_tool_output_tokens: self.max_tool_output_tokens,
+            tool_output_artifacts: std::sync::Mutex::new(
+                self.tool_output_artifacts
+                    .lock()
+                    .map_err(|_| {
+                        crate::error::ReactError::Other(
+                            "task execution projection lost tool_output_artifacts policy".into(),
+                        )
+                    })?
+                    .clone(),
+            ),
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            cache_user_id: self.cache_user_id.clone(),
+            auto_project_rules: self.auto_project_rules,
+            project_root: self.project_root.clone(),
+            working_dir: std::sync::Mutex::new(
+                self.working_dir
+                    .lock()
+                    .map_err(|_| {
+                        crate::error::ReactError::Other(
+                            "task execution projection lost working_dir policy".into(),
+                        )
+                    })?
+                    .clone(),
+            ),
+            token_budget_config: self.token_budget_config.clone(),
+            permission_mode: self.permission_mode,
+            react_checkpoint_interval: self.react_checkpoint_interval,
+            persistence_settlement_timeout: self.persistence_settlement_timeout,
+            verifier_enabled: self.verifier_enabled,
+            verifier_min_score: self.verifier_min_score,
+            verifier_max_retries: self.verifier_max_retries,
+        })
+    }
+
     /// Create a new Agent configuration
     ///
     /// # Parameters

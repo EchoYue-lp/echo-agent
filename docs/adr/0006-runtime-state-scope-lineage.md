@@ -99,6 +99,34 @@ must provide durable indexing rather than an in-memory approximation.
 Scope operations require runtime IDs to be globally unique. This matches UUID
 and stable-hash invocation IDs and avoids ambiguous cross-scope ownership.
 
+## 2026-11-10 补充：同一 authority 内的暖态目录与恢复准入
+
+`FileRuntimeStateAuthority` 在同一个规范化 root 的共享 lease 下持有一份可重建内存目录，
+只保存 runtime → scope 定位与每个 scope 的 revision/epoch/lifecycle 聚合，不保存正文、
+不序列化，也不从 `_scope_index` 初始化。进程重启后冷恢复仍核对真实 owner。
+
+锁序为 recovery 准入 → scope 分片 → runtime 分片 → 目录元数据短临界区：
+
+- 暖态操作取得共享 recovery 准入，scope 与目标 owner 仍来自真实文件；不同 scope 可并发。
+- 初始化/失效后的 managed 操作先独占 recovery 准入，再扫描并校验所有 owner。扫描期间不持
+  目录锁，所有正式 writer/remove 通过同一准入，因此不能发布与并发变更相冲突的目录。
+- 完整扫描成功且原绝对 deadline 尚有效才发布目录。首个冷操作保留独占准入至操作结束，
+  直接复用本次扫描已校验的目标与解析结果；非目标解析正文在逐项校验后立即释放，
+  不叠加全库 messages 的驻留，目标正文在操作结束后丢弃。
+- 后续正常 load/CAS/ACK 不扫描无关 scope；scope authority 准入读取只核对该 scope 的
+  generation，仍拒绝其损坏 payload，不把缓存命中当作验证成功。
+- owner-first crash cut 仍从真实记录恢复较新的 scope revision 和退休 manifest 逐项状态。
+  任何写入/删除结果不明确都会使目录失效；回调撤回不取消原 blocking owner 的更新/失效。
+- 只有 raw Unmanaged owner 而无 scope record 时，继续返回原 `Some(revision=0)` 观察，
+  保持 File/SQLite 一致；暖态从真实本 scope owner 派生，冷态复用刚完成的权威扫描。
+- generation 文件缺失不会删除已有稳定 scope authority，也不会许可旧 Managed CAS 复活它；
+  该定位被失效，下一次恢复从实际文件重建。
+- prepare 与 ACK 的成功回执不等待 `_scope_index`。枚举/其它原恢复入口按需物化该投影；
+  索引缺失、坏内容或不可写不改变已提交的权威事实。
+
+冷扫描可能等待在途 writer 结束，等待与扫描计入原调用预算；取得准入及分片锁后再次检查
+原 deadline，不给迟到操作续期。正常暖态确认不在提交后等待无关会话的目录扫描。
+
 ## Verification
 
 Coverage includes multiple senders and incarnations, restart persistence,

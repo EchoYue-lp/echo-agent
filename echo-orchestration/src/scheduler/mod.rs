@@ -29,12 +29,20 @@
 
 mod cron_task;
 mod runner;
+mod schedule_store;
 
 pub use cron_task::{CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, SchedulerEditError};
 pub use runner::{
     FireFn, OccurrenceFireFn, SCHEDULER_HISTORY_DEFAULT_LIMIT, SCHEDULER_HISTORY_MAX_LIMIT,
     SchedulerCommitOutcome, SchedulerHandle, SchedulerHistoryCursor, SchedulerHistoryEvent,
     SchedulerHistoryPage, SchedulerHistoryReadError, SchedulerHistoryRecord, SchedulerInvocation,
-    SchedulerJournalFailure, SchedulerManualCause, SchedulerManualError, SchedulerManualReceipt,
-    SchedulerOccurrenceRef, SchedulerOccurrenceSnapshot, SchedulerRunner, SchedulerTrigger,
+    SchedulerManualCause, SchedulerManualError, SchedulerManualReceipt, SchedulerOccurrenceRef,
+    SchedulerOccurrenceSnapshot, SchedulerRunner, SchedulerSettlementRecord, SchedulerStoreFailure,
+    SchedulerTrigger,
+};
+pub use schedule_store::{
+    InMemoryScheduleStore, ScheduleAdmission, ScheduleClaim, ScheduleConfig, ScheduleOccurrence,
+    ScheduleOccurrenceDraft, ScheduleOccurrenceRecord, ScheduleOccurrenceStatus,
+    ScheduleSettlement, ScheduleStore, ScheduleStoreError, definition_generation,
+    scheduled_occurrence_id,
 };

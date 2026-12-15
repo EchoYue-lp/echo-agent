@@ -22,16 +22,8 @@ default-members = [
 ]
 resolver = "3"
 exclude = [
-    "vendor/rust_xlsxwriter-0.82.0",
-    "vendor/calamine-0.38.0",
     "vendor/docx-rs-0.4.22",
-    "vendor/polars-arrow-0.55.2",
-    "vendor/polars-parquet-0.55.2",
 ]
-
-[patch.crates-io]
-polars-arrow = { path = "vendor/polars-arrow-0.55.2" }
-polars-parquet = { path = "vendor/polars-parquet-0.55.2" }
 
 [package]
 name = "echo_agent"
@@ -145,7 +137,7 @@ opentelemetry = { version = "0.27", features = ["trace", "metrics"], optional = 
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio", "metrics"], optional = true }
 opentelemetry-otlp = { version = "0.27", features = ["tonic", "metrics"], optional = true }
 tracing-opentelemetry = { version = "0.28", optional = true }
-rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+rusqlite = { version = "0.42.0", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 # 根集成测试复用原回环客户端能力；resolver 3 将 dev 特性与生产构建隔离。
@@ -166,8 +158,8 @@ name = "journal_bench"
 harness = false
 
 [workspace.dependencies]
-rust_xlsxwriter = { version = "=0.82.0", path = "vendor/rust_xlsxwriter-0.82.0" }
-calamine = { version = "=0.38.0", path = "vendor/calamine-0.38.0" }
+rust_xlsxwriter = "=0.104.0"
+calamine = "=0.40.0"
 docx-rs = { version = "=0.4.22", path = "vendor/docx-rs-0.4.22" }
 
 # 测试构建使用温和优化，保留调试断言与整数溢出检查。

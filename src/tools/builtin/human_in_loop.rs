@@ -78,7 +78,9 @@ impl Tool for HumanInLoop {
             );
 
             let req = HumanLoopRequest::input(prompt);
-            let result_text = match self.provider.request(req).await? {
+            let provider =
+                crate::human_loop::invocation_provider().unwrap_or_else(|| self.provider.clone());
+            let result_text = match provider.request(req).await? {
                 HumanLoopResponse::Text(text) => text,
                 HumanLoopResponse::Approved => "User confirmed".to_string(),
                 HumanLoopResponse::ApprovedWithScope { scope } => {

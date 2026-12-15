@@ -481,9 +481,55 @@ impl ReactAgent {
         focus: Option<&str>,
         cancel: Option<crate::agent::CancellationToken>,
     ) -> Result<(ForceCompressStats, Option<CompressionCheckpoint>)> {
+        let invocation = echo_core::agent::AgentInvocationContext {
+            cancel,
+            ..Default::default()
+        };
+        self.force_compress_context_with_invocation(focus, &invocation)
+            .await
+    }
+
+    /// Compress the window already hydrated for an explicit persistence
+    /// identity. Identity overrides serialize with streaming and recovery;
+    /// a different or unhydrated window must be restored in a separate call.
+    /// The default invocation preserves the existing standalone behavior.
+    pub async fn force_compress_context_with_invocation(
+        &self,
+        focus: Option<&str>,
+        invocation: &echo_core::agent::AgentInvocationContext,
+    ) -> Result<(ForceCompressStats, Option<CompressionCheckpoint>)> {
+        let explicit = invocation.runtime_state_id.is_some()
+            || invocation.transcript_generation_id.is_some()
+            || invocation
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.conversation_id.is_some());
+        let _execution = if explicit {
+            Some(self.execution_mutex.clone().lock_owned().await)
+        } else {
+            None
+        };
+        let mut snapshot =
+            crate::agent::snapshot::AgentRunSnapshot::from_agent_with_invocation(self, invocation);
+        if explicit {
+            self.validate_persistence_configuration()?;
+            if snapshot.config.conversation_id != self.config.conversation_id {
+                return Err(crate::error::ReactError::Other(
+                    "manual compression cannot replace the original product conversation".into(),
+                ));
+            }
+            snapshot.validate_manual_compaction_identity().await?;
+        }
+        let cancel = invocation
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.cancel.as_ref().map(|token| token.as_ref().clone()))
+            .or_else(|| invocation.cancel.clone());
+        // Snapshot and compressor must observe the same original cancellation.
+        snapshot.cancel_token = cancel.clone();
+        snapshot.external_cancel = cancel.clone().map(Arc::new);
         self.fire_lifecycle_hook(crate::skills::hooks::HookEvent::PreCompact, Some("manual"))
             .await;
-        let mut snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(self);
         // 手动压缩独立拥有当前trace值；不追加到另一次调用的共享trace缓存。
         snapshot.trace_run_id = self
             .start_scoped_trace_run(

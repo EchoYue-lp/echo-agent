@@ -308,6 +308,16 @@ async fn settle_interrupted_calls(
         if let Some((_, Err(failure))) = completed.get(call_id) {
             crate::error::AgentFailure::try_from(&failure.error)?;
         }
+        if !completed.contains_key(call_id)
+            && settlement
+                .admitted_calls
+                .iter()
+                .any(|(id, _, _)| id == call_id)
+        {
+            return Err(ReactError::Other(format!(
+                "admitted tool call {call_id} has no original outcome; its effective invocation and physical settlement are unavailable; do not retry its effects automatically"
+            )));
+        }
     }
     let mut published = PublishedWave::default();
     for (call_id, name, input) in calls {
@@ -348,6 +358,9 @@ async fn settle_interrupted_calls(
                     .any(|(admitted_id, _, _)| admitted_id == call_id),
             )
             .await;
+        let terminal_context = snap.unstarted_tool_context(call_id, name, input);
+        snap.save_logical_tool_result(&terminal_context, &result)
+            .await?;
         context.lock().await.push(
             Message::tool_result(
                 call_id.clone(),
@@ -1470,6 +1483,28 @@ mod tests {
                 }),
             ),
         )]);
+        let original_timeout = snapshot
+            .settle_interrupted_tool_call(
+                "pending-a",
+                "shell",
+                &Value::Null,
+                ToolFailureCategory::Timeout,
+                "batch timeout",
+                false,
+            )
+            .await;
+        completed.insert(
+            "pending-a".into(),
+            (
+                "shell".into(),
+                Err(crate::agent::snapshot::ToolCallFailure {
+                    name: "shell".into(),
+                    error: ReactError::Other("batch timeout".into()),
+                    result: Some(original_timeout),
+                }),
+            ),
+        );
+        let admitted = calls.iter().take(2).cloned().collect::<Vec<_>>();
         let mut emitted = HashSet::from(["completed".to_string(), "pending-a".to_string()]);
         let published = settle_interrupted_calls(
             &snapshot,
@@ -1481,7 +1516,7 @@ mod tests {
             InterruptedSettlement {
                 category: ToolFailureCategory::Timeout,
                 message: "batch timeout",
-                admitted_calls: &calls,
+                admitted_calls: &admitted,
             },
         )
         .await?;
@@ -1612,6 +1647,73 @@ mod tests {
             RunEvent::ToolResult { call_id, .. } | RunEvent::ToolError { call_id, .. }
             if call_id == "completed"
         )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admitted_call_without_original_outcome_is_not_synthesized_or_published()
+    -> crate::error::Result<()> {
+        struct TerminalSpy(Arc<AtomicUsize>);
+        impl echo_core::tools::ToolExecutionScope for TerminalSpy {
+            fn terminal_result<'a>(
+                &'a self,
+                _: &'a echo_core::tools::ToolContext,
+                _: &'a ToolResult,
+            ) -> futures::future::BoxFuture<'a, crate::error::Result<()>> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+            fn scope<'a>(
+                &'a self,
+                _: &'a echo_core::tools::ToolContext,
+                future: futures::future::BoxFuture<'a, crate::error::Result<ToolResult>>,
+            ) -> futures::future::BoxFuture<'a, crate::error::Result<ToolResult>> {
+                future
+            }
+        }
+        let agent = crate::agent::ReactAgentBuilder::new()
+            .model("test-model")
+            .build()?;
+        let mut snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent(&agent);
+        let saves = Arc::new(AtomicUsize::new(0));
+        snapshot.tool_execution_scope = Some(Arc::new(TerminalSpy(saves.clone())));
+        snapshot.mark_tool_execution_started("missing-original-outcome");
+        let calls = vec![(
+            "missing-original-outcome".into(),
+            "shell".into(),
+            serde_json::json!({"command":"original requested input"}),
+        )];
+        let before = serde_json::to_value(agent.memory.context.lock().await.messages())?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let result = settle_interrupted_calls(
+            &snapshot,
+            &agent.memory.context,
+            &tx,
+            &calls,
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+            InterruptedSettlement {
+                category: echo_core::tools::ToolFailureCategory::Timeout,
+                message: "missing outcome",
+                admitted_calls: &calls,
+            },
+        )
+        .await;
+        let error = result
+            .err()
+            .ok_or_else(|| ReactError::Other("admitted missing outcome was synthesized".into()))?;
+        assert!(error.to_string().contains("no original outcome"));
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            serde_json::to_value(agent.memory.context.lock().await.messages())?,
+            before
+        );
         Ok(())
     }
 

@@ -664,6 +664,18 @@ let agent = ReactAgentBuilder::new()
 
 详见 [demo64_tool_pipeline.rs](../../echo-agent-learning/tests/example_contracts/demo64_tool_pipeline.rs)。
 
+### 宿主的物理尝试前准入
+
+`ToolExecutionScope.before_effect(context, invocation)` 提供可选异步宿主合同，默认透传。ToolManager 在最终输入/权限、执行 permit、重试等待与取消检查后，于每次实际工具尝试前等待该合同；流式与非流式路径均适用。原管线通过 `ToolContext.canonical_invocation` 传递 Hook/HITL 改写后的实际调用，Manager 核工具名与参数一致。宿主可以在此用已捕获的原 owner 验证必要准入，失败则该尝试不调用工具；Framework 不规定宿主表结构，也不从 `InvocationResourceGuard` 读取服务。
+
+`ToolExecutionScope.terminal_result(context, result)` 是同一原调用绑定上的可选默认空操作。Framework 在一次逻辑调用已得到规范 `ToolResult` 后调用它，位置晚于权限/HITL、物理重试、后置 hook、输出 guard 与预算截断，且早于结果进入 Agent 上下文和事件通知。缓存命中和已有 typed 失败也沿此边界保存；缓存不会调用 `before_effect`，只保留 `metadata.framework_result_source=read_cache`，不冒充新的物理尝试。拒绝发生在形成 typed 结果之前或执行仍为 `ExecutionNotSettled` 时不调用终态保存。宿主可用该回调把原 owner 的最终 typed 结果直接写入 SQLite；写失败会阻止结果交给模型或事件消费者，但不会重跑工具或声称外部效果已回滚。`before_effect` 仍只负责物理尝试前准入，`scope` 仍只安装宿主资源。`ToolResult.model_content` 仍为只用于当前模型对话的 live 投影，按其 `serde(skip)` 合同不承诺重启后恢复模型专用富媒体内容。
+
+`ToolExecutionScope.stream_output(context, channel, chunk)` 默认空操作，由 ToolManager 在原物理准入后消费真实 stdout/stderr/log 分块时等待。无输出 Guard 时，宿主可由原调用绑定批量保存分块；有 Guard 时，私有管线保留原准入/资源行为并屏蔽 raw 分块回调和提前展示，只交付经 Guard 的最终结果。流分块保存失败不会取消、停止排空或重试物理工具。Echo 将已提交分块保留、丢弃未提交失败尾部，并在持久化的最终 `ToolResult.metadata.stream_capture_complete=false` 明示详情不完整；真实工具 success/failure 与 runtime 事件保持原值。分页的 `complete` 只表示当前可读页已读尽，不能代替流捕获完整性。
+
+`ToolExecutionScope.resolve_artifact(context, original_path, expected_sha256)` 是只读的可选路径解析合同，默认返回 `None`，独立宿主沿原配置根读取。宿主可以对当前调用的确切 artifact 引用返回有界根、相对路径、完整字节数和 SHA-256；Framework 仍使用原 artifact reader 验证内容、长度及分页 cursor。宿主若有已验证恢复包但找不到该引用，必须返回错误而不能退回旧绝对路径；`None` 只表示未安装此恢复映射。
+
+此终态是 `ToolResult` 的可序列化权威字段；`ToolResult.model_content` 仍是只用于当前模型对话的 live 投影，遵守其既有 `serde(skip)` 合同，不承诺重启后恢复模型专用富媒体内容。
+
 ## 绑定实际位置的文件工具
 
 原标准 files 块的 `read_file`、`list_dir`、`grep`、`glob`、`apply_patch`、
@@ -672,6 +684,8 @@ let agent = ReactAgentBuilder::new()
 或 `ReactAgentBuilder::file_system` 注入；未注入时继续本机 I/O。
 每次调用仍使用真实 `ToolContext.working_dir`，包括隔离 checkout，
 不新增 remote 工具名或模型可见的目标参数。
+
+`read_file` 在解码和分页前对实际读取的完整 raw bytes 形成 `metadata.content_hash`，另保 `metadata.path` 与原分页/编码信息；返回的局部正文只表示选中范围。宿主采纳文件证据时仍须从原 FileSystem 复核完整 SHA/字节数和实际 canonical 路径、位置绑定，不能用片段正文、文件名或缓存命中替代一次新的完整观测。
 
 同步 provider 操作在调用方已有 blocking 边界执行，原工具将 invocation guards
 保留至实际 I/O 结算。本机错误保留实际种类，远端错误保留原类型化恢复事实。

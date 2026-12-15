@@ -12,7 +12,7 @@
 //! 5. Bot 添加 "DONE" 表情反应
 
 use super::super::super::types::*;
-use super::super::{DeliveryRequest, DeliverySender};
+use super::super::{DeliveryReceipt, DeliveryRequest, DeliverySender};
 use super::api::{
     FEISHU_API_BASE, FEISHU_WS_BASE, LARK_API_BASE, LARK_WS_BASE, TokenManager, add_reaction,
     http_client, patch_card_message, reply_message, send_card_message,
@@ -178,6 +178,7 @@ pub struct FeishuChannel {
     transport_cancel: CancellationToken,
     transport: TransportStatus,
     shutdown_failed: bool,
+    dispatch: Arc<super::super::ChannelDispatchOwner>,
     /// 消息 ID -> (卡片消息 ID, 创建时间)（用于更新运行中的卡片，带 TTL 防泄漏）
     running_cards: Arc<dashmap::DashMap<String, (String, std::time::Instant)>>,
 }
@@ -200,6 +201,7 @@ impl FeishuChannel {
             transport_cancel: CancellationToken::new(),
             transport: TransportStatus::new(ChannelTransportPhase::Stopped),
             shutdown_failed: false,
+            dispatch: Arc::new(super::super::ChannelDispatchOwner::new()),
             running_cards: Arc::new(dashmap::DashMap::new()),
         })
     }
@@ -248,6 +250,7 @@ impl ChannelPlugin for FeishuChannel {
             ))));
         }
         self.transport_cancel = CancellationToken::new();
+        self.dispatch = Arc::new(super::super::ChannelDispatchOwner::new());
         self.transport = TransportStatus::new(ChannelTransportPhase::Connecting);
         info!("Starting Feishu channel...");
 
@@ -281,32 +284,57 @@ impl ChannelPlugin for FeishuChannel {
         let token_mgr = token_manager.clone();
         let running_cards = self.running_cards.clone();
 
+        let send_cancel = self.transport_cancel.clone();
         self.send_handle = Some(tokio::spawn(async move {
-            while let Some(request) = send_rx.recv().await {
-                let DeliveryRequest {
-                    message,
-                    receipt,
-                    delivery_permit,
-                } = request;
+            loop {
+                let request = tokio::select! {
+                    biased;
+                    _ = send_cancel.cancelled() => { send_rx.close(); None },
+                    request = send_rx.recv() => request,
+                };
+                let Some(request) = request else {
+                    break;
+                };
+                let message = &request.message;
                 let result = async {
-                    let token = token_mgr.get_token().await?;
-                    send_feishu_message_internal(
-                        &http,
-                        &api_domain,
-                        &token,
-                        message,
-                        running_cards.clone(),
+                    let token = match token_mgr.get_token().await {
+                        Ok(token) => token,
+                        Err(error) => return DeliveryReceipt::not_sent(Err(error)),
+                    };
+                    if send_cancel.is_cancelled() {
+                        return DeliveryReceipt::stopped();
+                    }
+                    if let Some(observer) = message.send_observer.as_ref() {
+                        match observer.before_network().await {
+                            Ok(true) => {}
+                            Ok(false) => return DeliveryReceipt::not_sent(Ok(())),
+                            Err(error) => return DeliveryReceipt::not_sent(Err(error)),
+                        }
+                    }
+
+                    DeliveryReceipt::attempted(
+                        send_feishu_message_internal(
+                            &http,
+                            &api_domain,
+                            &token,
+                            message.clone(),
+                            running_cards.clone(),
+                        )
+                        .await,
                     )
-                    .await
                 }
                 .await;
-                drop(delivery_permit);
-                let _ = receipt.send(result);
+                super::super::finish_delivery(request, result).await;
+            }
+            while let Some(request) = send_rx.recv().await {
+                super::super::finish_delivery(request, DeliveryReceipt::stopped()).await;
             }
         }));
 
         // 3. 创建 wrapper handler
         let wrapper_handler = Arc::new(FeishuMessageHandler {
+            dispatch: self.dispatch.clone(),
+            cancellation: self.transport_cancel.clone(),
             inner: handler,
             send_tx: send_tx.clone(),
             http: self.http.clone(),
@@ -405,6 +433,7 @@ impl ChannelPlugin for FeishuChannel {
     async fn stop(&mut self) -> Result<()> {
         info!("Stopping Feishu channel...");
 
+        self.dispatch.close_admission().await;
         self.transport_cancel.cancel();
         // Retain join ownership until the actual original task completes, even
         // if the caller drops this stop future and retries later.
@@ -412,12 +441,10 @@ impl ChannelPlugin for FeishuChannel {
             self.shutdown_failed |= handle.await.is_err();
             self.task_handle = None;
         }
+        self.shutdown_failed |= self.dispatch.join().await.is_err();
         self.send_tx = None;
         if let Some(handle) = self.send_handle.as_mut() {
-            handle.abort();
-            if let Err(error) = handle.await {
-                self.shutdown_failed |= !error.is_cancelled();
-            }
+            self.shutdown_failed |= handle.await.is_err();
             self.send_handle = None;
         }
         self.token_manager = None;
@@ -440,21 +467,13 @@ impl ChannelPlugin for FeishuChannel {
     }
 
     async fn send(&self, msg: OutboundMessage) -> Result<()> {
-        let _delivery_permit = msg.begin_delivery()?;
-        let token_manager = self.token_manager.as_ref().ok_or_else(|| {
+        let permit = msg.begin_delivery()?;
+        let send_tx = self.send_tx.as_ref().ok_or_else(|| {
             ReactError::Channel(Box::new(ChannelError::SendError(
-                "Feishu channel not started".to_string(),
+                "Feishu channel not started".into(),
             )))
         })?;
-        let token = token_manager.get_token().await?;
-        send_feishu_message_internal(
-            &self.http,
-            &self.config.api_domain,
-            &token,
-            msg,
-            self.running_cards.clone(),
-        )
-        .await
+        super::super::deliver_admitted(send_tx, msg, permit).await
     }
 
     fn transport_status(&self) -> Option<tokio::sync::watch::Receiver<ChannelTransportSnapshot>> {
@@ -533,6 +552,8 @@ async fn send_feishu_message_internal(
 
 /// Wrapper Handler：处理消息并自动发送回复
 struct FeishuMessageHandler {
+    dispatch: Arc<super::super::ChannelDispatchOwner>,
+    cancellation: CancellationToken,
     inner: Arc<dyn MessageHandler>,
     send_tx: DeliverySender,
     http: reqwest::Client,
@@ -556,7 +577,14 @@ impl MessageHandler for FeishuMessageHandler {
 
         // 消费 inner 的流式分段,逐 chunk 经 send_tx 投递(真流式);返回空 text 占位
         // (gateway 会再调 reply,reply 对空 text no-op 防双发,见 super::reply_with_empty_guard)。
-        super::super::dispatch_stream_to_send_tx(&self.inner, &self.send_tx, msg).await
+        self.dispatch
+            .dispatch(
+                self.inner.clone(),
+                self.send_tx.clone(),
+                msg,
+                self.cancellation.child_token(),
+            )
+            .await
     }
 
     async fn reply(&self, msg: OutboundMessage) -> Result<()> {
@@ -606,6 +634,11 @@ mod config_tests {
         channel.task_handle = Some(tokio::spawn(async move {
             task_release.notified().await;
         }));
+        let sender_release = Arc::new(tokio::sync::Notify::new());
+        let sending = sender_release.clone();
+        channel.send_handle = Some(tokio::spawn(async move {
+            sending.notified().await;
+        }));
         let cancellation = channel.transport_cancel.clone();
         let channel = Arc::new(tokio::sync::Mutex::new(channel));
         let stopping = channel.clone();
@@ -615,7 +648,16 @@ mod config_tests {
         let stopped_waiter = stop.await;
         assert!(stopped_waiter.is_err());
         assert!(channel.lock().await.task_handle.is_some());
+        assert!(
+            channel
+                .lock()
+                .await
+                .send_handle
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        );
         release.notify_one();
+        sender_release.notify_one();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             channel.lock().await.stop(),

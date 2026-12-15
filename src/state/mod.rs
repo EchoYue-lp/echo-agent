@@ -22,6 +22,19 @@ use sha2::{Digest, Sha256};
 
 const RUNTIME_STATE_OPERATION_SCHEMA_VERSION: u16 = 1;
 
+#[cfg(test)]
+fn managed_payload_restore_counts_for_test<T>(
+    observe: impl FnOnce(&mut std::collections::HashMap<String, usize>) -> T,
+) -> T {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    let mut counts = COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    observe(&mut counts)
+}
+
 /// 仅记录阶段与预算；不包含正文，也不把离开阶段当成提交成功。
 /// Drop 在错误和调用方撤回时同样记录，物理提交仍以原 Store 回执为准。
 pub(crate) struct PersistenceStage {
@@ -139,8 +152,8 @@ mod current_native_recovery_tests;
 pub struct AgentCheckpoint {
     /// Conversation / session identifier.
     pub conversation_id: String,
-    /// Serialized message history.
-    pub messages_json: String,
+    /// Current typed model window and persistence intent.
+    pub payload: ManagedAgentCheckpointPayload,
     /// Names of currently active skills.
     pub active_skills: Vec<String>,
     /// If the agent was blocked, the reason.
@@ -149,8 +162,7 @@ pub struct AgentCheckpoint {
     /// so a worktree-bound session resumes in the same isolated checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<std::path::PathBuf>,
-    /// Timestamp when the checkpoint was captured.
-    #[serde(with = "crate::utils::time::local_rfc3339")]
+    /// Absolute UTC time when the checkpoint was captured.
     pub timestamp: DateTime<Utc>,
 }
 
@@ -246,34 +258,39 @@ pub struct PendingTranscriptProjection {
     pub cursor_before: TranscriptProjectionCheckpoint,
     pub cursor_after: TranscriptProjectionCheckpoint,
     pub base_runtime_revision: u64,
-    #[serde(with = "crate::utils::time::local_rfc3339")]
     pub prepared_at: DateTime<Utc>,
     pub attempt: u32,
     pub last_attempt_class: Option<TranscriptProjectionAttemptClass>,
     pub last_error: Option<String>,
 }
 
-/// Parsed checkpoint payload including any unsettled transcript intent.
+/// Current typed checkpoint payload; old String DTOs are not accepted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedAgentCheckpointPayload {
+    pub schema_version: u16,
     pub messages: Vec<crate::llm::types::Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_projection: Option<TranscriptProjectionCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_transcript_projection: Option<PendingTranscriptProjection>,
 }
 
-/// Validated runtime payload restored from one `AgentCheckpoint` parse.
+impl PartialEq for ManagedAgentCheckpointPayload {
+    fn eq(&self, other: &Self) -> bool {
+        match (
+            echo_core::utils::canonical_json::canonical_json_bytes(self),
+            echo_core::utils::canonical_json::canonical_json_bytes(other),
+        ) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// Validated runtime messages after current pending effects have settled.
 pub struct RestoredAgentCheckpoint {
     pub messages: Vec<crate::llm::types::Message>,
     pub transcript_projection: Option<TranscriptProjectionCheckpoint>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct AgentCheckpointPayload {
-    schema_version: u16,
-    messages: Vec<crate::llm::types::Message>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    transcript_projection: Option<TranscriptProjectionCheckpoint>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_transcript_projection: Option<PendingTranscriptProjection>,
 }
 
 impl AgentCheckpoint {
@@ -281,7 +298,12 @@ impl AgentCheckpoint {
     pub fn new(conversation_id: impl Into<String>) -> Self {
         Self {
             conversation_id: conversation_id.into(),
-            messages_json: String::new(),
+            payload: ManagedAgentCheckpointPayload {
+                schema_version: 4,
+                messages: Vec::new(),
+                transcript_projection: None,
+                pending_transcript_projection: None,
+            },
 
             active_skills: Vec::new(),
             blocked_reason: None,
@@ -311,7 +333,7 @@ impl AgentCheckpoint {
 
     /// Parse and validate messages plus transcript cursor exactly once.
     pub fn restore_runtime_payload(&self) -> crate::error::Result<RestoredAgentCheckpoint> {
-        let payload = self.restore_managed_runtime_payload()?;
+        let payload = self.restore_managed_runtime_payload()?.clone();
         if payload.pending_transcript_projection.is_some() {
             return Err(invalid_checkpoint(
                 "checkpoint has unsettled transcript projection; managed recovery is required"
@@ -319,15 +341,20 @@ impl AgentCheckpoint {
             ));
         }
         Ok(RestoredAgentCheckpoint {
-            messages: payload.messages,
-            transcript_projection: payload.transcript_projection,
+            messages: payload.messages.clone(),
+            transcript_projection: payload.transcript_projection.clone(),
         })
     }
 
     /// Parse and validate runtime messages, cursor, and durable pending effect.
     pub fn restore_managed_runtime_payload(
         &self,
-    ) -> crate::error::Result<ManagedAgentCheckpointPayload> {
+    ) -> crate::error::Result<&ManagedAgentCheckpointPayload> {
+        #[cfg(test)]
+        managed_payload_restore_counts_for_test(|counts| {
+            let count = counts.entry(self.conversation_id.clone()).or_default();
+            *count += 1;
+        });
         let payload = self.restore_payload()?;
         validate_tool_message_pairing(&payload.messages)?;
         self.validate_transcript_projection(payload.transcript_projection.as_ref())?;
@@ -482,72 +509,57 @@ impl AgentCheckpoint {
         Ok(())
     }
 
-    /// Serialize messages and their exact transcript projection cursor into the
-    /// existing checkpoint payload column/file.
-    pub fn serialize_payload(
+    /// Construct the current typed payload, without a nested JSON document.
+    pub fn prepare_payload(
         messages: Vec<crate::llm::types::Message>,
         transcript_projection: Option<TranscriptProjectionCheckpoint>,
-    ) -> crate::error::Result<String> {
-        Self::serialize_managed_payload(messages, transcript_projection, None)
+    ) -> crate::error::Result<ManagedAgentCheckpointPayload> {
+        Self::prepare_managed_payload(messages, transcript_projection, None)
     }
 
-    /// Serialize messages, cursor, and one durable pending transcript effect.
-    pub fn serialize_managed_payload(
+    /// Construct a typed window with its current unsettled transcript intent.
+    pub fn prepare_managed_payload(
         messages: Vec<crate::llm::types::Message>,
         transcript_projection: Option<TranscriptProjectionCheckpoint>,
         pending_transcript_projection: Option<PendingTranscriptProjection>,
-    ) -> crate::error::Result<String> {
-        serde_json::to_string(&AgentCheckpointPayload {
-            schema_version: 3,
+    ) -> crate::error::Result<ManagedAgentCheckpointPayload> {
+        validate_tool_message_pairing(&messages)?;
+        if let Some(pending) = pending_transcript_projection.as_ref() {
+            pending.batch.validate()?;
+        }
+        Ok(ManagedAgentCheckpointPayload {
+            schema_version: 4,
             messages,
             transcript_projection,
             pending_transcript_projection,
         })
-        .map_err(|error| {
-            crate::error::ReactError::RuntimeState(Box::new(
-                echo_core::error::RuntimeStateError::SerializationError(format!(
-                    "Failed to serialize checkpoint payload: {error}"
-                )),
-            ))
-        })
     }
 
-    fn restore_payload(&self) -> crate::error::Result<ManagedAgentCheckpointPayload> {
-        // 当前payload只有一种明确版本。raw/runtime-only可不带cursor；缺版本、裸数组
-        // 与旧版本均不是当前记录，不能通过缺字段猜出恢复许可。
-        let payload: AgentCheckpointPayload =
-            serde_json::from_str(&self.messages_json).map_err(|error| {
-                invalid_checkpoint(format!(
-                    "Failed to deserialize current checkpoint payload: {error}"
-                ))
-            })?;
-        if payload.schema_version != 3 {
+    fn restore_payload(&self) -> crate::error::Result<&ManagedAgentCheckpointPayload> {
+        if self.payload.schema_version != 4 {
             return Err(invalid_checkpoint(format!(
                 "unsupported checkpoint payload version {}",
-                payload.schema_version
+                self.payload.schema_version
             )));
         }
-        Ok(ManagedAgentCheckpointPayload {
-            messages: payload.messages,
-            transcript_projection: payload.transcript_projection,
-            pending_transcript_projection: payload.pending_transcript_projection,
-        })
+        Ok(&self.payload)
     }
 
     /// Completed tool call IDs present in this checkpoint, in message order.
     pub fn completed_tool_call_ids(&self) -> crate::error::Result<Vec<String>> {
         let messages = self.restore_messages()?;
-        Ok(messages
-            .into_iter()
-            .filter_map(|message| {
-                if message.role == crate::llm::types::Role::Tool {
-                    message.tool_call_id
-                } else {
-                    None
-                }
-            })
-            .collect())
+        Ok(completed_tool_ids_in_messages(&messages))
     }
+}
+
+pub(crate) fn completed_tool_ids_in_messages(
+    messages: &[crate::llm::types::Message],
+) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| message.role == crate::llm::types::Role::Tool)
+        .filter_map(|message| message.tool_call_id.clone())
+        .collect()
 }
 
 fn validate_tool_message_pairing(
@@ -712,7 +724,7 @@ impl ManagedImportEpochTransition {
                 "managed import epoch transition identity does not match CAS".to_string(),
             ));
         }
-        let payload = cas.checkpoint.restore_managed_runtime_payload()?;
+        let payload = cas.checkpoint.restore_managed_runtime_payload()?.clone();
         if payload.pending_transcript_projection.is_some() {
             return Err(invalid_checkpoint(
                 "managed import checkpoint cannot contain a pending projection".to_string(),
@@ -722,7 +734,7 @@ impl ManagedImportEpochTransition {
             &cas.scope_id,
             &self.request.messages,
         )?;
-        let cursor = payload.transcript_projection.ok_or_else(|| {
+        let cursor = payload.transcript_projection.as_ref().ok_or_else(|| {
             invalid_checkpoint("managed import checkpoint has no projection cursor".to_string())
         })?;
         let expected_next = u64::try_from(expected_digests.len()).map_err(|_| {
@@ -948,14 +960,17 @@ pub struct ScopeRetirementManifest {
 
 impl ScopeRetirementManifest {
     pub fn validate(&self, scope_id: &str) -> crate::error::Result<()> {
-        let delete = crate::memory::ManagedConversationDelete {
-            schema_version: RUNTIME_STATE_OPERATION_SCHEMA_VERSION,
-            operation_id: self.delete_operation_id.clone(),
-            payload_digest: self.payload_digest.clone(),
-            conversation_id: scope_id.to_string(),
-            expected_epoch: self.expected_conversation_epoch,
-        };
-        delete.validate()?;
+        let delete = crate::memory::ManagedConversationDelete::prepare(
+            scope_id,
+            self.expected_conversation_epoch,
+        )?;
+        if delete.operation_id != self.delete_operation_id
+            || delete.payload_digest != self.payload_digest
+        {
+            return Err(invalid_runtime_operation(
+                "scope retirement manifest has mismatched delete identity",
+            ));
+        }
         let mut runtime_ids = std::collections::BTreeSet::new();
         for item in &self.items {
             if item.runtime_state_id.trim().is_empty()
@@ -1029,14 +1044,18 @@ impl ScopeRetirementRequest {
                 "unsupported runtime scope retirement schema",
             ));
         }
-        let delete = crate::memory::ManagedConversationDelete {
-            schema_version: self.schema_version,
-            operation_id: self.delete_operation_id.clone(),
-            payload_digest: self.payload_digest.clone(),
-            conversation_id: self.scope_id.clone(),
-            expected_epoch: self.expected_conversation_epoch,
-        };
-        delete.validate()
+        let delete = crate::memory::ManagedConversationDelete::prepare(
+            &self.scope_id,
+            self.expected_conversation_epoch,
+        )?;
+        if delete.operation_id != self.delete_operation_id
+            || delete.payload_digest != self.payload_digest
+        {
+            return Err(invalid_runtime_operation(
+                "scope retirement request has mismatched delete identity",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1269,6 +1288,24 @@ impl PersistenceOperationDeadline {
     }
 }
 
+/// 计算 transcript ACK 重放可用的截止时刻。
+///
+/// effect 预算到期只说明调用方不再等首个响应，不表示后端尚未提交。总预算里剩下的
+/// 那部分原本留给失败分类 CAS，全部让给重放会让失败分类无法落盘；因此只取剩余的
+/// 一半作为重放窗口，另一半保留给既有失败分类路径。没有剩余（或已到期）时不重放，
+/// 直接维持原来的 Deferred 语义。
+fn transcript_ack_replay_deadline(
+    budget: PersistenceOperationDeadline,
+) -> Option<tokio::time::Instant> {
+    let now = tokio::time::Instant::now();
+    let remaining = budget.deadline.checked_duration_since(now)?;
+    let replay_window = remaining / 2;
+    if replay_window.is_zero() {
+        return None;
+    }
+    now.checked_add(replay_window)
+}
+
 async fn await_persistence<T>(
     budget: PersistenceOperationDeadline,
     operation: &str,
@@ -1300,10 +1337,34 @@ fn persisted_delete_receipt(
     }
 }
 
+/// Result of committing a transcript and its final checkpoint together.
+/// Rejected outcomes carry only records that remain valid after rollback.
+#[derive(Debug, Clone)]
+pub enum RuntimeTranscriptCommitOutcome {
+    Committed {
+        runtime: RuntimeCheckpointCasReceipt,
+        projection: crate::memory::TranscriptProjectionApplyReceipt,
+    },
+    RuntimeRejected(RuntimeCheckpointCasReceipt),
+    ProjectionRejected(crate::memory::TranscriptProjectionApplyReceipt),
+}
+
 /// Trait for persistent runtime state storage.
 ///
 /// Implementations may use SQLite, JSON files, or another durable backend.
 pub trait RuntimeStateStore: Send + Sync {
+    /// Try the same-database transaction path. None means these exact adapters
+    /// do not share that capability; the existing coordinator owns settlement.
+    fn commit_transcript_checkpoint_with_context<'a>(
+        &'a self,
+        _context: crate::memory::PersistenceCallContext,
+        _conversation_store: &'a dyn crate::memory::ConversationStore,
+        _request: &'a RuntimeCheckpointCasRequest,
+    ) -> futures::future::BoxFuture<'a, crate::error::Result<Option<RuntimeTranscriptCommitOutcome>>>
+    {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Report revisioned checkpoint support without performing I/O.
     fn runtime_state_capability(&self) -> RuntimeStateCapability {
         RuntimeStateCapability::Unsupported
@@ -1340,6 +1401,22 @@ pub trait RuntimeStateStore: Send + Sync {
         self.load_runtime_state(scope_id, runtime_state_id)
     }
 
+    /// Read the conversation epoch recorded on a retired generation itself.
+    /// The scope may have advanced since the generation was retired.
+    fn load_retired_runtime_epoch_with_context<'a>(
+        &'a self,
+        _context: crate::memory::PersistenceCallContext,
+        _scope_id: &'a str,
+        _runtime_state_id: &'a str,
+    ) -> futures::future::BoxFuture<'a, crate::error::Result<Option<u64>>> {
+        Box::pin(async {
+            Err(echo_core::error::RuntimeStateError::Unsupported(
+                "retired runtime generation epoch load".to_string(),
+            )
+            .into())
+        })
+    }
+
     /// Load the stable scope authority used to fence admission and deletion.
     fn load_scope_authority<'a>(
         &'a self,
@@ -1359,6 +1436,23 @@ pub trait RuntimeStateStore: Send + Sync {
         scope_id: &'a str,
     ) -> futures::future::BoxFuture<'a, crate::error::Result<Option<RuntimeScopeAuthority>>> {
         self.load_scope_authority(scope_id)
+    }
+
+    /// Read the completed retirement for the exact scope and deleted epoch.
+    /// A retained receipt has status `AlreadyCompleted`. An expired receipt
+    /// carries its original identity and status `ReceiptExpired`.
+    fn load_completed_scope_retirement<'a>(
+        &'a self,
+        _context: crate::memory::PersistenceCallContext,
+        _scope_id: &'a str,
+        _deleted_epoch: u64,
+    ) -> futures::future::BoxFuture<'a, crate::error::Result<Option<ScopeRetirementReceipt>>> {
+        Box::pin(async {
+            Err(echo_core::error::RuntimeStateError::Unsupported(
+                "completed runtime scope retirement load".to_string(),
+            )
+            .into())
+        })
     }
 
     /// Atomically write a checkpoint only when scope and generation versions match.
@@ -1664,7 +1758,7 @@ async fn settle_loaded_pending_transcript_projection_with_budget(
             None,
         )));
     };
-    let payload = checkpoint.restore_managed_runtime_payload()?;
+    let payload = checkpoint.restore_managed_runtime_payload()?.clone();
     let Some(pending) = payload.pending_transcript_projection else {
         return Ok(transcript_settlement_outcome(transcript_settlement(
             crate::memory::TranscriptProjectionSettlementStatus::Settled,
@@ -1730,7 +1824,7 @@ async fn settle_loaded_pending_transcript_projection_with_budget(
                     state,
                     messages,
                     pending,
-                } => (state, messages, *pending),
+                } => (*state, messages, *pending),
                 TranscriptProjectionDispatchPreparation::Terminal(settlement) => {
                     return Ok(transcript_settlement_outcome(settlement));
                 }
@@ -1750,7 +1844,7 @@ async fn settle_loaded_pending_transcript_projection_with_budget(
 
 enum TranscriptProjectionDispatchPreparation {
     Ready {
-        state: ManagedRuntimeStateSnapshot,
+        state: Box<ManagedRuntimeStateSnapshot>,
         messages: Vec<crate::llm::types::Message>,
         pending: Box<PendingTranscriptProjection>,
     },
@@ -1799,7 +1893,7 @@ async fn prepare_transcript_projection_retry(
             "durable pending runtime state lost its checkpoint".to_string(),
         )
     })?;
-    checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+    checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
         messages.clone(),
         Some(pending.cursor_before.clone()),
         Some(pending.clone()),
@@ -1855,12 +1949,12 @@ async fn prepare_transcript_projection_retry(
     match retry.status {
         RuntimeCheckpointCasStatus::Applied | RuntimeCheckpointCasStatus::AlreadyCurrent => {
             Ok(TranscriptProjectionDispatchPreparation::Ready {
-                state: ManagedRuntimeStateSnapshot {
+                state: Box::new(ManagedRuntimeStateSnapshot {
                     scope: retry.scope,
                     runtime_state_id: state.runtime_state_id,
                     version: retry.version,
                     checkpoint: Some(checkpoint),
-                },
+                }),
                 messages,
                 pending: Box::new(pending),
             })
@@ -1998,7 +2092,7 @@ async fn dispatch_transcript_projection(
             "prepared pending runtime state lost its checkpoint".to_string(),
         )
     })?;
-    checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+    checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
         messages.clone(),
         Some(pending.cursor_after.clone()),
         None,
@@ -2021,24 +2115,36 @@ async fn dispatch_transcript_projection(
         )
     })?;
     let _ack_stage = PersistenceStage::new(budget.context, "transcript_ack");
-    let ack = tokio::time::timeout_at(
+    // 首调与重放必须共享同一请求身份：同一 batch/operation、同一期望 revision 和
+    // 同一 checkpoint，重放绝不重新 apply、不新建 batch、不重置预算，也不另起
+    // detached writer，只让幂等 ACK 把迟到提交的 AlreadyCurrent 收敛成成功。
+    let ack_request = RuntimeTranscriptAckRequest {
+        scope_id: state.scope.scope_id.clone(),
+        runtime_state_id: state.runtime_state_id.clone(),
+        conversation_epoch,
+        expected_scope_revision: state.scope.revision,
+        expected_state_version: RuntimeStateExpectedVersion::Managed {
+            revision: current_revision,
+        },
+        projection_receipt,
+        checkpoint,
+    };
+    let mut ack = tokio::time::timeout_at(
         budget.effect_deadline,
-        runtime_state_store.acknowledge_transcript_projection_with_context(
-            budget.context,
-            RuntimeTranscriptAckRequest {
-                scope_id: state.scope.scope_id.clone(),
-                runtime_state_id: state.runtime_state_id.clone(),
-                conversation_epoch,
-                expected_scope_revision: state.scope.revision,
-                expected_state_version: RuntimeStateExpectedVersion::Managed {
-                    revision: current_revision,
-                },
-                projection_receipt,
-                checkpoint,
-            },
-        ),
+        runtime_state_store
+            .acknowledge_transcript_projection_with_context(budget.context, ack_request.clone()),
     )
     .await;
+    if ack.is_err()
+        && let Some(replay_deadline) = transcript_ack_replay_deadline(budget)
+    {
+        ack = tokio::time::timeout_at(
+            replay_deadline,
+            runtime_state_store
+                .acknowledge_transcript_projection_with_context(budget.context, ack_request),
+        )
+        .await;
+    }
     let ack = match ack {
         Err(_) => {
             let detail = "checkpoint acknowledgement deadline elapsed with unknown outcome";
@@ -2203,14 +2309,14 @@ async fn persist_transcript_attempt_failure(
     recorded.base_runtime_revision = next_revision;
     recorded.last_attempt_class = Some(attempt_class.clone());
     recorded.last_error = Some(detail.to_string());
-    let Ok(messages_json) = AgentCheckpoint::serialize_managed_payload(
+    let Ok(payload) = AgentCheckpoint::prepare_managed_payload(
         messages.to_vec(),
         Some(recorded.cursor_before.clone()),
         Some(recorded),
     ) else {
         return false;
     };
-    checkpoint.messages_json = messages_json;
+    checkpoint.payload = payload;
     checkpoint.timestamp = Utc::now();
     let persisted = tokio::time::timeout_at(
         budget.deadline,
@@ -2277,7 +2383,7 @@ async fn transcript_failure_record_is_durable(
     let Ok(payload) = checkpoint.restore_managed_runtime_payload() else {
         return false;
     };
-    let Some(recorded) = payload.pending_transcript_projection else {
+    let Some(recorded) = payload.pending_transcript_projection.as_ref() else {
         return false;
     };
     matches!(
@@ -2705,7 +2811,7 @@ fn pending_transcript_projection(
         .as_ref()
         .map(AgentCheckpoint::restore_managed_runtime_payload)
         .transpose()
-        .map(|payload| payload.and_then(|payload| payload.pending_transcript_projection))
+        .map(|payload| payload.and_then(|payload| payload.pending_transcript_projection.clone()))
 }
 
 fn expected_runtime_state_version(version: &RuntimeStateVersion) -> RuntimeStateExpectedVersion {
@@ -2920,26 +3026,57 @@ mod checkpoint_tests {
 
     fn checkpoint(messages: Vec<Message>) -> crate::error::Result<AgentCheckpoint> {
         let mut checkpoint = AgentCheckpoint::new("conversation-1");
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(messages, None)?;
+        checkpoint.payload.messages = messages;
         Ok(checkpoint)
+    }
+
+    #[test]
+    fn new_checkpoint_uses_a_typed_payload() -> crate::error::Result<()> {
+        let checkpoint = checkpoint(vec![Message::user("typed payload🙂".into())])?;
+        let value = serde_json::to_value(&checkpoint)?;
+        assert!(value.get("messages_json").is_none());
+        assert!(
+            value
+                .get("payload")
+                .and_then(|payload| payload.get("messages"))
+                .is_some_and(serde_json::Value::is_array)
+        );
+        assert_eq!(
+            value
+                .get("payload")
+                .and_then(|payload| payload.get("schema_version")),
+            Some(&serde_json::json!(4))
+        );
+        let restored: AgentCheckpoint = serde_json::from_value(value)?;
+        assert_eq!(restored.restore_messages()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn new_checkpoint_empty_window_is_valid() -> crate::error::Result<()> {
+        let checkpoint = AgentCheckpoint::new("new-empty");
+        assert!(checkpoint.restore_messages()?.is_empty());
+        Ok(())
     }
 
     #[test]
     fn current_payload_rejects_missing_version_old_versions_and_bare_arrays()
     -> crate::error::Result<()> {
-        let mut checkpoint = AgentCheckpoint::new("current-payload");
-        for payload in [
+        for raw in [
             "[]",
             r#"{"messages":[]}"#,
             r#"{"schema_version":1,"messages":[]}"#,
             r#"{"schema_version":2,"messages":[]}"#,
+            r#"{"schema_version":3,"messages":[]}"#,
         ] {
-            checkpoint.messages_json = payload.into();
-            assert!(checkpoint.restore_managed_runtime_payload().is_err());
+            if let Ok(payload) = serde_json::from_str::<ManagedAgentCheckpointPayload>(raw) {
+                let mut checkpoint = AgentCheckpoint::new("current-payload");
+                checkpoint.payload = payload;
+                assert!(checkpoint.restore_managed_runtime_payload().is_err());
+            }
         }
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(Vec::new(), None)?;
         assert!(
-            checkpoint
+            AgentCheckpoint::new("current-payload")
                 .restore_managed_runtime_payload()?
                 .messages
                 .is_empty()
@@ -2984,18 +3121,19 @@ mod checkpoint_tests {
             }]),
         };
         let mut checkpoint = AgentCheckpoint::new("conversation-1");
-        checkpoint.messages_json =
-            AgentCheckpoint::serialize_payload(messages.clone(), Some(cursor.clone()))?;
-        let encoded: serde_json::Value = serde_json::from_str(&checkpoint.messages_json)?;
+        checkpoint.payload =
+            AgentCheckpoint::prepare_payload(messages.clone(), Some(cursor.clone()))?;
+        let encoded: serde_json::Value = serde_json::to_value(&checkpoint.payload)?;
         assert_eq!(
             encoded
                 .get("schema_version")
                 .and_then(serde_json::Value::as_u64),
-            Some(3)
+            Some(4)
         );
         assert_eq!(
             checkpoint
                 .restore_managed_runtime_payload()?
+                .clone()
                 .transcript_projection,
             Some(cursor.clone())
         );
@@ -3016,8 +3154,7 @@ mod checkpoint_tests {
                     derived.push(duplicate);
                 }
             }
-            checkpoint.messages_json =
-                AgentCheckpoint::serialize_payload(messages.clone(), Some(bad))?;
+            checkpoint.payload = AgentCheckpoint::prepare_payload(messages.clone(), Some(bad))?;
             assert!(checkpoint.restore_managed_runtime_payload().is_err());
         }
         let mut downlabel = encoded;
@@ -3025,33 +3162,32 @@ mod checkpoint_tests {
             .get_mut("schema_version")
             .ok_or_else(|| invalid_checkpoint("test version missing".to_string()))? =
             serde_json::json!(2);
-        checkpoint.messages_json = serde_json::to_string(&downlabel)?;
+        checkpoint.payload = serde_json::from_value(downlabel)?;
         assert!(checkpoint.restore_managed_runtime_payload().is_err());
         let mut unbound = cursor;
         unbound.context_only = None;
-        checkpoint.messages_json =
-            AgentCheckpoint::serialize_payload(messages, Some(unbound.clone()))?;
-        let encoded: serde_json::Value = serde_json::from_str(&checkpoint.messages_json)?;
+        checkpoint.payload = AgentCheckpoint::prepare_payload(messages, Some(unbound.clone()))?;
+        let encoded: serde_json::Value = serde_json::to_value(&checkpoint.payload)?;
         assert_eq!(
             encoded
                 .get("schema_version")
                 .and_then(serde_json::Value::as_u64),
-            Some(3)
+            Some(4)
         );
         assert_eq!(
             checkpoint
                 .restore_managed_runtime_payload()?
+                .clone()
                 .transcript_projection,
             Some(unbound)
         );
         // 无cursor仍是当前raw/runtime-only能力，不把统一schema误绑managed cursor。
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(
-            vec![Message::user("当前裸Store内容".into())],
-            None,
-        )?;
+        checkpoint.payload =
+            AgentCheckpoint::prepare_payload(vec![Message::user("当前裸Store内容".into())], None)?;
         assert!(
             checkpoint
                 .restore_managed_runtime_payload()?
+                .clone()
                 .transcript_projection
                 .is_none()
         );
@@ -3083,7 +3219,7 @@ mod checkpoint_tests {
         pending.cursor_after.context_only = Some(Vec::new());
         // Top-level legacy before is empty and intentionally cannot match the
         // prepared current messages; the bound after view must match them.
-        checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
             messages.clone(),
             Some(pending.cursor_before.clone()),
             Some(pending.clone()),
@@ -3091,13 +3227,14 @@ mod checkpoint_tests {
         assert!(
             checkpoint
                 .restore_managed_runtime_payload()?
+                .clone()
                 .pending_transcript_projection
                 .is_some()
         );
         if let Some(first) = pending.cursor_after.projected.first_mut() {
             first.digest = "0".repeat(64);
         }
-        checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
             messages,
             Some(pending.cursor_before.clone()),
             Some(pending),
@@ -3170,7 +3307,7 @@ mod checkpoint_tests {
             last_error: None,
         };
         let mut checkpoint = AgentCheckpoint::new(runtime_state_id);
-        checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
             vec![Message::user("pending transcript".to_string())],
             Some(pending.cursor_before.clone()),
             Some(pending.clone()),
@@ -3191,6 +3328,7 @@ mod checkpoint_tests {
                 .map(|payload| {
                     payload
                         .pending_transcript_projection
+                        .as_ref()
                         .is_some_and(|pending| pending.last_attempt_class.is_some())
                 })
                 .unwrap_or(false)
@@ -3573,7 +3711,7 @@ mod checkpoint_tests {
             ],
         };
         let mut checkpoint = AgentCheckpoint::new("conversation-1");
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_payload(
             vec![Message::user("hello".to_string())],
             Some(projection.clone()),
         )?;
@@ -3591,8 +3729,7 @@ mod checkpoint_tests {
                 digest: "c".repeat(64),
             }],
         };
-        checkpoint.messages_json =
-            AgentCheckpoint::serialize_payload(Vec::new(), Some(wrong_generation))?;
+        checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), Some(wrong_generation))?;
         assert!(checkpoint.restore_transcript_projection().is_err());
 
         let duplicate_ordinal = TranscriptProjectionCheckpoint {
@@ -3610,8 +3747,7 @@ mod checkpoint_tests {
                 },
             ],
         };
-        checkpoint.messages_json =
-            AgentCheckpoint::serialize_payload(Vec::new(), Some(duplicate_ordinal))?;
+        checkpoint.payload = AgentCheckpoint::prepare_payload(Vec::new(), Some(duplicate_ordinal))?;
         assert!(checkpoint.restore_transcript_projection().is_err());
         Ok(())
     }
@@ -3630,17 +3766,17 @@ mod checkpoint_tests {
                 .collect(),
         };
         let started = std::time::Instant::now();
-        let payload = AgentCheckpoint::serialize_payload(
+        let payload = AgentCheckpoint::prepare_payload(
             vec![Message::user("x".repeat(1_000_000))],
             Some(projection),
         )?;
         let serialize_elapsed = started.elapsed();
         let mut checkpoint = AgentCheckpoint::new("conversation-1");
-        checkpoint.messages_json = payload;
+        checkpoint.payload = payload;
         let restore_started = std::time::Instant::now();
         let restored = checkpoint.restore_runtime_payload()?;
         let restore_elapsed = restore_started.elapsed();
-        if checkpoint.messages_json.len() > 13_000_000
+        if serde_json::to_vec(&checkpoint.payload)?.len() > 13_000_000
             || serialize_elapsed > std::time::Duration::from_secs(5)
             || restore_elapsed > std::time::Duration::from_secs(5)
             || restored
@@ -3651,7 +3787,7 @@ mod checkpoint_tests {
         {
             return Err(crate::error::ReactError::Other(format!(
                 "checkpoint cursor exceeded budget: bytes={}, serialize={serialize_elapsed:?}, restore={restore_elapsed:?}",
-                checkpoint.messages_json.len(),
+                serde_json::to_vec(&checkpoint.payload)?.len(),
             )));
         }
         Ok(())
@@ -3706,14 +3842,14 @@ mod checkpoint_tests {
                 .map(|message| message.digest.as_str())
         );
         let mut checkpoint = AgentCheckpoint::new("conversation-1");
-        checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+        checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
             vec![Message::user("hello".to_string())],
             Some(pending.cursor_before.clone()),
             Some(pending.clone()),
         )?;
 
         assert!(checkpoint.restore_runtime_payload().is_err());
-        let restored = checkpoint.restore_managed_runtime_payload()?;
+        let restored = checkpoint.restore_managed_runtime_payload()?.clone();
         assert_eq!(
             restored.pending_transcript_projection,
             Some(pending.clone())
@@ -3733,7 +3869,7 @@ mod checkpoint_tests {
             let mut corrupt = pending.clone();
             corrupt.last_attempt_class = attempt_class;
             corrupt.last_error = last_error;
-            checkpoint.messages_json = AgentCheckpoint::serialize_managed_payload(
+            checkpoint.payload = AgentCheckpoint::prepare_managed_payload(
                 vec![Message::user("hello".to_string())],
                 Some(corrupt.cursor_before.clone()),
                 Some(corrupt),
@@ -4060,11 +4196,11 @@ mod checkpoint_tests {
             after
                 .checkpoint
                 .as_ref()
-                .map(|checkpoint| checkpoint.messages_json.as_str()),
+                .map(|checkpoint| &checkpoint.payload),
             before
                 .checkpoint
                 .as_ref()
-                .map(|checkpoint| checkpoint.messages_json.as_str())
+                .map(|checkpoint| &checkpoint.payload)
         );
         assert_eq!(
             runtime.load_scope_authority("expired-managed").await?,
@@ -4189,7 +4325,8 @@ mod checkpoint_tests {
                         "runtime pending checkpoint disappeared".to_string(),
                     )
                 })?
-                .restore_managed_runtime_payload()?;
+                .restore_managed_runtime_payload()?
+                .clone();
             let pending = payload.pending_transcript_projection.ok_or_else(|| {
                 crate::error::ReactError::Other(
                     "runtime pending debt was cleared without acknowledgement".to_string(),
@@ -4214,7 +4351,8 @@ mod checkpoint_tests {
                     "runtime pending checkpoint disappeared".to_string(),
                 )
             })?
-            .restore_managed_runtime_payload()?;
+            .restore_managed_runtime_payload()?
+            .clone();
         let pending = payload.pending_transcript_projection.ok_or_else(|| {
             crate::error::ReactError::Other("runtime pending debt disappeared".to_string())
         })?;

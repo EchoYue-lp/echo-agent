@@ -5,11 +5,12 @@
 //! lives in `echo_state`.
 
 use crate::error::{MemoryError, Result};
+use crate::utils::canonical_json::{canonical_json_bytes, canonical_json_value_bytes};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const TRANSCRIPT_PROJECTION_SCHEMA_VERSION: u16 = 1;
+const TRANSCRIPT_PROJECTION_SCHEMA_VERSION: u16 = 2;
 const TRANSCRIPT_PROJECTION_EPOCH_MAX: u64 = i64::MAX as u64;
 const TRANSCRIPT_PROJECTION_ORDINAL_MAX: u64 = i64::MAX as u64;
 
@@ -132,7 +133,7 @@ pub struct ConversationMeta {
 }
 
 /// Persisted message (independent from LLM Message, with persistence fields)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
     /// Database auto-increment ID (None for new messages)
     pub id: Option<i64>,
@@ -143,13 +144,53 @@ pub struct StoredMessage {
     /// Message content
     pub content: Option<String>,
     /// Attachment metadata (JSON)
+    #[serde(default, serialize_with = "serialize_json_container")]
     pub attachments_json: Option<String>,
     /// Tool call records (JSON)
+    #[serde(default, serialize_with = "serialize_json_container")]
     pub tool_calls_json: Option<String>,
     /// Tool execution result (JSON)
+    #[serde(default, serialize_with = "serialize_json_container")]
     pub tool_result_json: Option<String>,
     /// Creation time
     pub created_at: String,
+}
+
+impl PartialEq for StoredMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.conversation_id == other.conversation_id
+            && self.role == other.role
+            && self.content == other.content
+            && self.created_at == other.created_at
+            && json_field_identity(self.attachments_json.as_deref())
+                == json_field_identity(other.attachments_json.as_deref())
+            && json_field_identity(self.tool_calls_json.as_deref())
+                == json_field_identity(other.tool_calls_json.as_deref())
+            && json_field_identity(self.tool_result_json.as_deref())
+                == json_field_identity(other.tool_result_json.as_deref())
+    }
+}
+impl Eq for StoredMessage {}
+
+fn serialize_json_container<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+    let normalized = value
+        .as_deref()
+        .map(
+            |text| match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(value) => {
+                    String::from_utf8(canonical_json_value_bytes(value).map_err(S::Error::custom)?)
+                        .map_err(S::Error::custom)
+                }
+                Err(_) => Ok(text.to_string()),
+            },
+        )
+        .transpose()?;
+    normalized.serialize(serializer)
 }
 
 /// Atomic transcript projection support advertised without mutating a store.
@@ -282,7 +323,7 @@ impl TranscriptProjectionBatch {
                     "transcript projection ordinal exceeds backend-compatible range",
                 ));
             }
-            let digest = digest_serialized(&message)?;
+            let digest = stored_message_digest(&message)?;
             items.push(TranscriptProjectionItem {
                 ordinal,
                 digest,
@@ -299,7 +340,7 @@ impl TranscriptProjectionBatch {
         )?;
         Ok(Self {
             schema_version: TRANSCRIPT_PROJECTION_SCHEMA_VERSION,
-            operation_id: format!("transcript-projection-v1:{payload_digest}"),
+            operation_id: format!("transcript-projection-v2:{payload_digest}"),
             payload_digest,
             conversation_id,
             conversation_epoch,
@@ -333,7 +374,7 @@ impl TranscriptProjectionBatch {
                 || item.message.created_at.trim().is_empty()
                 || item.ordinal > TRANSCRIPT_PROJECTION_ORDINAL_MAX
                 || !contiguous
-                || digest_serialized(&item.message)? != item.digest
+                || stored_message_digest(&item.message)? != item.digest
             {
                 return Err(projection_error(
                     "transcript projection batch payload is not canonical",
@@ -349,7 +390,7 @@ impl TranscriptProjectionBatch {
             &self.items,
         )?;
         if digest != self.payload_digest
-            || self.operation_id != format!("transcript-projection-v1:{digest}")
+            || self.operation_id != format!("transcript-projection-v2:{digest}")
         {
             return Err(projection_error(
                 "transcript projection operation identity does not match its payload",
@@ -461,11 +502,14 @@ impl ManagedConversationImport {
             expected_epoch,
             expected_revision,
             generation_id: None,
-            messages: &messages,
+            message_digests: messages
+                .iter()
+                .map(stored_message_digest)
+                .collect::<Result<Vec<_>>>()?,
         })?;
         Ok(Self {
             schema_version: TRANSCRIPT_PROJECTION_SCHEMA_VERSION,
-            operation_id: format!("managed-conversation-import-v1:{payload_digest}"),
+            operation_id: format!("managed-conversation-import-v2:{payload_digest}"),
             payload_digest,
             conversation_id,
             expected_epoch,
@@ -493,7 +537,7 @@ impl ManagedConversationImport {
             Self::prepare(conversation_id, expected_epoch, expected_revision, messages)?;
         request.generation_id = Some(generation_id);
         request.payload_digest = request.identity_digest()?;
-        request.operation_id = format!("managed-conversation-import-v1:{}", request.payload_digest);
+        request.operation_id = format!("managed-conversation-import-v2:{}", request.payload_digest);
         Ok(request)
     }
 
@@ -504,13 +548,17 @@ impl ManagedConversationImport {
             expected_epoch: self.expected_epoch,
             expected_revision: self.expected_revision,
             generation_id: self.generation_id.as_deref(),
-            messages: &self.messages,
+            message_digests: self
+                .messages
+                .iter()
+                .map(stored_message_digest)
+                .collect::<Result<Vec<_>>>()?,
         })
     }
 
     /// Exact row digests used by Store ordinal replay after this import.
     pub fn ordinal_digests(&self) -> Result<Vec<String>> {
-        self.messages.iter().map(digest_serialized).collect()
+        self.messages.iter().map(stored_message_digest).collect()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -532,7 +580,7 @@ impl ManagedConversationImport {
         }
         let digest = self.identity_digest()?;
         if digest != self.payload_digest
-            || self.operation_id != format!("managed-conversation-import-v1:{digest}")
+            || self.operation_id != format!("managed-conversation-import-v2:{digest}")
         {
             return Err(projection_error(
                 "managed conversation import identity does not match its payload",
@@ -643,7 +691,7 @@ impl ManagedConversationMetadataUpdate {
         })?;
         Ok(Self {
             schema_version: TRANSCRIPT_PROJECTION_SCHEMA_VERSION,
-            operation_id: format!("managed-conversation-metadata-v1:{payload_digest}"),
+            operation_id: format!("managed-conversation-metadata-v2:{payload_digest}"),
             payload_digest,
             conversation_id,
             expected_epoch,
@@ -673,7 +721,7 @@ impl ManagedConversationMetadataUpdate {
             compressed_before_id: self.compressed_before_id,
         })?;
         if digest != self.payload_digest
-            || self.operation_id != format!("managed-conversation-metadata-v1:{digest}")
+            || self.operation_id != format!("managed-conversation-metadata-v2:{digest}")
         {
             return Err(projection_error(
                 "managed conversation metadata identity does not match its payload",
@@ -727,7 +775,7 @@ impl ManagedConversationDelete {
         })?;
         Ok(Self {
             schema_version: TRANSCRIPT_PROJECTION_SCHEMA_VERSION,
-            operation_id: format!("managed-conversation-delete-v1:{payload_digest}"),
+            operation_id: format!("managed-conversation-delete-v2:{payload_digest}"),
             payload_digest,
             conversation_id,
             expected_epoch,
@@ -749,7 +797,7 @@ impl ManagedConversationDelete {
             expected_epoch: self.expected_epoch,
         })?;
         if digest != self.payload_digest
-            || self.operation_id != format!("managed-conversation-delete-v1:{digest}")
+            || self.operation_id != format!("managed-conversation-delete-v2:{digest}")
         {
             return Err(projection_error(
                 "managed conversation delete identity does not match its payload",
@@ -786,7 +834,7 @@ struct ProjectionPayloadIdentity<'a> {
     conversation_id: &'a str,
     conversation_epoch: u64,
     generation_id: &'a str,
-    items: &'a [TranscriptProjectionItem],
+    item_digests: Vec<(u64, &'a str)>,
 }
 
 #[derive(Serialize)]
@@ -797,7 +845,7 @@ struct ManagedImportIdentity<'a> {
     expected_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation_id: Option<&'a str>,
-    messages: &'a [StoredMessage],
+    message_digests: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -877,12 +925,56 @@ fn projection_payload_digest(
         conversation_id,
         conversation_epoch,
         generation_id,
-        items,
+        item_digests: items
+            .iter()
+            .map(|item| (item.ordinal, item.digest.as_str()))
+            .collect(),
+    })
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(tag = "format", content = "value", rename_all = "snake_case")]
+enum JsonFieldIdentity<'a> {
+    Json(serde_json::Value),
+    Opaque(&'a str),
+}
+
+fn json_field_identity(value: Option<&str>) -> Option<JsonFieldIdentity<'_>> {
+    value.map(|value| match serde_json::from_str(value) {
+        Ok(parsed) => JsonFieldIdentity::Json(parsed),
+        Err(_) => JsonFieldIdentity::Opaque(value),
+    })
+}
+
+#[derive(Serialize)]
+struct StoredMessageIdentity<'a> {
+    id: Option<i64>,
+    conversation_id: &'a str,
+    role: &'a str,
+    content: Option<&'a str>,
+    attachments: Option<JsonFieldIdentity<'a>>,
+    tool_calls: Option<JsonFieldIdentity<'a>>,
+    tool_result: Option<JsonFieldIdentity<'a>>,
+    created_at: &'a str,
+}
+
+/// Current-format identity of a complete prepared message. JSON container
+/// spelling is normalized; opaque strings, value types and integers remain exact.
+pub fn stored_message_digest(message: &StoredMessage) -> Result<String> {
+    digest_serialized(&StoredMessageIdentity {
+        id: message.id,
+        conversation_id: &message.conversation_id,
+        role: &message.role,
+        content: message.content.as_deref(),
+        attachments: json_field_identity(message.attachments_json.as_deref()),
+        tool_calls: json_field_identity(message.tool_calls_json.as_deref()),
+        tool_result: json_field_identity(message.tool_result_json.as_deref()),
+        created_at: &message.created_at,
     })
 }
 
 fn digest_serialized(value: &impl Serialize) -> Result<String> {
-    let encoded = serde_json::to_vec(value).map_err(|error| {
+    let encoded = canonical_json_bytes(value).map_err(|error| {
         projection_error(format!(
             "failed to serialize transcript projection identity: {error}"
         ))
@@ -903,12 +995,585 @@ pub struct ConversationFilter {
     pub offset: Option<usize>,
 }
 
+/// One bounded transcript window, in chronological order.
+#[derive(Debug, Clone)]
+pub struct StoredMessagePage {
+    pub messages: Vec<StoredMessage>,
+    pub next_before_id: Option<i64>,
+}
+
+/// Bounded current-format history read. `snapshot=None` starts a new frozen view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryPageRequest {
+    pub conversation_id: String,
+    pub snapshot: Option<String>,
+    pub before: Option<String>,
+    pub limit: usize,
+    pub byte_budget: usize,
+}
+
+/// Validated immutable read boundary; caller generations are bound by the app.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistorySnapshot {
+    pub snapshot_id: String,
+    pub database_id: String,
+    pub conversation_id: String,
+    pub conversation_epoch: Option<u64>,
+    pub transcript_generation: String,
+    /// Identity of the frozen canonical tail row; it is not a maximum numeric ID.
+    pub frozen_head: Option<String>,
+    /// Number of rows in the frozen canonical prefix, as an exact decimal string.
+    /// Validation retains this boundary after newer tail messages are appended.
+    pub frozen_message_count: String,
+}
+
+/// Scoped immutable content. Physical text sizes are known on the page;
+/// virtual metadata exports acquire their exact size on explicit first read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryContentRef {
+    pub reference: String,
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+/// Native view presence remains known without loading its large block arrays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMessageInfo {
+    /// Display authorization recorded with the original product turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_answer: Option<StoreHistoryConfirmedAnswer>,
+    /// A verified index of metadata beyond the canonical typed projection.
+    pub metadata_extensions: Option<StoreHistoryMetadataRoot>,
+    pub execution_coordinates: StoreHistoryField<StoreHistoryExecutionCoordinates>,
+    pub provider_response_coordinates: StoreHistoryField<StoreHistoryProviderResponseCoordinates>,
+    pub canonical_ordinal: u64,
+    pub native: bool,
+    pub native_manifest: Option<StoreHistoryNativeManifest>,
+    pub metadata_complete: bool,
+    pub raw_blocks: Option<u64>,
+    pub approved_blocks: Option<u64>,
+    pub execution_status: StoreHistoryField<crate::agent::ExecutionStatus>,
+    pub provider_response: StoreHistoryField<crate::llm::types::ProviderResponseMetadata>,
+    /// Original typed native Message tool calls. `native == false` has no such view.
+    pub tool_calls: Option<StoreHistoryToolCallManifest>,
+}
+
+/// Coordinates of the original settled execution whose text was confirmed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryConfirmedAnswer {
+    pub root_turn_id: String,
+    pub turn_id: String,
+    pub execution_id: String,
+    pub request_id: Option<String>,
+    pub sequence: String,
+}
+
+/// A bounded immutable native source manifest; candidate content is never
+/// approval by itself. The app still validates its publication/source witness.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryNativeManifest {
+    pub version_id: String,
+    pub message_digest: String,
+    pub candidate_content: Option<StoreHistoryContentRef>,
+    pub raw: Option<StoreHistoryNativeView>,
+    pub approved: Option<StoreHistoryNativeView>,
+}
+
+/// Ordered native data remains behind a reference; source spans are summaries,
+/// not fabricated replacement delta events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryNativeView {
+    pub reference: String,
+    pub block_count: u64,
+    pub sources: Vec<StoreHistoryNativeSource>,
+    pub sources_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryNativeSource {
+    pub provider_coordinates: StoreHistoryField<StoreHistoryProviderSourceCoordinates>,
+    pub source_id: String,
+    pub provider_source: StoreHistoryField<crate::llm::types::ProviderOutputSource>,
+    pub request_id: String,
+    pub block_id: String,
+    pub phase: crate::agent::AssistantPhase,
+    pub provider: Option<String>,
+    pub first_sequence: String,
+    pub last_sequence: String,
+    pub has_complete: bool,
+}
+
+/// Exact canonical block lookup identity. It is never publication approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalBlockPublicationDigest {
+    pub encoding: String,
+    pub algorithm: String,
+    pub hex: String,
+}
+
+/// Original execution coordinates only; no execution or presentation approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreHistoryExecutionCoordinates {
+    pub execution_id: String,
+    pub request_id: Option<String>,
+    pub sequence: String,
+    pub phase: crate::agent::AgentPhase,
+    pub status: crate::agent::ExecutionStatusKind,
+}
+impl From<&crate::agent::ExecutionStatus> for StoreHistoryExecutionCoordinates {
+    fn from(value: &crate::agent::ExecutionStatus) -> Self {
+        Self {
+            execution_id: value.execution_id.clone(),
+            request_id: value.request_id.clone(),
+            sequence: value.sequence.to_string(),
+            phase: value.phase,
+            status: value.status.clone(),
+        }
+    }
+}
+
+/// Small original provider response identity; the full payload remains referenced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreHistoryProviderResponseCoordinates {
+    pub protocol: crate::llm::LlmApiProtocol,
+    pub provider: String,
+    pub request_id: Option<String>,
+}
+impl From<&crate::llm::types::ProviderResponseMetadata>
+    for StoreHistoryProviderResponseCoordinates
+{
+    fn from(value: &crate::llm::types::ProviderResponseMetadata) -> Self {
+        Self {
+            protocol: value.protocol,
+            provider: value.provider.clone(),
+            request_id: value.request_id.clone(),
+        }
+    }
+}
+
+/// Original protocol/request coordinates, independent of a large native item id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreHistoryProviderSourceCoordinates {
+    pub protocol: crate::llm::LlmApiProtocol,
+    pub request_id: String,
+}
+impl From<&crate::llm::types::ProviderOutputSource> for StoreHistoryProviderSourceCoordinates {
+    fn from(value: &crate::llm::types::ProviderOutputSource) -> Self {
+        Self {
+            protocol: value.protocol,
+            request_id: value.request_id.clone(),
+        }
+    }
+}
+
+/// Presence is independent of whether a large value was read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StoreHistoryField<T> {
+    Absent,
+    Loaded {
+        value: T,
+        reference: StoreHistoryContentRef,
+    },
+    Deferred {
+        reference: StoreHistoryContentRef,
+    },
+}
+
+/// A view reference returned by a validated history page; `after` is exclusive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryPartPageRequest {
+    pub conversation_id: String,
+    pub snapshot: String,
+    pub view_reference: String,
+    pub after: Option<String>,
+    pub limit: usize,
+    pub byte_budget: usize,
+}
+
+/// One original native block header, with large values behind scoped refs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryPartHeader {
+    pub provider_coordinates: StoreHistoryField<StoreHistoryProviderSourceCoordinates>,
+    pub position: String,
+    pub source_id: String,
+    pub request_id: String,
+    pub block_id: String,
+    pub provider: Option<String>,
+    pub provider_source: StoreHistoryField<crate::llm::types::ProviderOutputSource>,
+    pub phase: crate::agent::AssistantPhase,
+    pub sequence: String,
+    pub complete: bool,
+    pub reasoning_present: bool,
+    pub publication_digest: CanonicalBlockPublicationDigest,
+    pub delta: StoreHistoryContentRef,
+    pub reasoning: Option<StoreHistoryContentRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryPartPage {
+    pub snapshot: StoreHistorySnapshot,
+    pub message_id: String,
+    pub version_id: String,
+    pub message_digest: String,
+    pub view_kind: String,
+    pub view_reference: String,
+    pub block_count: String,
+    pub items: Vec<StoreHistoryPartHeader>,
+    pub has_more: bool,
+    pub next_after: Option<String>,
+}
+
+/// Presence/count of an original typed Message's ordered tool-call view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryToolCallManifest {
+    pub count: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryToolCallPageRequest {
+    pub conversation_id: String,
+    pub snapshot: String,
+    pub reference: String,
+    pub after: Option<String>,
+    pub limit: usize,
+    pub byte_budget: usize,
+}
+
+/// Generic original call coordinates; argument bodies are not loaded here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryToolCallHeader {
+    /// Exact original argument string, loaded only within the page budget.
+    pub arguments: StoreHistoryField<String>,
+    /// Canonical logical JSON proof; invalid original JSON has no such proof.
+    pub arguments_canonical_sha256: Option<String>,
+    pub provider_coordinates: StoreHistoryField<StoreHistoryProviderSourceCoordinates>,
+    pub position: String,
+    pub call_id: String,
+    pub call_type: String,
+    pub function_name: String,
+    pub provider_source: StoreHistoryField<crate::llm::types::ProviderOutputSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryToolCallPage {
+    pub snapshot: StoreHistorySnapshot,
+    pub message_id: String,
+    pub version_id: String,
+    pub message_digest: String,
+    pub reference: String,
+    pub count: String,
+    pub items: Vec<StoreHistoryToolCallHeader>,
+    pub has_more: bool,
+    pub next_after: Option<String>,
+}
+
+/// Root of the metadata differences outside the canonical typed projection.
+/// It does not imply publication, import validation or execution readiness.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataRoot {
+    pub reference: String,
+    pub child_count: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreHistoryMetadataKind {
+    Object,
+    Array,
+    Json,
+    Text,
+    Native,
+    Projection,
+}
+
+/// A scalar or container in the original metadata extension tree.
+/// Logical references remain explicit; they are never fabricated loaded values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataNode {
+    pub reference: String,
+    pub path: String,
+    pub position: String,
+    pub name: Option<String>,
+    pub kind: StoreHistoryMetadataKind,
+    pub child_count: Option<String>,
+    pub value: Option<StoreHistoryField<serde_json::Value>>,
+    pub logical_pointer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataSelector {
+    pub message_id: String,
+    pub path: String,
+}
+
+/// Point reads within one validated frozen conversation; at most 100 selectors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataNodesRequest {
+    pub conversation_id: String,
+    pub snapshot: String,
+    pub selectors: Vec<StoreHistoryMetadataSelector>,
+    pub byte_budget: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataLookup {
+    pub message_id: String,
+    pub version_id: String,
+    pub envelope_id: String,
+    pub path: String,
+    /// None is proven missing only in this verified extension index.
+    /// Unsupported, unprepared or corrupt indexes return an error instead.
+    pub node: Option<StoreHistoryMetadataNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataNodes {
+    pub snapshot: StoreHistorySnapshot,
+    pub items: Vec<StoreHistoryMetadataLookup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataPageRequest {
+    pub conversation_id: String,
+    pub snapshot: String,
+    pub reference: String,
+    pub after: Option<String>,
+    pub limit: usize,
+    pub byte_budget: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryMetadataPage {
+    pub snapshot: StoreHistorySnapshot,
+    pub message_id: String,
+    pub version_id: String,
+    pub reference: String,
+    pub node: StoreHistoryMetadataNode,
+    pub items: Vec<StoreHistoryMetadataNode>,
+    pub has_more: bool,
+    pub next_after: Option<String>,
+}
+
+/// Page fields are a read view, never a model recovery payload. An omitted
+/// field named in `deferred_fields` means not loaded, rather than original None.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryPage {
+    pub snapshot: StoreHistorySnapshot,
+    pub messages: Vec<StoredMessage>,
+    pub content_refs: std::collections::BTreeMap<String, StoreHistoryContentRef>,
+    pub deferred_fields: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, StoreHistoryContentRef>,
+    >,
+    pub message_info: std::collections::BTreeMap<String, StoreHistoryMessageInfo>,
+    pub has_more: bool,
+    pub next_before_id: Option<String>,
+}
+
+/// Explicit bounded text/JSON content read within the same frozen source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryContentRequest {
+    pub conversation_id: String,
+    pub snapshot: String,
+    pub reference: String,
+    pub cursor: Option<String>,
+    pub limit: usize,
+}
+
+/// UTF-8-safe progress. A nonterminal chunk always advances its cursor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreHistoryContentChunk {
+    pub reference: String,
+    pub content: String,
+    pub bytes: u64,
+    pub complete: bool,
+    pub next_cursor: Option<String>,
+}
+
 // ── Trait ─────────────────────────────────────────────────────────────────────
 
 /// Conversation persistence store trait
 ///
 /// Provides CRUD operations for conversations and messages, supporting different storage backends.
 pub trait ConversationStore: Send + Sync {
+    /// Opt in to receiving semantic blocks instead of transport fragments.
+    /// The Agent applies this before publishing approved events and saving the
+    /// model window. Live previews and standalone stores keep their contracts.
+    fn merge_assistant_deltas(&self) -> bool {
+        false
+    }
+
+    /// Optional concrete adapter participation in a shared-owner transaction.
+    /// Equal paths or persisted IDs alone do not prove transaction ownership.
+    fn transaction_participant(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
+    /// Indexed, byte-bounded history capability; no full-history fallback.
+    fn get_history_page<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryPageRequest,
+    ) -> BoxFuture<'a, Result<StoreHistoryPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded frozen history is not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Bounded dialogue selection from the same frozen history.
+    fn get_dialogue_history_page<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryPageRequest,
+        _include_internal: bool,
+    ) -> BoxFuture<'a, Result<StoreHistoryPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded dialogue history is not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Select an exact message under the requested history boundary.
+    fn get_history_message<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryPageRequest,
+        _message_id: i64,
+    ) -> BoxFuture<'a, Result<StoreHistoryPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded exact message history is not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Keyset native headers from the same immutable view, without body hydration.
+    fn get_history_part_page<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryPartPageRequest,
+    ) -> BoxFuture<'a, Result<StoreHistoryPartPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded native part headers are not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Read original typed native tool-call coordinates without argument bodies.
+    fn get_history_tool_call_page<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryToolCallPageRequest,
+    ) -> BoxFuture<'a, Result<StoreHistoryToolCallPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded native tool-call headers are not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Read metadata differences by exact original JSON Pointer, without hydrating a Message.
+    fn get_history_metadata_nodes<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryMetadataNodesRequest,
+    ) -> BoxFuture<'a, Result<StoreHistoryMetadataNodes>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded metadata path lookup is not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Enumerate original direct children using a scoped opaque node reference.
+    fn get_history_metadata_page<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryMetadataPageRequest,
+    ) -> BoxFuture<'a, Result<StoreHistoryMetadataPage>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "bounded metadata children are not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Read a scoped content reference. Retrying the same valid cursor is safe;
+    /// each nonterminal response must produce a strictly later cursor.
+    fn read_history_content<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _request: StoreHistoryContentRequest,
+    ) -> BoxFuture<'a, Result<StoreHistoryContentChunk>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "history content references are not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Revalidate before/after an explicit history operation such as a fork.
+    fn validate_history_snapshot<'a>(
+        &'a self,
+        _context: PersistenceCallContext,
+        _conversation_id: &'a str,
+        _snapshot: &'a str,
+    ) -> BoxFuture<'a, Result<StoreHistorySnapshot>> {
+        Box::pin(async {
+            Err(MemoryError::Unsupported(
+                "history snapshots are not supported by this store".into(),
+            )
+            .into())
+        })
+    }
+
+    /// Older pages use an exclusive backend message id. SQLite overrides this
+    /// compatibility fallback with an indexed LIMIT query.
+    fn get_message_page<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<StoredMessagePage>> {
+        Box::pin(async move {
+            if !(1..=100).contains(&limit) {
+                return Err(projection_error(
+                    "message page limit must be between 1 and 100",
+                ));
+            }
+            let mut messages = self.get_messages(conversation_id).await?;
+            messages.retain(|message| {
+                before_id.is_none_or(|before| message.id.is_some_and(|id| id < before))
+            });
+            let has_more = messages.len() > limit;
+            if has_more {
+                messages.drain(..messages.len().saturating_sub(limit));
+            }
+            let next_before_id = if has_more {
+                messages.first().and_then(|message| message.id)
+            } else {
+                None
+            };
+            Ok(StoredMessagePage {
+                messages,
+                next_before_id,
+            })
+        })
+    }
     /// Report atomic transcript projection support without performing I/O.
     fn projection_capability(&self) -> ConversationProjectionCapability {
         ConversationProjectionCapability::Unsupported
@@ -936,6 +1601,23 @@ pub trait ConversationStore: Send + Sync {
         &'a self,
         filter: ConversationFilter,
     ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>>;
+
+    /// List navigation metadata. Message counts are unspecified on this path.
+    fn list_conversation_summaries(
+        &self,
+        filter: ConversationFilter,
+    ) -> BoxFuture<'_, Result<Vec<ConversationMeta>>> {
+        self.list_conversations(filter)
+    }
+
+    /// Search navigation metadata. Message counts are unspecified on this path.
+    fn search_conversation_summaries<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMeta>>> {
+        self.search_conversations(query, limit)
+    }
 
     /// Update conversation (title / summary / compression boundary)
     fn update_conversation<'a>(
@@ -1238,6 +1920,76 @@ mod transcript_projection_contract_tests {
             tool_result_json: None,
             created_at: created_at.to_string(),
         }
+    }
+
+    #[test]
+    fn new_format_identity_uses_logical_json_values() -> Result<()> {
+        let mut left = message("conversation", "2026-11-13T00:00:00Z");
+        left.attachments_json = Some(
+            r#"{"text":"A🙂","flag":false,"large":18446744073709551615,"nested":{"a":1,"b":2}}"#
+                .into(),
+        );
+        let mut right = left.clone();
+        right.attachments_json = Some(r#"{ "nested": {"b":2, "a":1}, "large":18446744073709551615, "flag":false, "text":"\u0041\ud83d\ude42" }"#.into());
+        assert_eq!(&left, &right);
+        assert_eq!(canonical_json_bytes(&left)?, canonical_json_bytes(&right)?);
+        let first =
+            TranscriptProjectionBatch::prepare("conversation", 1, "generation", 0, vec![left])?;
+        let second =
+            TranscriptProjectionBatch::prepare("conversation", 1, "generation", 0, vec![right])?;
+        assert_eq!(first.operation_id, second.operation_id);
+        assert_eq!(first.payload_digest, second.payload_digest);
+        first.validate()?;
+        second.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn new_format_identity_preserves_opaque_values_and_exact_integers() -> Result<()> {
+        let mut original = message("conversation", "2026-11-13T00:00:00Z");
+        original.attachments_json = Some(
+            r#"{"large":18446744073709551615,"opaque":"{\"b\":1,\"a\":2}","flag":false}"#.into(),
+        );
+        let first = TranscriptProjectionBatch::prepare(
+            "conversation",
+            1,
+            "generation",
+            0,
+            vec![original.clone()],
+        )?;
+        for value in [
+            r#"{"large":18446744073709551614,"opaque":"{\"b\":1,\"a\":2}","flag":false}"#,
+            r#"{"large":18446744073709551615,"opaque":"{\"a\":2,\"b\":1}","flag":false}"#,
+            r#"{"large":18446744073709551615,"opaque":"{\"b\":1,\"a\":2}","flag":null}"#,
+        ] {
+            let mut changed = original.clone();
+            changed.attachments_json = Some(value.into());
+            let changed = TranscriptProjectionBatch::prepare(
+                "conversation",
+                1,
+                "generation",
+                0,
+                vec![changed],
+            )?;
+            assert_ne!(first.operation_id, changed.operation_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_format_rejects_the_old_identity_version() -> Result<()> {
+        let mut batch = TranscriptProjectionBatch::prepare(
+            "conversation",
+            1,
+            "generation",
+            0,
+            vec![message("conversation", "2026-11-13T00:00:00Z")],
+        )?;
+        assert_eq!(batch.schema_version, 2);
+        assert!(batch.operation_id.starts_with("transcript-projection-v2:"));
+        batch.schema_version = 1;
+        assert!(batch.validate().is_err());
+        Ok(())
     }
 
     #[test]

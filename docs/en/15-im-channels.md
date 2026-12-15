@@ -2,6 +2,10 @@
 
 echo-agent connects Agents to QQ Bot, Feishu and other IM platforms through a pluggable architecture. A native personal Weixin adapter is present in the current source candidate; compilation, native integration and live platform acceptance remain pending, with limitations below.
 
+The channel service owns the complete output stream for admitted messages. QQ and Feishu resume reading after the original inner handler finishes setup, while that service continues sending output and waiting for human replies. `handle_stream_with_admission` forwards the original setup result without adding input or task state. A transport disconnect does not drop an admitted stream.
+
+`OutboundSendObserver` separates queue admission, network admission, and the original send result. A proven failure before HTTP is `NotSent`; an attempted request without a confirmed result is `Unknown`. Applications own recovery policy. The original QQ/Feishu sender observes receipts even after its caller leaves. Stop closes admission, settles unsent requests, and joins active HTTP without aborting it. Only unsent results produced by the service-close branch count as normal shutdown; storage and token failures remain errors.
+
 ## Architecture Overview
 
 ```

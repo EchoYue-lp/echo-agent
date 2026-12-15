@@ -18,7 +18,7 @@ Domain tools for the [echo-agent](https://crates.io/crates/echo_agent) framework
 | `media` | ImageFetch, WebFetchEnhanced, PDF, Word, Excel | lopdf, calamine, docx-rs |
 | `chart` | ChartTool (vega-lite) | — |
 | `data` | DataTool (polars-based analysis) | polars |
-| `database` | DatabaseTool (sqlx-based queries) | sqlx |
+| `database` | `sql_query`、`list_tables`、`describe_table`、`sql_execute`、`database_sandbox` | 参数化读写与任务自有测试库；SQLite: rusqlite，MySQL/PostgreSQL: SQLx 具体驱动 |
 | `git` | GitStatus, GitDiff, GitLog, GitBlame, GitBranch, GitCommit | — |
 | `rag` | RAG retrieval tool | uuid |
 | `research` | Paper search, PDF/BibTeX tools, OpenAlex/Crossref/Europe PMC/Zotero clients | reqwest, quick-xml |

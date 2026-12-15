@@ -8,10 +8,11 @@ ignore = [
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
 
-    # SQLx 0.8 uses rsa for MySQL authentication encryption with a server
-    # public key. RUSTSEC-2023-0071 concerns private-key timing; this dependency
-    # path never loads a private key and no patched rsa release exists.
-    "RUSTSEC-2023-0071",
+    # 2026-12-15. Only these three maintenance notices on the reviewed Cargo.lock.
+    # Keep the exact lock and source checks in scripts/check-cargo-deny-baseline.py.
+    "RUSTSEC-2026-0543", # chrono 0.4.45
+    "RUSTSEC-2026-0555", # chrono-tz 0.10.4
+    "RUSTSEC-2026-0542", # humantime 2.4.0
 
     # Polars 0.53 uses bincode internally and has no compatible maintained
     # replacement release. This advisory reports maintenance status rather

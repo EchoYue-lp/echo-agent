@@ -362,7 +362,7 @@ pub struct PreparedContextTransform {
 /// ```
 pub struct ContextManager {
     messages: Vec<Message>,
-    compressor: Option<Box<dyn ContextCompressor>>,
+    compressor: Option<Arc<dyn ContextCompressor>>,
     token_limit: usize,
     tokenizer: Arc<dyn Tokenizer>,
     /// Content markers that identify protected messages (survive compaction).
@@ -420,6 +420,29 @@ struct InputBudgetEstimate {
 }
 
 impl ContextManager {
+    /// 保留原压缩/预算/规范上下文策略，新建不含父历史和临时投影的窗口。
+    pub fn fork_empty_window(&self) -> Self {
+        let mut window = Self {
+            messages: Vec::new(),
+            compressor: self.compressor.clone(),
+            token_limit: self.token_limit,
+            tokenizer: Arc::clone(&self.tokenizer),
+            protected_markers: self.protected_markers.clone(),
+            replaceable_protected_markers: self.replaceable_protected_markers.clone(),
+            projection_scopes: HashMap::new(),
+            projection_versions: HashMap::new(),
+            max_messages: self.max_messages,
+            budget: self.budget.clone(),
+            metrics: CompressionMetrics::new(),
+            defer_context_observers: self.defer_context_observers,
+            visibility_horizon: self.visibility_horizon.clone(),
+            memory_promoter: self.memory_promoter.clone(),
+            canonical_context: self.canonical_context.clone(),
+        };
+        window.reinject_canonical_context();
+        window
+    }
+
     pub fn builder(token_limit: usize) -> ContextManagerBuilder {
         ContextManagerBuilder {
             token_limit,
@@ -1092,7 +1115,7 @@ impl ContextManager {
 
     /// Dynamically replace the compressor without affecting the existing message buffer
     pub fn set_compressor(&mut self, compressor: impl ContextCompressor + 'static) {
-        self.compressor = Some(Box::new(compressor));
+        self.compressor = Some(Arc::new(compressor));
     }
 
     /// Set or replace the visibility horizon compressor.
@@ -2166,7 +2189,7 @@ fn sanitize_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, Vec<ToolPa
 /// Builder for `ContextManager`
 pub struct ContextManagerBuilder {
     token_limit: usize,
-    compressor: Option<Box<dyn ContextCompressor>>,
+    compressor: Option<Arc<dyn ContextCompressor>>,
     initial_messages: Vec<Message>,
     tokenizer: Option<Arc<dyn Tokenizer>>,
     max_messages: Option<usize>,
@@ -2180,7 +2203,7 @@ impl ContextManagerBuilder {
     /// Set the compression strategy (optional). Supports any type implementing `ContextCompressor`,
     /// including `SlidingWindowCompressor` and `SummaryCompressor` (stage4 P4.3 default).
     pub fn compressor(mut self, c: impl ContextCompressor + 'static) -> Self {
-        self.compressor = Some(Box::new(c));
+        self.compressor = Some(Arc::new(c));
         self
     }
 

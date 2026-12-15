@@ -1,7 +1,7 @@
 //! QQ Bot ChannelPlugin implementation
 
 use super::super::super::types::*;
-use super::super::{DeliveryRequest, DeliverySender};
+use super::super::{DeliveryReceipt, DeliveryRequest, DeliverySender};
 use super::api::*;
 use async_trait::async_trait;
 use echo_core::agent::CancellationToken;
@@ -58,6 +58,7 @@ pub struct QqChannel {
     gateway_cancel: CancellationToken,
     transport: TransportStatus,
     shutdown_failed: bool,
+    dispatch: Arc<super::super::ChannelDispatchOwner>,
 }
 
 impl QqChannel {
@@ -78,6 +79,7 @@ impl QqChannel {
             gateway_cancel: CancellationToken::new(),
             transport: TransportStatus::new(ChannelTransportPhase::Stopped),
             shutdown_failed: false,
+            dispatch: Arc::new(super::super::ChannelDispatchOwner::new()),
         })
     }
 }
@@ -108,6 +110,7 @@ impl ChannelPlugin for QqChannel {
             ))));
         }
         self.gateway_cancel = CancellationToken::new();
+        self.dispatch = Arc::new(super::super::ChannelDispatchOwner::new());
         self.transport = TransportStatus::new(ChannelTransportPhase::Connecting);
         info!("Starting QQ Bot channel...");
 
@@ -126,6 +129,8 @@ impl ChannelPlugin for QqChannel {
         let send_tx_clone = send_tx.clone();
         self.send_tx = Some(send_tx);
         let wrapper = Arc::new(QqMessageHandler {
+            dispatch: self.dispatch.clone(),
+            cancellation: self.gateway_cancel.clone(),
             inner: handler,
             send_tx: send_tx_clone,
         });
@@ -133,28 +138,51 @@ impl ChannelPlugin for QqChannel {
         // 4. Start message sending task
         let http_for_send = self.http.clone();
         let token_manager_clone2 = token_manager.clone();
+        let send_cancel = self.gateway_cancel.clone();
         let send_handle = tokio::spawn(async move {
-            while let Some(request) = send_rx.recv().await {
-                let DeliveryRequest {
-                    message,
-                    receipt,
-                    delivery_permit,
-                } = request;
+            loop {
+                let request = tokio::select! {
+                    biased;
+                    _ = send_cancel.cancelled() => { send_rx.close(); None },
+                    request = send_rx.recv() => request,
+                };
+                let Some(request) = request else {
+                    break;
+                };
+                let message = &request.message;
                 let result = async {
-                    let token = token_manager_clone.get_token().await?;
-                    send_qq_message(
-                        &http_for_send,
-                        &token,
-                        &message.to,
-                        &message.chat_type,
-                        &message.text,
-                        message.reply_to.as_deref(),
+                    let token = match token_manager_clone.get_token().await {
+                        Ok(token) => token,
+                        Err(error) => return DeliveryReceipt::not_sent(Err(error)),
+                    };
+                    if send_cancel.is_cancelled() {
+                        return DeliveryReceipt::stopped();
+                    }
+                    if let Some(observer) = message.send_observer.as_ref() {
+                        match observer.before_network().await {
+                            Ok(true) => {}
+                            Ok(false) => return DeliveryReceipt::not_sent(Ok(())),
+                            Err(error) => return DeliveryReceipt::not_sent(Err(error)),
+                        }
+                    }
+
+                    DeliveryReceipt::attempted(
+                        send_qq_message(
+                            &http_for_send,
+                            &token,
+                            &message.to,
+                            &message.chat_type,
+                            &message.text,
+                            message.reply_to.as_deref(),
+                        )
+                        .await,
                     )
-                    .await
                 }
                 .await;
-                drop(delivery_permit);
-                let _ = receipt.send(result);
+                super::super::finish_delivery(request, result).await;
+            }
+            while let Some(request) = send_rx.recv().await {
+                super::super::finish_delivery(request, DeliveryReceipt::stopped()).await;
             }
         });
         self.send_handle = Some(send_handle);
@@ -307,6 +335,7 @@ impl ChannelPlugin for QqChannel {
     async fn stop(&mut self) -> Result<()> {
         info!("Stopping QQ Bot channel...");
 
+        self.dispatch.close_admission().await;
         self.gateway_cancel.cancel();
         // Keep the original handles in the adapter across a cancelled stop
         // waiter. Its heartbeat is driven in the same original gateway task.
@@ -314,12 +343,10 @@ impl ChannelPlugin for QqChannel {
             self.shutdown_failed |= handle.await.is_err();
             self.gateway_handle = None;
         }
+        self.shutdown_failed |= self.dispatch.join().await.is_err();
         self.send_tx = None;
         if let Some(handle) = self.send_handle.as_mut() {
-            handle.abort();
-            if let Err(error) = handle.await {
-                self.shutdown_failed |= !error.is_cancelled();
-            }
+            self.shutdown_failed |= handle.await.is_err();
             self.send_handle = None;
         }
         self.token_manager = None;
@@ -340,22 +367,13 @@ impl ChannelPlugin for QqChannel {
     }
 
     async fn send(&self, msg: OutboundMessage) -> Result<()> {
-        let _delivery_permit = msg.begin_delivery()?;
-        let token_manager = self.token_manager.as_ref().ok_or_else(|| {
+        let permit = msg.begin_delivery()?;
+        let send_tx = self.send_tx.as_ref().ok_or_else(|| {
             ReactError::Channel(Box::new(ChannelError::SendError(
-                "QQ Bot channel not started".to_string(),
+                "QQ Bot channel not started".into(),
             )))
         })?;
-        let token = token_manager.get_token().await?;
-        send_qq_message(
-            &self.http,
-            &token,
-            &msg.to,
-            &msg.chat_type,
-            &msg.text,
-            msg.reply_to.as_deref(),
-        )
-        .await
+        super::super::deliver_admitted(send_tx, msg, permit).await
     }
 
     fn transport_status(&self) -> Option<tokio::sync::watch::Receiver<ChannelTransportSnapshot>> {
@@ -381,6 +399,8 @@ impl ChannelPlugin for QqChannel {
 
 /// Wrapper: calls inner handler then automatically sends reply via send_tx
 struct QqMessageHandler {
+    dispatch: Arc<super::super::ChannelDispatchOwner>,
+    cancellation: CancellationToken,
     inner: Arc<dyn MessageHandler>,
     send_tx: DeliverySender,
 }
@@ -390,7 +410,14 @@ impl MessageHandler for QqMessageHandler {
     async fn handle(&self, msg: InboundMessage) -> Result<OutboundMessage> {
         // 消费 inner 的流式分段,逐 chunk 经 send_tx 投递(真流式);返回空 text 占位
         // (gateway 会再调 reply,reply 对空 text no-op 防双发,见 super::reply_with_empty_guard)。
-        super::super::dispatch_stream_to_send_tx(&self.inner, &self.send_tx, msg).await
+        self.dispatch
+            .dispatch(
+                self.inner.clone(),
+                self.send_tx.clone(),
+                msg,
+                self.cancellation.child_token(),
+            )
+            .await
     }
 
     async fn reply(&self, msg: OutboundMessage) -> Result<()> {
@@ -434,6 +461,11 @@ mod config_tests {
         channel.gateway_handle = Some(tokio::spawn(async move {
             task_release.notified().await;
         }));
+        let sender_release = Arc::new(tokio::sync::Notify::new());
+        let sending = sender_release.clone();
+        channel.send_handle = Some(tokio::spawn(async move {
+            sending.notified().await;
+        }));
         let cancellation = channel.gateway_cancel.clone();
         let channel = Arc::new(tokio::sync::Mutex::new(channel));
         let stopping = channel.clone();
@@ -443,7 +475,16 @@ mod config_tests {
         let stopped_waiter = stop.await;
         assert!(stopped_waiter.is_err());
         assert!(channel.lock().await.gateway_handle.is_some());
+        assert!(
+            channel
+                .lock()
+                .await
+                .send_handle
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        );
         release.notify_one();
+        sender_release.notify_one();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             channel.lock().await.stop(),

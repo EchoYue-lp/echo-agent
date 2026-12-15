@@ -38,10 +38,11 @@ pub use echo_core::agent::{
     AGENT_EVENT_SCHEMA_VERSION, Agent, AgentCallback, AgentEvent, AgentInputLifecycle,
     AgentInvocationContext, AgentOutputProjection, AgentPhase, AgentSteerError, AgentSteerPhase,
     AgentSteerReceipt, AgentSteerState, AgentSteerTurnOutcome, AssistantMessageBlock,
-    AssistantPhase, AssistantTextDelta, BudgetDecision, CancellationToken, EventEnvelope, EventId,
-    EventIdentity, ExecutionStatus, ExecutionStatusKind, ExecutionUsage, InterventionCallback,
-    InterventionResult, ModelCallObservation, ModelCallOutcome, StepType, StreamId, ToolInvocation,
-    ToolInvocationRewrite, ToolVisibilityPolicy, envelope_event_stream,
+    AssistantPhase, AssistantPreviewEvent, AssistantPreviewRequest, AssistantPreviewResetReason,
+    AssistantPreviewSink, AssistantTextDelta, BudgetDecision, CancellationToken, EventEnvelope,
+    EventId, EventIdentity, ExecutionStatus, ExecutionStatusKind, ExecutionUsage,
+    InterventionCallback, InterventionResult, ModelCallObservation, ModelCallOutcome, StepType,
+    StreamId, ToolInvocation, ToolInvocationRewrite, ToolVisibilityPolicy, envelope_event_stream,
     envelope_event_stream_after, validate_envelope_trajectory, validate_event_trajectory,
 };
 
@@ -57,6 +58,7 @@ pub mod config;
 pub mod critic;
 pub mod default_factory;
 pub mod handle;
+mod host_scope;
 pub mod react;
 pub mod snapshot;
 mod steer;

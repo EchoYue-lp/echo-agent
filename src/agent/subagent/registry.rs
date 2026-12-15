@@ -35,6 +35,7 @@ pub struct SubagentRegistration {
     factory: Option<Arc<dyn AgentFactory>>,
     revision: u64,
     owner: Weak<RwLock<RegistryState>>,
+    session: Option<Arc<SubagentSession>>,
 }
 
 impl SubagentRegistration {
@@ -46,6 +47,18 @@ impl SubagentRegistration {
     /// Diagnostic revision within this registry, not a durable content identity.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(super) fn session_has_context(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.agent.get().is_some())
+    }
+
+    pub(super) fn session_execution(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.session
+            .as_ref()
+            .map(|session| Arc::clone(&session.execution))
     }
 
     /// Whether dispatch will construct a fresh instance from this record.
@@ -64,17 +77,34 @@ impl SubagentRegistration {
     }
 
     pub(super) async fn agent_for_dispatch(&self) -> Result<Arc<dyn Agent>> {
+        if let Some(session) = self.session.as_ref() {
+            return session
+                .agent
+                .get_or_try_init(|| async { self.create_agent_for_dispatch().await })
+                .await
+                .cloned();
+        }
+        self.create_agent_for_dispatch().await
+    }
+
+    async fn create_agent_for_dispatch(&self) -> Result<Arc<dyn Agent>> {
         // Dispatch always prefers a fresh instance, exactly as before. The
         // original record's cell is only used for pre-built registrations;
         // no result is published back under a name that may now be replaced.
         match &self.factory {
             Some(factory) => factory.create().await.map(Arc::<dyn Agent>::from),
-            None => self.agent.get().cloned().ok_or_else(|| {
-                crate::error::ReactError::Other(format!(
-                    "Subagent '{}' not instantiated and has no factory",
-                    self.definition.name
-                ))
-            }),
+            None => {
+                let agent = self.agent.get().cloned().ok_or_else(|| {
+                    crate::error::ReactError::Other(format!(
+                        "Subagent '{}' not instantiated and has no factory",
+                        self.definition.name
+                    ))
+                })?;
+                match self.session.as_ref() {
+                    Some(session) => agent.fork_task_execution(&session.id).await,
+                    None => Ok(agent),
+                }
+            }
         }
     }
 }
@@ -107,8 +137,17 @@ pub trait SubagentRegistrationAdmission: Send + Sync {
     ) -> Result<()>;
 }
 
+struct SubagentSession {
+    id: String,
+    registration: SubagentRegistration,
+    agent: OnceCell<Arc<dyn Agent>>,
+    execution: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Default)]
 struct RegistryState {
+    sessions: HashMap<String, Arc<SubagentSession>>,
+
     entries: HashMap<String, RegistryEntry>,
     next_revision: u64,
 }
@@ -185,7 +224,8 @@ where
 /// - Lifecycle events
 pub struct SubagentRegistry {
     /// One atomic record per name keeps definition and executable generation aligned.
-    state: Arc<RwLock<RegistryState>>,
+    state: Weak<RwLock<RegistryState>>,
+    state_owner: Option<Arc<RwLock<RegistryState>>>,
     executable_catalog: Arc<std::sync::RwLock<Vec<SubagentDefinition>>>,
     catalog_revision: Arc<AtomicU64>,
     registration_admission: Arc<RwLock<Option<Arc<dyn SubagentRegistrationAdmission>>>>,
@@ -207,22 +247,15 @@ pub struct SubagentRegistry {
 impl SubagentRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
-        Self {
-            state: Arc::new(RwLock::new(RegistryState::default())),
-            executable_catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
-            catalog_revision: Arc::new(AtomicU64::new(0)),
-            registration_admission: Arc::new(RwLock::new(None)),
-            #[cfg(test)]
-            factory_publication_pause: Arc::new(RwLock::new(None)),
-            event_bus: SubagentEventBus::new(),
-            control: Arc::new(super::control::SubagentControlRegistry::default()),
-        }
+        Self::with_event_bus(SubagentEventBus::new())
     }
 
     /// Create with a specific event bus.
     pub fn with_event_bus(event_bus: SubagentEventBus) -> Self {
+        let state = Arc::new(RwLock::new(RegistryState::default()));
         Self {
-            state: Arc::new(RwLock::new(RegistryState::default())),
+            state: Arc::downgrade(&state),
+            state_owner: Some(state),
             executable_catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
             catalog_revision: Arc::new(AtomicU64::new(0)),
             registration_admission: Arc::new(RwLock::new(None)),
@@ -231,6 +264,32 @@ impl SubagentRegistry {
             event_bus,
             control: Arc::new(super::control::SubagentControlRegistry::default()),
         }
+    }
+
+    /// Share the catalog and control plane with an agent cached by this registry.
+    /// The host or an executing dispatch owns the registry state. A cached
+    /// agent can resolve registrations while that owner is alive.
+    pub fn for_cached_agent(&self) -> Self {
+        Self {
+            state_owner: None,
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn retain_dispatch_owner(registry: &Arc<Self>) -> Result<Arc<Self>> {
+        if registry.state_owner.is_some() {
+            return Ok(Arc::clone(registry));
+        }
+        Ok(Arc::new(Self {
+            state_owner: Some(registry.require_state()?),
+            ..registry.as_ref().clone()
+        }))
+    }
+
+    fn require_state(&self) -> Result<Arc<RwLock<RegistryState>>> {
+        self.state.upgrade().ok_or_else(|| {
+            crate::error::ReactError::Other("subagent registry owner has retired".into())
+        })
     }
 
     /// Shared execution-control plane for all executors on this registry.
@@ -288,7 +347,10 @@ impl SubagentRegistry {
         let name = def.name.clone();
         info!(subagent = %name, mode = %def.execution_mode, "Registering subagent");
 
-        let mut state = self.state.write().await;
+        let Some(owner) = self.state.upgrade() else {
+            return;
+        };
+        let mut state = owner.write().await;
         let revision = state.next_revision();
         state.entries.insert(
             name.clone(),
@@ -319,7 +381,10 @@ impl SubagentRegistry {
     pub fn register_shared_sync(&self, def: SubagentDefinition, agent: Arc<dyn Agent>) -> bool {
         let name = def.name.clone();
 
-        let ok = match self.state.try_write() {
+        let Some(owner) = self.state.upgrade() else {
+            return false;
+        };
+        let ok = match owner.try_write() {
             Ok(mut state) => {
                 let revision = state.next_revision();
                 state.entries.insert(
@@ -353,7 +418,10 @@ impl SubagentRegistry {
         let name = def.name.clone();
         debug!(subagent = %name, "Registering subagent factory");
 
-        let mut state = self.state.write().await;
+        let Some(owner) = self.state.upgrade() else {
+            return;
+        };
+        let mut state = owner.write().await;
         let revision = state.next_revision();
         state.entries.insert(
             name,
@@ -384,7 +452,10 @@ impl SubagentRegistry {
     pub async fn register_definition(&self, def: SubagentDefinition) -> bool {
         let name = def.name.clone();
         debug!(subagent = %name, "Registering subagent definition (no instance)");
-        let mut state = self.state.write().await;
+        let Some(owner) = self.state.upgrade() else {
+            return false;
+        };
+        let mut state = owner.write().await;
         let revision = state.next_revision();
         state.entries.insert(
             name,
@@ -406,7 +477,10 @@ impl SubagentRegistry {
     /// Logs a warning and returns `false` on lock contention.
     pub fn register_definition_sync(&self, def: SubagentDefinition) -> bool {
         let name = def.name.clone();
-        match self.state.try_write() {
+        let Some(owner) = self.state.upgrade() else {
+            return false;
+        };
+        match owner.try_write() {
             Ok(mut state) => {
                 let revision = state.next_revision();
                 state.entries.insert(
@@ -435,7 +509,10 @@ impl SubagentRegistry {
         factory: Arc<dyn AgentFactory>,
     ) -> bool {
         let name = def.name.clone();
-        let mut state = match self.state.try_write() {
+        let Some(owner) = self.state.upgrade() else {
+            return false;
+        };
+        let mut state = match owner.try_write() {
             Ok(state) => state,
             Err(error) => {
                 warn!(subagent = %name, %error, "Cannot register subagent definition");
@@ -459,7 +536,10 @@ impl SubagentRegistry {
 
     /// Remove a subagent by name.
     pub async fn remove(&self, name: &str) {
-        let mut state = self.state.write().await;
+        let Some(owner) = self.state.upgrade() else {
+            return;
+        };
+        let mut state = owner.write().await;
         state.entries.remove(name);
         self.publish_catalog(&state);
         drop(state);
@@ -489,15 +569,99 @@ impl SubagentRegistry {
     /// The returned record is accepted only by dispatchers of this registry
     /// (or its clones). No registry lock survives this method's return.
     pub async fn resolve_registration(&self, name: &str) -> Option<SubagentRegistration> {
-        let state = self.state.read().await;
+        let owner = self.state.upgrade()?;
+        let state = owner.read().await;
         let entry = state.entries.get(name)?;
         Some(SubagentRegistration {
             definition: entry.definition.clone(),
             agent: Arc::clone(&entry.agent),
             factory: entry.factory.clone(),
             revision: entry.revision,
-            owner: Arc::downgrade(&self.state),
+            owner: self.state.clone(),
+            session: None,
         })
+    }
+
+    /// Select the original session record. A role definition, a session and an
+    /// invocation have separate identities; replacing a role does not mutate
+    /// an already-created child session.
+    pub async fn resolve_session_registration(
+        &self,
+        name: &str,
+        session_id: Option<&str>,
+    ) -> Result<Option<SubagentRegistration>> {
+        let Some(session_id) = session_id else {
+            return Ok(self.resolve_registration(name).await);
+        };
+        let owner = self.require_state()?;
+        let state = owner.read().await;
+        if let Some(session) = state.sessions.get(session_id) {
+            if session.registration.definition.name != name {
+                return Err(crate::error::ReactError::Other(
+                    "Subagent session belongs to a different role".to_string(),
+                ));
+            }
+            let mut record = session.registration.clone();
+            record.session = Some(Arc::clone(session));
+            return Ok(Some(record));
+        }
+        drop(state);
+        Ok(self.resolve_registration(name).await)
+    }
+
+    /// Retain a session only after host admission. The physical execution lock
+    /// is kept by the original dispatcher through EOF and settlement.
+    pub(super) async fn bind_session(
+        &self,
+        registration: SubagentRegistration,
+        session_id: Option<&str>,
+    ) -> Result<SubagentRegistration> {
+        let Some(session_id) = session_id else {
+            return Ok(registration);
+        };
+        if session_id.trim().is_empty() {
+            return Err(crate::error::ReactError::Other(
+                "Subagent session identity is empty".into(),
+            ));
+        }
+        let owner = self.require_state()?;
+        let mut state = owner.write().await;
+        let session = state
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(SubagentSession {
+                    id: session_id.to_string(),
+                    registration: registration.clone(),
+                    agent: OnceCell::new(),
+                    execution: Arc::new(tokio::sync::Mutex::new(())),
+                })
+            })
+            .clone();
+        if !session.registration.is_same_registration(&registration) {
+            return Err(crate::error::ReactError::Other(
+                "Subagent session registration changed before admission".into(),
+            ));
+        }
+        let mut record = session.registration.clone();
+        record.session = Some(session);
+        Ok(record)
+    }
+
+    /// Forget a settled child context. Active invocations keep their original
+    /// session alive; a host must drain them before deleting durable state.
+    pub async fn contains_session(&self, session_id: &str) -> bool {
+        let Some(owner) = self.state.upgrade() else {
+            return false;
+        };
+        owner.read().await.sessions.contains_key(session_id)
+    }
+
+    pub async fn remove_session(&self, session_id: &str) {
+        let Some(owner) = self.state.upgrade() else {
+            return;
+        };
+        owner.write().await.sessions.remove(session_id);
     }
 
     pub(super) async fn admit_registration(
@@ -507,7 +671,8 @@ impl SubagentRegistry {
     ) -> Result<()> {
         // This local correctness check prevents a validated handle from one
         // registry being executed under another registry's host authority.
-        if !registration.owner.ptr_eq(&Arc::downgrade(&self.state))
+        let _owner = self.require_state()?;
+        if !registration.owner.ptr_eq(&self.state)
             || registration.definition.name != request.agent_name
         {
             return Err(crate::error::ReactError::Other(format!(
@@ -558,7 +723,34 @@ impl SubagentRegistry {
                 result = admission.admit(registration, request) => result?,
             }
         }
-        if request.cancel.is_cancelled() {
+        if let Some(context) = request.runtime_context.as_mut() {
+            context.delegation_policy = Some(request.delegation_policy);
+            context.cancel = Some(Arc::new(request.cancel.clone()));
+        }
+        let mut host_started = false;
+        if let Some(context) = request.runtime_context.as_mut()
+            && let Some(scope) = context.delegation_scope.clone()
+        {
+            let definition = serde_json::to_value(&registration.definition)?;
+            let child_scope = tokio::select! {
+                biased;
+                _ = request.cancel.cancelled() => return Err(crate::error::ReactError::Agent(Box::new(crate::error::AgentError::Interrupted))),
+                admitted = scope.admit(&definition, context) => admitted?,
+            };
+            context.delegation_scope = Some(Arc::clone(&child_scope));
+            let input = serde_json::json!({
+                "task": request.task,
+                "constraints": request.constraints,
+                "message": request.message,
+                "background": request.background,
+                "mode": request.mode_override.as_ref().unwrap_or(&registration.definition.execution_mode),
+            });
+            child_scope.started(context, &input).await?;
+            host_started = true;
+        }
+        // Once accepted by the original owner, cancellation is settled by the
+        // dispatcher. Returning an admission error here would orphan its row.
+        if request.cancel.is_cancelled() && !host_started {
             return Err(crate::error::ReactError::Agent(Box::new(
                 crate::error::AgentError::Interrupted,
             )));
@@ -568,7 +760,8 @@ impl SubagentRegistry {
 
     /// Look up a registered subagent. Returns None if not found.
     pub async fn get(&self, name: &str) -> Option<RegisteredSubagent> {
-        let state = self.state.read().await;
+        let owner = self.state.upgrade()?;
+        let state = owner.read().await;
         let entry = state.entries.get(name)?;
 
         Some(RegisteredSubagent {
@@ -586,8 +779,9 @@ impl SubagentRegistry {
     /// for the current registration revision. Callers own any deadline around
     /// this operation; the registry does not impose a construction timeout.
     pub async fn get_agent(&self, name: &str) -> Option<Arc<dyn Agent>> {
+        let owner = self.state.upgrade()?;
         let (agent_cell, factory, factory_revision) = {
-            let state = self.state.read().await;
+            let state = owner.read().await;
             let entry = state.entries.get(name)?;
             if let Some(agent) = entry.agent.get() {
                 return Some(Arc::clone(agent));
@@ -612,7 +806,7 @@ impl SubagentRegistry {
         match result {
             Ok(agent) => {
                 let agent = Arc::clone(agent);
-                let state = self.state.read().await;
+                let state = owner.read().await;
                 let entry = state.entries.get(name)?;
                 if entry.revision != factory_revision || !Arc::ptr_eq(&entry.agent, &agent_cell) {
                     warn!(subagent = %name, "Discarding stale subagent factory result");
@@ -631,8 +825,9 @@ impl SubagentRegistry {
     ///
     /// Unlike `get_agent`, this never updates or reuses the cached agent.
     pub async fn create_fresh_agent(&self, name: &str) -> Result<Option<Arc<dyn Agent>>> {
+        let owner = self.require_state()?;
         let factory = {
-            let state = self.state.read().await;
+            let state = owner.read().await;
             state
                 .entries
                 .get(name)
@@ -650,12 +845,18 @@ impl SubagentRegistry {
 
     /// Check if a subagent is registered.
     pub async fn contains(&self, name: &str) -> bool {
-        self.state.read().await.entries.contains_key(name)
+        let Some(owner) = self.state.upgrade() else {
+            return false;
+        };
+        owner.read().await.entries.contains_key(name)
     }
 
     /// List definitions backed by a pre-built instance or a factory.
     pub async fn list_available(&self) -> Vec<SubagentDefinition> {
-        let state = self.state.read().await;
+        let Some(owner) = self.state.upgrade() else {
+            return Vec::new();
+        };
+        let state = owner.read().await;
         state
             .entries
             .values()
@@ -666,7 +867,10 @@ impl SubagentRegistry {
 
     /// List executable definitions matching a tag.
     pub async fn list_by_tag(&self, tag: &str) -> Vec<SubagentDefinition> {
-        let state = self.state.read().await;
+        let Some(owner) = self.state.upgrade() else {
+            return Vec::new();
+        };
+        let state = owner.read().await;
         state
             .entries
             .values()
@@ -679,7 +883,10 @@ impl SubagentRegistry {
 
     /// Get executable agent names for tool descriptions (convenience).
     pub async fn agent_names(&self) -> Vec<String> {
-        let state = self.state.read().await;
+        let Some(owner) = self.state.upgrade() else {
+            return Vec::new();
+        };
+        let state = owner.read().await;
         state
             .entries
             .iter()
@@ -704,6 +911,7 @@ impl Clone for SubagentRegistry {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            state_owner: self.state_owner.clone(),
             executable_catalog: self.executable_catalog.clone(),
             catalog_revision: self.catalog_revision.clone(),
             registration_admission: self.registration_admission.clone(),
@@ -887,7 +1095,8 @@ mod tests {
         let registry = SubagentRegistry::new();
         let inserted = registry.register_definition_sync(SubagentDefinition::new("sync", "S"));
         assert!(inserted);
-        let state = registry.state.try_read().ok();
+        let owner = registry.state.upgrade().expect("registry state owner");
+        let state = owner.try_read().ok();
         assert!(
             state
                 .as_ref()

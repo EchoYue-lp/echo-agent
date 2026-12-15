@@ -69,7 +69,7 @@ impl Default for ObservedIsolation {
 // ── Subagent Kind ─────────────────────────────────────────────────────────────
 
 /// How the subagent definition is sourced.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum SubagentKind {
     /// Hard-coded agent provided by the library or application.
     #[default]
@@ -87,7 +87,7 @@ pub enum SubagentKind {
 }
 
 /// Mutation authority declared by a Subagent definition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubagentAccessMode {
     ReadOnly,
     Write,
@@ -99,7 +99,7 @@ pub enum SubagentAccessMode {
 ///
 /// Describes *what* the subagent looks like (model, tools, prompt, constraints)
 /// without prescribing *how* to build it — that's the factory's job.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentDefinition {
     /// Unique name for discovery and dispatch.
     pub name: String,
@@ -410,37 +410,97 @@ impl SubagentOutcome {
     }
 }
 
+/// 原工具事实的有界判别信息；保留调用坐标，不复制结果正文或大kind负载。
+pub(super) fn observed_tool_result_attributes(
+    call_id: &str,
+    execution_id: Option<&str>,
+    args: serde_json::Value,
+    result: &echo_core::tools::ToolResult,
+) -> serde_json::Value {
+    use echo_core::tools::ToolResultKind;
+    let kind = match &result.kind {
+        ToolResultKind::CommandOutput { exit_code } => {
+            serde_json::json!({"kind_type":"command_output","exit_code":exit_code})
+        }
+        ToolResultKind::Text => serde_json::json!({"kind_type":"text"}),
+        ToolResultKind::Json => serde_json::json!({"kind_type":"json"}),
+        ToolResultKind::Image { .. } => serde_json::json!({"kind_type":"image"}),
+        ToolResultKind::Table { .. } => serde_json::json!({"kind_type":"table"}),
+        ToolResultKind::Diff { .. } => serde_json::json!({"kind_type":"diff"}),
+        ToolResultKind::FileReference { .. } => serde_json::json!({"kind_type":"file_reference"}),
+        ToolResultKind::SkillActivation { .. } => {
+            serde_json::json!({"kind_type":"skill_activation"})
+        }
+        ToolResultKind::StructuredError { .. } => {
+            serde_json::json!({"kind_type":"structured_error"})
+        }
+    };
+    let failure=result.failure.as_ref().map(|failure|serde_json::json!({
+        "category":failure.category,"recovery":failure.recovery,"side_effect":failure.side_effect,
+    }));
+    serde_json::json!({"call_id":call_id,"execution_id":execution_id,"args":args,
+        "result_kind":kind,"success":result.success,"failure":failure})
+}
+
 fn project_verification_evidence(evidence: &SubagentEvidence) -> Option<SubagentVerification> {
+    let tool = evidence.kind == "tool_result";
     let check = if evidence.kind == "verification" {
         Some(evidence.subject.clone())
-    } else if evidence.kind == "tool_result" {
+    } else if tool {
         evidence
             .attributes
             .get("args")
-            .and_then(|args| verification_check_from_tool(&evidence.subject, args))
+            .and_then(verification_check_from_tool)
     } else {
         None
     }?;
-    Some(SubagentVerification {
-        check,
-        status: match evidence.outcome.as_deref() {
+    let status = if tool && evidence.source == SubagentEvidenceSource::Observed {
+        // 工具派发成功、后台queued和普通success都不是命令完成证明。
+        // 类型与实际出口来自原ToolResult；不解析stdout文字推断通过。
+        let kind = evidence.attributes.get("result_kind");
+        let exit = kind
+            .filter(|kind| {
+                kind.get("kind_type").and_then(serde_json::Value::as_str) == Some("command_output")
+            })
+            .and_then(|kind| kind.get("exit_code"))
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok());
+        let success = evidence
+            .attributes
+            .get("success")
+            .and_then(serde_json::Value::as_bool);
+        let failure = evidence.attributes.get("failure");
+        if failure.is_some_and(|value| !value.is_null())
+            || exit.is_some_and(|code| code != 0)
+            || (exit.is_some() && success == Some(false))
+        {
+            SubagentVerificationStatus::Failed
+        } else if exit == Some(0)
+            && success == Some(true)
+            && failure.is_some_and(serde_json::Value::is_null)
+        {
+            SubagentVerificationStatus::Passed
+        } else {
+            SubagentVerificationStatus::NotRun
+        }
+    } else {
+        match evidence.outcome.as_deref() {
             Some("passed" | "succeeded") => SubagentVerificationStatus::Passed,
             Some("failed") => SubagentVerificationStatus::Failed,
             _ => SubagentVerificationStatus::NotRun,
-        },
+        }
+    };
+    Some(SubagentVerification {
+        check,
+        status,
         details: evidence.details.clone(),
         source: evidence.source,
     })
 }
 
-fn verification_check_from_tool(name: &str, args: &serde_json::Value) -> Option<String> {
-    let normalized = name.to_ascii_lowercase().replace('-', "_");
-    if !matches!(
-        normalized.as_str(),
-        "shell" | "bash" | "terminal" | "run_code" | "execute_command"
-    ) {
-        return None;
-    }
+fn verification_check_from_tool(args: &serde_json::Value) -> Option<String> {
+    // 独立宿主可提供自己的命令工具；真实typed CommandOutput负责终态，
+    // 不能将可用的公共命令合同固定在Echo的几个工具别名上。
     ["command", "cmd", "code", "script"]
         .iter()
         .find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
@@ -713,10 +773,26 @@ fn extract_markdown_section<'a>(raw: &'a str, heading: &str) -> Option<&'a str> 
     body.get(..end)
 }
 
+/// A separately identified call started by the original failure hook. Its
+/// result never overwrites the failed source invocation. An unknown physical
+/// result has `settled=false` and no manufactured terminal outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentDelegatedInvocation {
+    pub session_id: String,
+    pub execution_id: String,
+    pub agent_name: String,
+    pub settled: bool,
+    pub outcome: Option<SubagentOutcome>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Result returned by a subagent execution.
 /// Serializable as a complete recoverable Task execution result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_invocations: Vec<SubagentDelegatedInvocation>,
     /// Agent name that produced this result.
     pub agent_name: String,
     /// Final output text (full detail for UI / storage).
@@ -764,6 +840,7 @@ impl SubagentResult {
     /// * `duration` - Execution duration.
     pub fn sync_result(agent_name: &str, output: String, duration: Duration) -> Self {
         Self {
+            delegated_invocations: Vec::new(),
             agent_name: agent_name.to_string(),
             output,
             outcome: SubagentOutcome {
@@ -795,6 +872,7 @@ impl SubagentResult {
         iterations: usize,
     ) -> Self {
         Self {
+            delegated_invocations: Vec::new(),
             agent_name: agent_name.to_string(),
             output,
             outcome: SubagentOutcome {
@@ -830,6 +908,7 @@ impl SubagentResult {
     ) -> Self {
         let output = output.into();
         Self {
+            delegated_invocations: Vec::new(),
             agent_name: agent_name.into(),
             outcome: SubagentOutcome::terminal(
                 SubagentStatus::Cancelled,
@@ -1020,6 +1099,32 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn reported_command_terminal_never_becomes_an_observed_verification() -> Result<(), String> {
+        let raw = serde_json::json!({"contract_version":2,"summary":"model claim","evidence":[{
+            "kind":"tool_result","subject":"shell","outcome":"succeeded","source":"observed",
+            "attributes":{"args":{"command":"cargo test"},"success":true,"failure":null,"result_kind":{"kind_type":"command_output","exit_code":0}}
+        }]});
+        let outcome = parse_subagent_outcome(
+            &format!("## Result\n```json\n{raw}\n```"),
+            SubagentStatus::Completed,
+            Some("original-execution"),
+            None,
+        );
+        let verification = outcome
+            .verification
+            .first()
+            .ok_or("reported view missing")?;
+        assert_eq!(verification.source, SubagentEvidenceSource::Reported);
+        assert!(
+            outcome
+                .evidence
+                .iter()
+                .all(|evidence| evidence.source == SubagentEvidenceSource::Reported)
+        );
         Ok(())
     }
 

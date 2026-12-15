@@ -181,9 +181,9 @@ impl CronTask {
 /// 1. **Store trait** (SQLite/InMemory) — recommended
 /// 2. **File-based** — legacy JSON file fallback
 ///
-/// [`super::SchedulerRunner`] derives its occurrence journal and checkpoint
-/// paths from this store's definition path. Store-backed definitions must set
-/// a stable path anchor with [`Self::with_path`] before constructing a runner.
+/// Store-backed instances may supply a stable authority anchor with
+/// [`Self::with_path`] to share mutation ownership with other handles.
+/// Occurrence persistence is independently injected into the runner.
 /// A live runner owns definition writes; direct writes through this store or
 /// another handle for the same path or Store backend return an error until the
 /// runner is gone.
@@ -328,22 +328,28 @@ impl CronTaskStore {
     pub async fn with_store(
         store: Arc<dyn echo_core::memory::Store>,
     ) -> echo_core::error::Result<Self> {
+        let store = Self::from_store(store);
+        store.migrate_from_file().await?;
+        Ok(store)
+    }
+
+    /// Bind an explicitly supplied backend without reading or adopting files.
+    /// Hosts that only accept a fresh storage format use this constructor.
+    pub fn from_store(store: Arc<dyn echo_core::memory::Store>) -> Self {
         let backend_mutation_owner = cron_backend_owner(&store);
-        let s = Self {
+        Self {
             backend: Some(store),
             backend_mutation_owner: Some(backend_mutation_owner),
             path: PathBuf::new(),
             mutation_lock: cron_store_mutation_lock(),
             health: Arc::new(CronTaskStoreHealth::new()),
-        };
-        s.migrate_from_file().await?;
-        Ok(s)
+        }
     }
 
-    /// Set a custom file definition path and colocate occurrence durability files.
+    /// Set a file definition path, or a shared authority anchor for a backend.
     ///
-    /// For a Store-backed instance the Store remains the definition authority;
-    /// this path only selects the sibling occurrence journal location.
+    /// Store-backed instances never read or write this path; it only joins
+    /// their mutation ownership and health with other handles of that authority.
     pub fn with_path(mut self, path: PathBuf) -> Self {
         self.health = cron_store_health(&path);
         self.path = path;
@@ -380,24 +386,6 @@ impl CronTaskStore {
         self.health
             .file_reconcile_read_fault
             .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(crate) fn occurrence_paths(&self) -> echo_core::error::Result<(PathBuf, PathBuf)> {
-        if self.backend.is_some() && self.path.as_os_str().is_empty() {
-            return Err(echo_core::error::ReactError::Other(
-                "Store-backed CronTaskStore requires with_path() to select a stable occurrence journal identity"
-                    .to_string(),
-            ));
-        }
-        let definition_path = if self.path.as_os_str().is_empty() {
-            default_task_path()
-        } else {
-            self.path.clone()
-        };
-        Ok((
-            path_with_suffix(&definition_path, ".occurrences.jsonl")?,
-            path_with_suffix(&definition_path, ".occurrences.checkpoint.json")?,
-        ))
     }
 
     /// Load all cron tasks.
@@ -973,18 +961,6 @@ fn default_task_path() -> PathBuf {
     PathBuf::from(home).join(".echo-agent/scheduler/tasks.json")
 }
 
-fn path_with_suffix(path: &std::path::Path, suffix: &str) -> echo_core::error::Result<PathBuf> {
-    let file_name = path.file_name().ok_or_else(|| {
-        echo_core::error::ReactError::Other(format!(
-            "Cron task store path '{}' has no file name",
-            path.display()
-        ))
-    })?;
-    let mut suffixed = file_name.to_os_string();
-    suffixed.push(suffix);
-    Ok(path.with_file_name(suffixed))
-}
-
 fn validate_task_ids(tasks: &[CronTask]) -> echo_core::error::Result<()> {
     let mut seen = HashSet::with_capacity(tasks.len());
     for task in tasks {
@@ -1036,25 +1012,6 @@ mod tests {
         .map_err(|error| error.to_string())?;
         assert!(task.definition_id.is_empty());
         assert_eq!(task.control_revision, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn occurrence_paths_preserve_the_complete_definition_file_name() -> Result<(), String> {
-        let root = std::env::temp_dir().join("echo-scheduler-path-identity");
-        let json = CronTaskStore::new().with_path(root.join("tasks.json"));
-        let toml = CronTaskStore::new().with_path(root.join("tasks.toml"));
-        let (json_journal, json_checkpoint) =
-            json.occurrence_paths().map_err(|error| error.to_string())?;
-        let (toml_journal, toml_checkpoint) =
-            toml.occurrence_paths().map_err(|error| error.to_string())?;
-
-        assert_ne!(json_journal, toml_journal);
-        assert_ne!(json_checkpoint, toml_checkpoint);
-        assert_eq!(
-            json_journal.file_name().and_then(|name| name.to_str()),
-            Some("tasks.json.occurrences.jsonl")
-        );
         Ok(())
     }
 

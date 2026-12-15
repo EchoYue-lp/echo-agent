@@ -164,12 +164,24 @@ impl WeixinDeliveryHandle {
         if client_id.trim().is_empty() {
             return Err(error("Weixin client identity is required"));
         }
+        let observer = message.send_observer.clone();
         if !self.accepting.load(Ordering::Acquire) {
-            return Err(error("Weixin channel is not accepting delivery"));
+            return Ok(WeixinSendOutcome::NotSent {
+                client_id,
+                reason: Some("Weixin channel is not accepting delivery".into()),
+            });
         }
         let permit = message.begin_delivery()?;
-        let (receipt, received) = oneshot::channel();
+        if let Some(observer) = observer.as_ref()
+            && !observer.started().await?
+        {
+            return Ok(WeixinSendOutcome::NotSent {
+                client_id,
+                reason: None,
+            });
+        }
         let receipt_identity = client_id.clone();
+        let (receipt, received) = oneshot::channel();
         let request = SendRequest {
             message,
             context,
@@ -177,19 +189,37 @@ impl WeixinDeliveryHandle {
             receipt,
             _permit: permit,
         };
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Err(error("Weixin channel stopped before queue admission")),
-            result = self.tx.send(request) => result.map_err(|_| error("Weixin sender is closed"))?,
+        let result=async {
+            tokio::select! {
+                biased;
+                _=self.cancel.cancelled()=>return Ok(WeixinSendOutcome::NotSent {client_id:receipt_identity.clone(),reason:Some("Weixin channel stopped before queue admission".into())}),
+                queued=self.tx.send(request)=>if queued.is_err() {return Ok(WeixinSendOutcome::NotSent {client_id:receipt_identity.clone(),reason:Some("Weixin sender is closed".into())});},
+            }
+            match received.await {
+                Ok(result)=>result,
+                Err(_)=>Ok(WeixinSendOutcome::Unknown {client_id:receipt_identity,reason:"sender ended without its original delivery receipt".into()}),
+            }
+        }.await;
+        if let Some(observer) = observer {
+            let outcome = match &result {
+                Ok(WeixinSendOutcome::NotSent { .. }) => {
+                    crate::channels::OutboundSendOutcome::NotSent
+                }
+                Ok(WeixinSendOutcome::Accepted { .. }) => {
+                    crate::channels::OutboundSendOutcome::Accepted
+                }
+                Ok(WeixinSendOutcome::Rejected { .. }) => {
+                    crate::channels::OutboundSendOutcome::Rejected
+                }
+                Ok(WeixinSendOutcome::Unknown { .. }) | Err(_) => {
+                    crate::channels::OutboundSendOutcome::Unknown
+                }
+            };
+            if let Err(error) = observer.finished(outcome).await {
+                tracing::warn!(%error,"original Weixin send receipt observation remains unconfirmed");
+            }
         }
-        // Cancellation after enqueue cannot manufacture a failed/unsent receipt.
-        match received.await {
-            Ok(result) => result,
-            Err(_) => Ok(WeixinSendOutcome::Unknown {
-                client_id: receipt_identity,
-                reason: "sender ended without its original delivery receipt".into(),
-            }),
-        }
+        result
     }
 }
 
@@ -217,7 +247,22 @@ impl WeixinChannel {
     /// Histories and notification obligations are owned elsewhere and stay intact.
     pub async fn forget_protocol_state(config: WeixinConfig) -> Result<()> {
         config.credentials.validate()?;
-        ProtocolState::new(config.store, &config.credentials)
+        Self::forget_protocol_generation(
+            config.store,
+            &config.credentials.account_id,
+            &config.credentials.generation,
+        )
+        .await
+    }
+
+    /// 在原 transport 停止后清理已获授权的单个协议 generation。
+    /// 凭据删除后仍可凭原身份重试；不连接、不发送，也不清理其它账号或代际。
+    pub async fn forget_protocol_generation(
+        store: Arc<dyn Store>,
+        account_id: &str,
+        generation: &str,
+    ) -> Result<()> {
+        ProtocolState::for_generation(store, account_id, generation)?
             .clear()
             .await
     }
@@ -455,7 +500,10 @@ async fn send_loop(
         };
         let Some(request) = request else { break };
         let result = if !accepting.load(Ordering::Acquire) {
-            Err(error("Weixin delivery stopped before network admission"))
+            Ok(WeixinSendOutcome::NotSent {
+                client_id: request.client_id.clone(),
+                reason: Some("Weixin delivery stopped before network admission".into()),
+            })
         } else {
             send_request(&api, &credentials, &state, &request).await
         };
@@ -463,9 +511,10 @@ async fn send_loop(
     }
     // Pending requests have not reached HTTP. Every caller receives its original receipt.
     while let Some(request) = rx.recv().await {
-        let _ = request.receipt.send(Err(error(
-            "Weixin delivery stopped before network admission",
-        )));
+        let _ = request.receipt.send(Ok(WeixinSendOutcome::NotSent {
+            client_id: request.client_id,
+            reason: Some("Weixin delivery stopped before network admission".into()),
+        }));
     }
     observation.finish();
 }
@@ -476,12 +525,35 @@ async fn send_request(
     state: &ProtocolState,
     request: &SendRequest,
 ) -> Result<WeixinSendOutcome> {
-    validate_outbound(&request.message, credentials, request.context.as_ref())?;
-    let target = decode_target(&request.message.to)?;
-    let token = match request.context.as_ref() {
-        Some(context) => Some(state.context_token(context).await?),
-        None => None,
+    let admission: Result<_> = async {
+        validate_outbound(&request.message, credentials, request.context.as_ref())?;
+        let target = decode_target(&request.message.to)?;
+        let token = match request.context.as_ref() {
+            Some(context) => Some(state.context_token(context).await?),
+            None => None,
+        };
+        let allowed = match request.message.send_observer.as_ref() {
+            Some(observer) => observer.before_network().await?,
+            None => true,
+        };
+        Ok((target, token, allowed))
+    }
+    .await;
+    let (target, token, allowed) = match admission {
+        Ok(admission) => admission,
+        Err(error) => {
+            return Ok(WeixinSendOutcome::NotSent {
+                client_id: request.client_id.clone(),
+                reason: Some(error.to_string()),
+            });
+        }
     };
+    if !allowed {
+        return Ok(WeixinSendOutcome::NotSent {
+            client_id: request.client_id.clone(),
+            reason: None,
+        });
+    }
     // Do not select on cancellation around an effectful request: its real outcome owns settlement.
     api.send_text(
         credentials,
@@ -522,7 +594,13 @@ fn validate_outbound(
 
 fn outcome_result(outcome: WeixinSendOutcome) -> Result<()> {
     match outcome {
-        WeixinSendOutcome::Accepted { .. } => Ok(()),
+        WeixinSendOutcome::Accepted { .. } | WeixinSendOutcome::NotSent { reason: None, .. } => {
+            Ok(())
+        }
+        WeixinSendOutcome::NotSent {
+            reason: Some(reason),
+            ..
+        } => Err(error(&reason)),
         WeixinSendOutcome::Rejected { code } => Err(error(&format!(
             "Weixin send rejected with business code {code}"
         ))),
@@ -1237,6 +1315,53 @@ mod tests {
             user_id: "peer-a".into(),
             generation: "generation-a".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn pre_network_observer_failure_is_known_not_sent_and_remains_an_error() -> Result<()> {
+        #[derive(Debug)]
+        struct FailedAdmission;
+        #[async_trait]
+        impl crate::channels::OutboundSendObserver for FailedAdmission {
+            async fn started(&self) -> Result<bool> {
+                Ok(true)
+            }
+            async fn before_network(&self) -> Result<bool> {
+                Err(error("original admission failed"))
+            }
+            async fn finished(&self, _: crate::channels::OutboundSendOutcome) -> Result<()> {
+                Ok(())
+            }
+        }
+        let credentials = credentials();
+        let api = WeixinApi::for_local_poll_fixture(
+            "127.0.0.1:9"
+                .parse()
+                .map_err(|error| ReactError::Other(format!("fixture address: {error}")))?,
+        )?;
+        let state = ProtocolState::new(super::super::state::tests::store(), &credentials);
+        let mut message = OutboundMessage::new(
+            "weixin",
+            encode_target("account-a", "peer-a")?,
+            ChatType::Direct,
+            "public",
+        );
+        message.send_observer = Some(Arc::new(FailedAdmission));
+        let (receipt, _received) = oneshot::channel();
+        let request = SendRequest {
+            message,
+            context: None,
+            client_id: "original".into(),
+            receipt,
+            _permit: None,
+        };
+        let outcome = send_request(&api, &credentials, &state, &request).await?;
+        assert!(
+            matches!(&outcome, WeixinSendOutcome::NotSent { reason: Some(reason), .. }
+            if reason.contains("original admission failed"))
+        );
+        assert!(outcome_result(outcome).is_err());
+        Ok(())
     }
 
     #[test]

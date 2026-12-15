@@ -58,10 +58,91 @@ enum LockedStreamCall {
     ExecuteWithInvocation(String, CancellationToken, AgentInvocationContext),
     ExecuteMessageWithCancel(Message, CancellationToken),
     ExecuteMessageWithInvocation(Message, CancellationToken, AgentInvocationContext),
+    ExecuteMessageWithPreview(
+        Message,
+        CancellationToken,
+        AgentInvocationContext,
+        Option<echo_core::agent::AssistantPreviewSink>,
+    ),
     Chat(String),
     ChatWithCancel(String, CancellationToken),
     ChatMessageWithCancel(Message, CancellationToken),
     ChatMessageWithInvocation(Message, CancellationToken, AgentInvocationContext),
+    ChatMessageWithPreview(
+        Message,
+        CancellationToken,
+        AgentInvocationContext,
+        Option<echo_core::agent::AssistantPreviewSink>,
+    ),
+}
+
+/// Observation belongs to the returned reader, independently of the original
+/// relay/producer lifetime. It never owns or cancels an Agent execution.
+struct PreviewObservationDropFence {
+    state: Arc<PreviewObservationState>,
+}
+
+struct PreviewObservationState {
+    active: std::sync::atomic::AtomicBool,
+    observed: std::sync::atomic::AtomicBool,
+    sink: echo_core::agent::AssistantPreviewSink,
+}
+
+impl PreviewObservationState {
+    fn deliver(&self, event: echo_core::agent::AssistantPreviewEvent) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.sink)(event))).is_err() {
+            self.active
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn forward(&self, event: echo_core::agent::AssistantPreviewEvent) {
+        use echo_core::agent::AssistantPreviewEvent;
+        use std::sync::atomic::Ordering;
+        if matches!(&event, AssistantPreviewEvent::Reset { request: None, .. }) {
+            if self.active.swap(false, Ordering::AcqRel) {
+                self.deliver(event);
+            }
+        } else if self.active.load(Ordering::Acquire) {
+            self.observed.store(true, Ordering::Release);
+            if self.active.load(Ordering::Acquire) {
+                self.deliver(event);
+            }
+        }
+    }
+}
+
+impl Drop for PreviewObservationDropFence {
+    fn drop(&mut self) {
+        use echo_core::agent::{AssistantPreviewEvent, AssistantPreviewResetReason};
+        use std::sync::atomic::Ordering;
+        if self.state.active.swap(false, Ordering::AcqRel)
+            && self.state.observed.load(Ordering::Acquire)
+        {
+            self.state.deliver(AssistantPreviewEvent::Reset {
+                request: None,
+                reason: AssistantPreviewResetReason::ConsumerClosed,
+            });
+        }
+    }
+}
+
+impl LockedStreamCall {
+    fn fence_preview(&mut self) -> Option<PreviewObservationDropFence> {
+        let preview = match self {
+            Self::ExecuteMessageWithPreview(_, _, _, preview)
+            | Self::ChatMessageWithPreview(_, _, _, preview) => preview,
+            _ => return None,
+        };
+        let state = Arc::new(PreviewObservationState {
+            active: std::sync::atomic::AtomicBool::new(true),
+            observed: std::sync::atomic::AtomicBool::new(false),
+            sink: preview.take()?,
+        });
+        let owned = state.clone();
+        *preview = Some(Arc::new(move |event| owned.forward(event)));
+        Some(PreviewObservationDropFence { state })
+    }
 }
 
 async fn relay_agent_stream(
@@ -95,13 +176,16 @@ impl RwLockAgentWrapper {
 
     fn forward_stream<'a>(
         &'a self,
-        call: LockedStreamCall,
+        mut call: LockedStreamCall,
     ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
         let inner = self.inner.clone();
         Box::pin(async move {
+            let observation = call.fence_preview();
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentEvent>>(64);
 
-            tokio::spawn(async move {
+            #[cfg(feature = "human-loop")]
+            let approval_provider = crate::human_loop::invocation_provider();
+            let relay = async move {
                 let guard = inner.read().await;
                 match call {
                     LockedStreamCall::Execute(task) => {
@@ -143,6 +227,22 @@ impl RwLockAgentWrapper {
                         )
                         .await;
                     }
+                    LockedStreamCall::ExecuteMessageWithPreview(
+                        message,
+                        cancel,
+                        invocation,
+                        preview,
+                    ) => {
+                        relay_agent_stream(
+                            guard
+                                .execute_stream_message_with_preview(
+                                    message, cancel, invocation, preview,
+                                )
+                                .await,
+                            &tx,
+                        )
+                        .await;
+                    }
                     LockedStreamCall::Chat(message) => {
                         relay_agent_stream(guard.chat_stream(&message).await, &tx).await;
                     }
@@ -171,18 +271,64 @@ impl RwLockAgentWrapper {
                         )
                         .await;
                     }
+                    LockedStreamCall::ChatMessageWithPreview(
+                        message,
+                        cancel,
+                        invocation,
+                        preview,
+                    ) => {
+                        relay_agent_stream(
+                            guard
+                                .chat_stream_message_with_preview(
+                                    message, cancel, invocation, preview,
+                                )
+                                .await,
+                            &tx,
+                        )
+                        .await;
+                    }
                 }
-            });
+            };
+            // Hosted subagents reach this relay inside their own approval
+            // scope. Preserve it until the ReactAgent takes its snapshot.
+            #[cfg(feature = "human-loop")]
+            let relay =
+                crate::human_loop::with_optional_invocation_provider(approval_provider, relay);
+            tokio::spawn(relay);
 
             let stream = futures::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|event| (event, rx))
-            });
-            Ok(stream.boxed())
+            })
+            .boxed();
+            if let Some(observation) = observation {
+                let observed = futures::stream::unfold(
+                    (stream, observation),
+                    |(mut stream, observation)| async move {
+                        stream
+                            .next()
+                            .await
+                            .map(|event| (event, (stream, observation)))
+                    },
+                );
+                Ok(observed.boxed())
+            } else {
+                Ok(stream)
+            }
         })
     }
 }
 
 impl Agent for RwLockAgentWrapper {
+    fn fork_task_execution<'a>(
+        &'a self,
+        runtime_state_id: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn Agent>>> {
+        Box::pin(async move {
+            let agent = self.inner.read().await;
+            Ok(Arc::new(agent.fork_task_execution(runtime_state_id).await?) as Arc<dyn Agent>)
+        })
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -386,6 +532,30 @@ impl Agent for RwLockAgentWrapper {
         ))
     }
 
+    fn chat_stream_message_with_preview<'a>(
+        &'a self,
+        message: Message,
+        cancel: CancellationToken,
+        invocation: AgentInvocationContext,
+        preview: Option<echo_core::agent::AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        self.forward_stream(LockedStreamCall::ChatMessageWithPreview(
+            message, cancel, invocation, preview,
+        ))
+    }
+
+    fn execute_stream_message_with_preview<'a>(
+        &'a self,
+        message: Message,
+        cancel: CancellationToken,
+        invocation: AgentInvocationContext,
+        preview: Option<echo_core::agent::AssistantPreviewSink>,
+    ) -> BoxFuture<'a, Result<BoxStream<'a, Result<AgentEvent>>>> {
+        self.forward_stream(LockedStreamCall::ExecuteMessageWithPreview(
+            message, cancel, invocation, preview,
+        ))
+    }
+
     fn reset(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         let inner = self.inner.clone();
         Box::pin(async move {
@@ -476,6 +646,13 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
+    pub async fn fork_task_execution(&self, runtime_state_id: &str) -> Result<Self> {
+        let agent = self.agent.read().await;
+        Ok(Self::new(
+            agent.fork_task_execution(runtime_state_id).await?,
+        ))
+    }
+
     /// Inject user input into the active turn without waiting for its stream.
     pub async fn steer_input(
         &self,

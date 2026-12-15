@@ -16,6 +16,13 @@
 
 pub mod analyzer;
 
+#[cfg(feature = "sqlite")]
+mod sqlite_store;
+
+#[cfg(feature = "sqlite")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
+pub use sqlite_store::{SqliteRunStore, TRACE_RUN_DDL, ensure_trace_schema};
+
 use chrono::{DateTime, Utc};
 use echo_core::utils::retention::ContentRetentionPolicy;
 use serde::{Deserialize, Serialize};
@@ -652,6 +659,99 @@ pub struct RunSummary {
 
 // ── RunStore trait ───────────────────────────────────────────────────
 
+/// A stable event prefix. Appends after capture are excluded; replacement of
+/// that prefix invalidates it instead of mixing two versions of a timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TraceEventSnapshot {
+    pub store_id: String,
+    pub scope_id: String,
+    pub run_id: String,
+    pub history_epoch: String,
+    #[serde(with = "trace_decimal_u64")]
+    pub event_count: u64,
+}
+
+/// Selected small run header, without input/output/error or event bodies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceRunHeader {
+    pub summary: RunSummary,
+    pub snapshot: TraceEventSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceRunHeaderPage {
+    pub items: Vec<TraceRunHeader>,
+    pub next_cursor: Option<String>,
+    pub complete: bool,
+}
+
+/// Immutable canonical JSON addressed through its original scoped event row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TraceEventContentRef {
+    pub snapshot: TraceEventSnapshot,
+    #[serde(with = "trace_decimal_u64")]
+    pub position: u64,
+    pub content_id: String,
+    #[serde(with = "trace_decimal_u64")]
+    pub byte_length: u64,
+    pub sha256: String,
+}
+
+/// An event is either exact canonical JSON or explicitly deferred. JSON text
+/// preserves opaque values and integer precision for non-Rust consumers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceEventPageItem {
+    #[serde(with = "trace_decimal_u64")]
+    pub position: u64,
+    pub event_type: String,
+    pub canonical_json: Option<String>,
+    pub content_ref: TraceEventContentRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceEventPage {
+    pub snapshot: TraceEventSnapshot,
+    pub items: Vec<TraceEventPageItem>,
+    pub next_cursor: Option<String>,
+    pub complete: bool,
+}
+
+/// Verified binary JSON range. Byte ranges need not end on UTF-8 boundaries;
+/// concatenate bytes and decode only when complete.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceEventContentPage {
+    pub bytes: Vec<u8>,
+    #[serde(with = "trace_optional_decimal_u64")]
+    pub next_offset: Option<u64>,
+    pub complete: bool,
+}
+
+mod trace_decimal_u64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+mod trace_optional_decimal_u64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        value.map(|value| value.to_string()).serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| value.parse().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 /// Persistence backend for execution traces.
 ///
 /// React trace producers apply the default [`ContentRetentionPolicy`] before
@@ -670,7 +770,9 @@ pub struct RunSummary {
 ///
 /// Built-in implementations:
 /// - [`InMemoryRunStore`] — in-memory (testing, short-lived sessions)
-/// - [`JsonlRunStore`] — file-based JSONL persistence (production)
+/// - [`JsonlRunStore`] — file-based JSONL persistence (explicit file option)
+/// - `SqliteRunStore` — SQLite business tables inside the host's database
+///   owner (available with the `sqlite` feature; Echo's production choice)
 #[async_trait::async_trait]
 pub trait RunStore: Send + Sync {
     /// Persist a completed run.
@@ -678,6 +780,48 @@ pub trait RunStore: Send + Sync {
 
     /// Load a run by ID.
     async fn load(&self, run_id: &str) -> Result<Option<Run>>;
+
+    /// Capture a selected header and event boundary without hydrating bodies.
+    /// The compatibility default explicitly refuses paging; it never hides a
+    /// full `load` behind a bounded-looking API.
+    async fn load_trace_header(&self, _run_id: &str) -> Result<Option<TraceRunHeader>> {
+        Err(crate::error::MemoryError::Unsupported("trace event paging".into()).into())
+    }
+
+    /// Bounded newest-first roster for a selected parent. The cursor binds the
+    /// store, parent and captured upper key; it does not enumerate other runs.
+    async fn list_trace_headers_page(
+        &self,
+        _parent_run_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<TraceRunHeaderPage> {
+        Err(crate::error::MemoryError::Unsupported("trace header paging".into()).into())
+    }
+
+    /// Read at most `max_events` descriptors and `max_bytes` inline JSON bytes.
+    /// SQLite accepts 1..=256 events and 1..=65536 bytes. An event exceeding
+    /// the byte budget is returned as a reference, never as a fake empty event.
+    async fn read_event_page(
+        &self,
+        _snapshot: &TraceEventSnapshot,
+        _cursor: Option<&str>,
+        _max_events: usize,
+        _max_bytes: usize,
+    ) -> Result<TraceEventPage> {
+        Err(crate::error::MemoryError::Unsupported("trace event paging".into()).into())
+    }
+
+    /// Read <=64KiB of one immutable event, validating its scoped row and
+    /// integrity windows. This is an explicit content request.
+    async fn read_event_content(
+        &self,
+        _reference: &TraceEventContentRef,
+        _offset: u64,
+        _limit: usize,
+    ) -> Result<TraceEventContentPage> {
+        Err(crate::error::MemoryError::Unsupported("trace event content ranges".into()).into())
+    }
 
     /// List runs for a session, newest first.
     async fn list_by_session(&self, session_id: &str) -> Result<Vec<RunSummary>>;

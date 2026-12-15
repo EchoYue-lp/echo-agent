@@ -412,7 +412,7 @@ fn word_similarity(text_a: &str, text_b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evolution::{JsonlChangeLog, SkillRollbackPreviewOutcome, SkillRollbackTarget};
+    use crate::evolution::{SkillRollbackPreviewOutcome, SkillRollbackTarget};
     use echo_state::memory::store::InMemoryStore;
     use std::collections::HashMap;
 
@@ -609,14 +609,13 @@ mod tests {
             "echo-agent-test-curator-state-{}.json",
             uuid::Uuid::new_v4()
         ));
-        let change_path = state_path.with_extension("changes.jsonl");
         let curator = Curator::new(config, state_path);
+        let (change_log, operations) =
+            crate::evolution::sqlite_audit::in_memory_evolution_owner("workspace-test")
+                .expect("in-memory evolution owner");
         let authority = Arc::new(
-            SkillMutationAuthority::open(
-                curator,
-                Arc::new(JsonlChangeLog::new(change_path).unwrap()),
-            )
-            .unwrap(),
+            SkillMutationAuthority::open_with_operations(curator, Arc::new(change_log), operations)
+                .expect("skill mutation authority"),
         );
         SkillMerger::new(authority)
     }

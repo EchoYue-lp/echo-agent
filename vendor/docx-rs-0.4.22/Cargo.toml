@@ -87,7 +87,7 @@ version = "0.2"
 optional = true
 
 [dependencies.zip]
-version = "=9.0.3"
+version = "=9.9.0"
 features = ["deflate"]
 default-features = false
 

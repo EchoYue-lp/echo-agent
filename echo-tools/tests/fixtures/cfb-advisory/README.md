@@ -4,8 +4,8 @@
 `b8ec4f09cba6aea7d8359ababc240c9ed064751b`，用于复验
 `RUSTSEC-2026-0436`。文件名保留上游名称，内容未修改，来源遵循 calamine 的 MIT 许可。
 
-- `cfb_dir_short_chunk_panic.xls`：目录尾部不足128字节；正确实现仍能读取 `Sheet1`。
-- `cfb_difat_oom.xls`：DIFAT自循环；正确实现必须有界返回错误。
+- `cfb_dir_short_chunk_panic.xls`：目录尾部不足128字节；Calamine 0.40 返回 UnexpectedEof。完整工作簿另测 Sheet1 和单元格内容。
+- `cfb_difat_oom.xls`：DIFAT 自循环，Calamine 0.40 在检查复合文件头时返回 InvalidData。
 
 测试通过公开的 `Xls::new` 读取器执行；同一测试源进入框架 `media` 测试入口。
 升级验证先在旧版仅执行短目录用例取得实际失败；旧版OOM样本仅做源码核查，

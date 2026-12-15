@@ -51,6 +51,7 @@ impl Default for CloseState {
 /// only fences new work, requests cancellation, and lets `Agent::close` wait
 /// until every accepted turn releases its lease.
 pub(crate) struct ReactAgentCloseAuthority {
+    parent: Option<Arc<Self>>,
     state: Mutex<CloseState>,
     idle: Notify,
 }
@@ -58,6 +59,7 @@ pub(crate) struct ReactAgentCloseAuthority {
 impl Default for ReactAgentCloseAuthority {
     fn default() -> Self {
         Self {
+            parent: None,
             state: Mutex::new(CloseState::default()),
             idle: Notify::new(),
         }
@@ -65,6 +67,13 @@ impl Default for ReactAgentCloseAuthority {
 }
 
 impl ReactAgentCloseAuthority {
+    pub(crate) fn projection_of(parent: Arc<Self>) -> Self {
+        Self {
+            parent: Some(parent),
+            ..Self::default()
+        }
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, CloseState> {
         self.state
             .lock()
@@ -75,6 +84,13 @@ impl ReactAgentCloseAuthority {
         self: &Arc<Self>,
         cancel: Option<CancellationToken>,
     ) -> Result<(ReactAgentTurnLease, CancellationToken)> {
+        let (parent, cancel) = match self.parent.as_ref() {
+            Some(parent) => {
+                let (lease, cancel) = parent.admit(cancel)?;
+                (Some(Box::new(lease)), Some(cancel))
+            }
+            None => (None, cancel),
+        };
         let mut state = self.lock_state();
         if let Some(unknown) = state.uncertain.values().next() {
             return Err(unknown.observation_error());
@@ -107,6 +123,7 @@ impl ReactAgentCloseAuthority {
                 turn_id,
                 active: true,
                 started: false,
+                parent,
             },
             cancel,
         ))
@@ -148,6 +165,7 @@ impl ReactAgentCloseAuthority {
 
 #[must_use]
 pub(crate) struct ReactAgentTurnLease {
+    parent: Option<Box<Self>>,
     authority: Arc<ReactAgentCloseAuthority>,
     turn_id: u64,
     active: bool,
@@ -158,11 +176,17 @@ impl ReactAgentTurnLease {
     /// Mark that the canonical turn authority now owes a terminal settlement.
     pub(crate) fn mark_started(&mut self) {
         self.started = true;
+        if let Some(parent) = self.parent.as_mut() {
+            parent.mark_started();
+        }
     }
 
     /// Release the close lease only after canonical terminal settlement.
     pub(crate) fn settle(mut self) {
         self.release(false);
+        if let Some(parent) = self.parent.take() {
+            parent.settle();
+        }
     }
 
     pub(crate) fn retain_unknown(
@@ -185,6 +209,9 @@ impl ReactAgentTurnLease {
         execution_id: Option<String>,
         resources: Box<dyn Send>,
     ) {
+        if let Some(parent) = self.parent.take() {
+            parent.retain_observed(run_id.clone(), execution_id.clone(), Box::new(()));
+        }
         let mut state = self.authority.lock_state();
         state.accepting = false;
         state.uncertain.insert(
@@ -228,6 +255,48 @@ impl Drop for ReactAgentTurnLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn projection_close_is_local_and_parent_close_retains_original_turn_drain() -> Result<()>
+    {
+        let parent = Arc::new(ReactAgentCloseAuthority::default());
+        let projection = Arc::new(ReactAgentCloseAuthority::projection_of(Arc::clone(&parent)));
+        let (parent_lease, parent_cancel) = parent.admit(None)?;
+        let (mut projected_lease, projected_cancel) = projection.admit(None)?;
+        projected_lease.mark_started();
+        projection.begin_close();
+        assert!(projected_cancel.is_cancelled());
+        assert!(!parent_cancel.is_cancelled());
+        projected_lease.settle();
+        projection.wait_until_idle().await?;
+        parent_lease.settle();
+        parent.wait_until_idle().await?;
+        let projection = Arc::new(ReactAgentCloseAuthority::projection_of(Arc::clone(&parent)));
+        let (lease, cancel) = projection.admit(None)?;
+        parent.begin_close();
+        assert!(cancel.is_cancelled());
+        lease.settle();
+        parent.wait_until_idle().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn projection_unknown_is_not_released_as_settled_by_parent_close() -> Result<()> {
+        let parent = Arc::new(ReactAgentCloseAuthority::default());
+        let projection = Arc::new(ReactAgentCloseAuthority::projection_of(Arc::clone(&parent)));
+        let (mut lease, _) = projection.admit(None)?;
+        lease.mark_started();
+        lease.retain_unknown(
+            "original-run".into(),
+            Some("projected-execution".into()),
+            Box::new(()),
+        );
+        let result = parent.wait_until_idle().await;
+        assert!(
+            matches!(result,Err(ReactError::ExecutionNotSettled { run_id, execution_id }) if run_id=="original-run" && execution_id.as_deref()==Some("projected-execution"))
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn close_cancels_only_the_agent_child_scope() -> Result<()> {

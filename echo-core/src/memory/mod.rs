@@ -21,17 +21,27 @@ pub mod types;
 pub use scope::MemoryScope;
 
 pub use conversation::{
-    Conversation, ConversationFilter, ConversationMeta, ConversationProjectionAuthority,
-    ConversationProjectionCapability, ConversationProjectionEpochReceipt,
-    ConversationProjectionEpochStatus, ConversationProjectionLifecycle, ConversationStore,
-    EnsureConversationProjectionRequest, ManagedConversationDelete,
-    ManagedConversationDeleteReceipt, ManagedConversationDeleteStatus, ManagedConversationImport,
-    ManagedConversationMetadataUpdate, ManagedConversationMetadataUpdateReceipt,
-    ManagedConversationMetadataUpdateStatus, NewConversation, PersistenceCallCapability,
-    PersistenceCallContext, StoredMessage, TranscriptProjectionApplyReceipt,
-    TranscriptProjectionApplyStatus, TranscriptProjectionBatch, TranscriptProjectionConflictKind,
-    TranscriptProjectionErrorClass, TranscriptProjectionItem, TranscriptProjectionSettlement,
-    TranscriptProjectionSettlementStatus,
+    CanonicalBlockPublicationDigest, Conversation, ConversationFilter, ConversationMeta,
+    ConversationProjectionAuthority, ConversationProjectionCapability,
+    ConversationProjectionEpochReceipt, ConversationProjectionEpochStatus,
+    ConversationProjectionLifecycle, ConversationStore, EnsureConversationProjectionRequest,
+    ManagedConversationDelete, ManagedConversationDeleteReceipt, ManagedConversationDeleteStatus,
+    ManagedConversationImport, ManagedConversationMetadataUpdate,
+    ManagedConversationMetadataUpdateReceipt, ManagedConversationMetadataUpdateStatus,
+    NewConversation, PersistenceCallCapability, PersistenceCallContext,
+    StoreHistoryConfirmedAnswer, StoreHistoryContentChunk, StoreHistoryContentRef,
+    StoreHistoryContentRequest, StoreHistoryExecutionCoordinates, StoreHistoryField,
+    StoreHistoryMessageInfo, StoreHistoryMetadataKind, StoreHistoryMetadataLookup,
+    StoreHistoryMetadataNode, StoreHistoryMetadataNodes, StoreHistoryMetadataNodesRequest,
+    StoreHistoryMetadataPage, StoreHistoryMetadataPageRequest, StoreHistoryMetadataRoot,
+    StoreHistoryMetadataSelector, StoreHistoryNativeManifest, StoreHistoryNativeSource,
+    StoreHistoryNativeView, StoreHistoryPage, StoreHistoryPageRequest, StoreHistoryPartHeader,
+    StoreHistoryPartPage, StoreHistoryPartPageRequest, StoreHistoryProviderResponseCoordinates,
+    StoreHistoryProviderSourceCoordinates, StoreHistorySnapshot, StoreHistoryToolCallHeader,
+    StoreHistoryToolCallManifest, StoreHistoryToolCallPage, StoreHistoryToolCallPageRequest,
+    StoredMessage, TranscriptProjectionApplyReceipt, TranscriptProjectionApplyStatus,
+    TranscriptProjectionBatch, TranscriptProjectionConflictKind, TranscriptProjectionErrorClass,
+    TranscriptProjectionItem, TranscriptProjectionSettlement, TranscriptProjectionSettlementStatus,
 };
 pub use embedder::Embedder;
 pub use store::{SearchMode, SearchQuery, Store, StoreItem};

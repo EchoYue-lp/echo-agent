@@ -152,6 +152,18 @@ required-features = ["subagent", "human-loop"]
 name = "demo70_scheduler"
 
 [[example]]
+name = "database_readonly"
+required-features = ["database"]
+
+[[example]]
+name = "database_development"
+required-features = ["database"]
+
+[[example]]
+name = "business_storage_injection"
+required-features = ["sqlite"]
+
+[[example]]
 name = "comprehensive_agent"
 required-features = ["testing"]
 

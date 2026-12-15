@@ -107,6 +107,14 @@ The contract sources are:
 - `demo66_context_selector.rs`
 - `demo67_progress.rs`
 
+## 宿主合同与示例证据边界
+
+这些示例面向 Framework 公共能力；独立 DAG 示例继续保留，不表示 Echo 应用仍注册或执行任务图。普通委派、稳定子会话与单次 execution 不要求 DAG。宿主在原准入处捕获作用域、owner、资源与生命周期，经行为合同传给 Framework；保活 guard 不是服务容器。
+
+`ToolExecutionScope.before_effect` 是实际工具尝试前的可选异步准入，使用最终 canonical invocation。逻辑 Start、物理准入和工具结果分别表达事实；`read_cache` 复用结果，不生成新的物理执行证明。文件片段展示不代完整 raw bytes 的 SHA，模型自报产物不代真实 isolation finalizer 的可用性和 producer 声明。Mock 模型可驱动真实工具/存储合同，但不能由此宣称真实 Provider、完整宿主装配、全部外部资源恢复或当前 GoalReady 已验收。
+
+运行前应依每个示例列明的前提准备隔离数据；数据库校验、明确资源 availability 与业务完成分开核验，不自动采用旧用户根。类型检查、示例执行、完整应用功能、性能、人工 GUI/Provider/手机/SDKHost/main CI 各保原命令和源码资格；索引或文档同步不代其中任何一项。
+
 ## Fixture Data
 
 The file-based skill fixtures used by `demo08_external_skills.rs` and

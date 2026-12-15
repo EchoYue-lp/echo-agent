@@ -1,11 +1,15 @@
 # 版本化任务图
 
+Echo 产品于 2026-11-16 已确认退出应用通用 DAG；本章继续描述 Framework 独立可选公共能力，不授予应用隐藏图模式。原能力与测试保留，应用消费退役及新源码验收分别处理。
+
 ## 概览
 
-echo-agent 将单任务、Todo 风格列表和依赖 DAG 统一表示为一个版本化任务图，
-不存在另一套任务管理状态机。
+本章描述显式提交的正式任务图：单节点或依赖 DAG 都复用同一版本化任务内核，
+不存在第二套正式任务调度器。普通工作安排中的 Todo、独立 Agent/子会话与一次
+调用不强制创建该图，不因方案获批、Todo 更新或发起委派而自动生成节点/claim。
+三层关系与调用级宿主合同见 [工作安排与 Agent 调用](task-agent-relations.md)。
 
-- `TaskRevisionService` 是唯一的 CRUD、关系、校验和版本权威。
+- `TaskRevisionService` 是正式任务图唯一的 CRUD、关系、校验和版本权威。
 - `RuntimeTaskService` 是唯一公开的依赖执行入口。
 - `TaskSpawner` 只追踪进程内后台 Future，不拥有持久任务关系。
 - Plan 是任务图之上的可编辑、版本化 artifact，不进入审批状态机。
@@ -115,7 +119,7 @@ let agent = ReactAgentBuilder::new()
 1. 校验完整快照并检测环。
 2. 根据已提交依赖和状态计算 ready frontier。
 3. 使用版本、attempt、规格 hash 和唯一 claim id 原子领取任务。
-4. 分派有界、无冲突的 Subagent wave。
+4. 分派有界、无冲突的执行 wave；具体节点由原协调 Agent 或合法 Subagent 执行，由宿主策略决定。
 5. 每个 attempt join 后立即通过 compare-and-set 结算，不等待同 wave 的其它活跃 sibling。
 6. 在 wave 边界结算 typed 取消或可恢复暂停 receipt。
 7. 在下一 safe point 重新加载，使新版本生效。
@@ -161,9 +165,10 @@ run 暂停结算必须保留已接受的单任务取消终态，checkpoint 恢�
 
 ## 投影与进度
 
-`TaskEvent` 和 `TaskProgress` 是面向消费者的投影。应用可从已提交 extension
-派生 Todo、证据和 UI 数据；下一步运行时决策始终基于通过单一 service/controller
-边界加载的已提交版本。
+`TaskEvent` 和 `TaskProgress` 是面向正式编排消费者的投影。应用可从已提交
+extension 派生节点进度、证据和 UI 数据；下一步图执行决策始终基于通过单一
+service/controller 边界加载的已提交版本。独立的普通 Todo 仅表示主模型维护的
+工作安排；勾选不提交 TaskExecution，也不证明 Agent 调用、Goal 或投递完成。
 
 公开 service 构造见 `tests/facade_smoke.rs`，确定性 controller 行为见私有
 `runtime_executor` 测试。

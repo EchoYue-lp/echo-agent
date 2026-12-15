@@ -61,6 +61,6 @@ exact marker 的查询、替换与删除通过同一中立 parser 支持 v1/v2�
 
 公开结构体字面构造需改用 `ContextProjection::replacing` 或 `versioned`；默认 placement 保留边界替换含义。示例 `context_projection_cache` 随 examples 构建。SDK 的精确 pin 独立，不自动更新；工具配对、原厂 ID、签名、权限、发布和 usage 口径均沿原权威。
 
-消费者盘点确认 SDK Host 的 `ExtensionAgentComponentProxy` 仍按其独立精确 revision `340993201cc937fc8e4783b66be399ef9f14e3d5` 构造旧二字段投影。本次不修改该 pin 或已接受的扩展 wire；将来升级 framework pin 时须同步适配构造入口，并单独决定是否向跨语言合同开放版本语义。本地框架与 Eclip 验证不构成该 SDK 新 revision 资格。官网当前没有依赖这份构造 API 的缓存说明，不新增命中率量化宣传。
+消费者盘点确认 SDK Host 的 `ExtensionAgentComponentProxy` 仍按其独立精确 revision `340993201cc937fc8e4783b66be399ef9f14e3d5` 构造旧二字段投影。本次不修改该 pin 或已接受的扩展 wire；将来升级 framework pin 时须同步适配构造入口，并单独决定是否向跨语言合同开放版本语义。本地框架与 Echo 验证不构成该 SDK 新 revision 资格。官网当前没有依赖这份构造 API 的缓存说明，不新增命中率量化宣传。
 
 固定规则仍可能使前缀冷启动。内部合同及真实 adapter 输出稳定只能证明没有内部前置重写；真实命中收益仍需相同 vendor/endpoint/protocol/model 下的连续增长 workload 对照，不能承诺固定 95%。

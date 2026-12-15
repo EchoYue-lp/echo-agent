@@ -6,6 +6,7 @@
 use echo_core::error::{MemoryError, Result};
 use echo_core::llm::types::{Message, MessageContent, Role, ToolCall};
 pub use echo_core::memory::conversation::StoredMessage;
+use echo_core::utils::canonical_json::{canonical_json_bytes, canonical_json_value_bytes};
 use sha2::{Digest, Sha256};
 
 const MESSAGE_PROJECTION_VERSION: u8 = 1;
@@ -14,7 +15,11 @@ const MESSAGE_PROJECTION_VERSION: u8 = 1;
 struct MessageProjectionMeta {
     #[serde(rename = "_echo_message_version")]
     version: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_content",
+        skip_serializing_if = "Option::is_none"
+    )]
     content: Option<MessageContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
@@ -43,6 +48,16 @@ struct MessageProjectionMeta {
     transcript_ordinal: Option<u64>,
 }
 
+fn deserialize_present_content<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<MessageContent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // A present null is the typed Empty value; only an absent field uses None.
+    <MessageContent as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 /// Typed append identity for one product transcript message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptProjectionMeta {
@@ -56,14 +71,26 @@ pub struct TranscriptProjectionMeta {
 /// the active cursor can match the same logical message before and after a
 /// projection batch is prepared.
 pub fn transcript_projection_message_digest(message: &StoredMessage) -> Result<String> {
-    let normalized = serde_json::to_vec(&(
+    let normalized = canonical_json_bytes(&(
         &message.role,
         &message.content,
-        normalized_transcript_attachments(message)?,
-        &message.tool_calls_json,
-        &message.tool_result_json,
+        normalize_json_field(normalized_transcript_attachments(message)?.as_deref())?,
+        normalize_json_field(message.tool_calls_json.as_deref())?,
+        normalize_json_field(message.tool_result_json.as_deref())?,
     ))?;
     Ok(format!("{:x}", Sha256::digest(normalized)))
+}
+
+fn normalize_json_field(raw: Option<&str>) -> Result<Option<String>> {
+    raw.map(|raw| {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Ok(raw.to_string());
+        };
+        String::from_utf8(canonical_json_value_bytes(value)?).map_err(|error| {
+            MemoryError::SerializationError(format!("invalid canonical JSON UTF-8: {error}")).into()
+        })
+    })
+    .transpose()
 }
 
 /// Project runtime Message list to persistable transcript records.
@@ -135,11 +162,11 @@ pub fn project_message(conversation_id: &str, message: &Message) -> Result<Store
     // message carries the marker, including plain text, so application
     // projections can reliably distinguish an Agent-owned transcript from a
     // UI-only bootstrap record.
-    let structured_content = matches!(
-        &message.content,
-        MessageContent::Parts(_) | MessageContent::Empty
-    )
-    .then(|| message.content.clone());
+    let structured_content = match &message.content {
+        MessageContent::Text(text) if !text.is_empty() => None,
+        // The text projection omits empty text, so metadata retains its variant.
+        content => Some(content.clone()),
+    };
     let attachments_json = Some(serde_json::to_string(&MessageProjectionMeta {
         version: MESSAGE_PROJECTION_VERSION,
         content: structured_content,
@@ -234,8 +261,8 @@ pub fn transcript_projection_meta(
 /// Return the canonical Framework attachment projection without append coordinates.
 ///
 /// This is the established runtime cursor/digest view, not a storage rewrite:
-/// consumer-owned fields are intentionally excluded. Keep this v1 normalization
-/// stable when mutating stored rows so old checkpoint hashes are not redefined.
+/// consumer-owned fields are intentionally excluded. Current cursor identities
+/// normalize JSON spelling after this logical projection is selected.
 pub fn normalized_transcript_attachments(stored: &StoredMessage) -> Result<Option<String>> {
     let Some(mut projection) = restore_projection_meta(stored)? else {
         return Ok(stored.attachments_json.clone());
@@ -372,6 +399,103 @@ pub fn restore_messages(stored: &[StoredMessage]) -> Result<Vec<Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_text_tool_messages() -> Vec<Message> {
+        let mut assistant = Message::assistant_with_tools(vec![ToolCall {
+            provider_source: None,
+            id: "empty-call".into(),
+            call_type: "function".into(),
+            function: echo_core::llm::types::FunctionCall {
+                name: "empty_tool".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        assistant.content = MessageContent::Text(String::new());
+        vec![
+            Message::user("request".into()),
+            assistant,
+            Message::tool_result("empty-call".into(), "empty_tool".into(), "result".into()),
+            Message::assistant("done".into()),
+        ]
+    }
+
+    #[test]
+    fn empty_text_tool_projection_preserves_content_variant() -> Result<()> {
+        let messages = empty_text_tool_messages();
+        let restored = restore_messages(&project_messages("empty-text", &messages)?)?;
+        assert_eq!(
+            serde_json::to_value(&restored)?,
+            serde_json::to_value(&messages)?
+        );
+        assert!(restored.get(1).is_some_and(
+            |message| matches!(&message.content, MessageContent::Text(text) if text.is_empty())
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn empty_text_tool_file_and_sqlite_cold_roundtrip() -> Result<()> {
+        use echo_core::memory::conversation::{ConversationStore, NewConversation};
+        for backend in ["file", "sqlite"] {
+            let root =
+                std::env::temp_dir().join(format!("empty-tool-{backend}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root)?;
+            let open = || -> Result<Box<dyn ConversationStore>> {
+                if backend == "file" {
+                    Ok(Box::new(
+                        crate::memory::file_conversation::FileConversationStore::new(
+                            root.join("file"),
+                        )?,
+                    ))
+                } else {
+                    Ok(Box::new(
+                        crate::memory::sqlite_conversation::SqliteConversationStore::new(
+                            root.join("sqlite.db"),
+                        )?,
+                    ))
+                }
+            };
+            let store = open()?;
+            store
+                .create_conversation(NewConversation {
+                    conversation_id: "empty-text".into(),
+                    user_id: "local".into(),
+                    agent_type: None,
+                    title: None,
+                })
+                .await?;
+            let messages = empty_text_tool_messages();
+            store
+                .save_messages("empty-text", &project_messages("empty-text", &messages)?)
+                .await?;
+            drop(store);
+            let reopened = open()?;
+            let loaded = reopened.get_messages("empty-text").await?;
+            let restored = restore_messages(&loaded)?;
+            assert_eq!(
+                serde_json::to_value(&restored)?,
+                serde_json::to_value(&messages)?,
+                "{backend} cold restore"
+            );
+            drop(reopened);
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_fingerprint_survives_current_json_container_serialization() -> Result<()> {
+        let mut message = project_message("logical-cursor", &Message::assistant("text".into()))?;
+        message.tool_calls_json = Some(
+            r#"[{"id":"call","type":"function","function":{"name":"tool","arguments":"{\"n\":9007199254740993}"}}]"#.into(),
+        );
+        message.tool_result_json = Some(r#"{"tool_call_id":"call","name":"tool"}"#.into());
+        let before = transcript_projection_message_digest(&message)?;
+        let cold: StoredMessage = serde_json::from_slice(&serde_json::to_vec(&message)?)?;
+        assert_eq!(before, transcript_projection_message_digest(&cold)?);
+        Ok(())
+    }
 
     #[test]
     fn projection_round_trips_empty_content_and_message_identity() -> Result<()> {

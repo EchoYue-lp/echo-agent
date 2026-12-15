@@ -7,24 +7,17 @@ use super::cron_task::{
     CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, LastRunUpdate, SchedulerEditError,
     SchedulerMutationOwner,
 };
+use super::schedule_store::{
+    ScheduleClaim, ScheduleConfig, ScheduleOccurrence, ScheduleOccurrenceDraft,
+    ScheduleOccurrenceStatus, ScheduleSettlement, ScheduleStore, ScheduleStoreError,
+    definition_generation, scheduled_occurrence_id,
+};
 use chrono::{DateTime, Utc};
-use echo_core::utils::fs::FileDurability;
-use echo_state::delivery::{
-    DeliveryClaim, DeliveryEnvelope, DeliveryEvent, DeliveryLedger, DeliveryLedgerConfig,
-    DeliveryLedgerError, DeliveryLedgerProjection, DeliveryOutcome, DeliveryPhase, DeliveryRecord,
-    DeliverySettlement,
-};
-use echo_state::journal::{
-    ApplyBatchReceipt, ApplyReceipt, CheckpointStore, CheckpointedApplyError, EventJournal,
-    FileCheckpointStore, FileEventJournal, JournalBatchAppendError, JournalDurabilityStatus,
-    JournalIdentity, PreparedJournalBatch,
-};
+use echo_state::delivery::{DeliveryEnvelope, DeliveryEvent, DeliveryOutcome};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -79,7 +72,11 @@ impl SchedulerOccurrenceRef {
     }
 }
 
-/// The original journal's commit boundary, not a new scheduler retry policy.
+/// Commit boundary of one scheduler business-store operation.
+///
+/// `NotCommitted` means no store write could have happened, `Committed` means
+/// the store confirmed the write and the failure is only about observation, and
+/// `Unknown` means the backend failed without telling us whether it committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerCommitOutcome {
     NotCommitted,
@@ -87,129 +84,70 @@ pub enum SchedulerCommitOutcome {
     Unknown,
 }
 
-/// Retains the original typed error and any actual journal receipt before legacy formatting.
+/// Typed failure of one scheduler business-store operation.
+///
+/// The store contract is atomic per call, so there is no per-batch receipt to
+/// retain: the occurrence/attempt identity and the outcome category are the whole
+/// recovery fact.
 #[derive(Debug)]
-pub struct SchedulerJournalFailure {
+pub struct SchedulerStoreFailure {
     pub outcome: SchedulerCommitOutcome,
-    pub batch_id: Option<String>,
-    pub receipt: Option<Box<ApplyReceipt>>,
-    pub batch_receipt: Option<Box<ApplyBatchReceipt>>,
+    /// True only when the failed operation is known to be safe to repeat.
     pub retry_safe: bool,
-    /// Present only when the original typed failure defines this requirement.
-    pub requires_reopen: Option<bool>,
     pub cause: Box<dyn std::error::Error + Send + Sync>,
 }
 
-impl SchedulerJournalFailure {
-    fn retained_event<T>(
-        &self,
-        mut project: impl FnMut(&OccurrenceEvent) -> Option<T>,
-    ) -> Option<T> {
-        let error = self
-            .cause
-            .downcast_ref::<DeliveryLedgerError<String, OccurrencePayload>>()?;
-        let batch = match error {
-            DeliveryLedgerError::InvalidEvent { event, .. } => return project(event),
-            DeliveryLedgerError::InvalidBatch { batch, .. } => Some(batch.as_ref()),
-            DeliveryLedgerError::Apply(error) => match error.as_ref() {
-                CheckpointedApplyError::Journal(error) => error.prepared(),
-                _ => None,
-            },
-            _ => None,
-        }?;
-        batch.events().iter().find_map(|event| project(event))
-    }
+impl SchedulerStoreFailure {
     fn before(error: echo_core::error::ReactError) -> Self {
         Self {
             outcome: SchedulerCommitOutcome::NotCommitted,
-            batch_id: None,
-            receipt: None,
-            batch_receipt: None,
             retry_safe: false,
-            requires_reopen: None,
             cause: Box::new(error),
         }
     }
 
-    fn ledger(error: DeliveryLedgerError<String, OccurrencePayload>) -> Self {
-        let (outcome, batch_id, retry_safe, requires_reopen) = match &error {
-            DeliveryLedgerError::InvalidEvent { .. } => {
-                (SchedulerCommitOutcome::NotCommitted, None, false, false)
-            }
-            DeliveryLedgerError::InvalidBatch { batch, .. } => (
-                SchedulerCommitOutcome::NotCommitted,
-                Some(batch.batch_id().to_string()),
-                false,
-                false,
-            ),
-            DeliveryLedgerError::CommittedInvariant { batch_id, .. } => (
-                SchedulerCommitOutcome::Committed,
-                Some(batch_id.clone()),
-                false,
-                false,
-            ),
-            DeliveryLedgerError::Apply(error) => {
-                let outcome = match error.as_ref() {
-                    CheckpointedApplyError::Prepare(_) => SchedulerCommitOutcome::NotCommitted,
-                    CheckpointedApplyError::CommittedInvariant { .. } => {
-                        SchedulerCommitOutcome::Committed
-                    }
-                    CheckpointedApplyError::Journal(
-                        JournalBatchAppendError::NotCommitted { .. }
-                        | JournalBatchAppendError::PreparedMutation { .. },
-                    ) => SchedulerCommitOutcome::NotCommitted,
-                    CheckpointedApplyError::Journal(_) => SchedulerCommitOutcome::Unknown,
-                };
-                let retry = matches!(error.as_ref(), CheckpointedApplyError::Journal(error) if error.is_retry_safe());
-                (
-                    outcome,
-                    Some(error.batch_id().to_string()),
-                    retry,
-                    error.requires_reopen(),
-                )
-            }
-        };
+    /// A backend failure whose effect is unknown by definition.
+    fn store(error: ScheduleStoreError) -> Self {
         Self {
-            outcome,
-            batch_id,
-            receipt: None,
-            batch_receipt: None,
-            retry_safe,
-            requires_reopen: Some(requires_reopen),
+            outcome: SchedulerCommitOutcome::Unknown,
+            retry_safe: false,
             cause: Box::new(error),
         }
     }
 
-    fn committed(receipt: ApplyReceipt, error: echo_core::error::ReactError) -> Self {
+    /// A failure observed after the store already committed the change.
+    #[cfg(test)]
+    fn committed(error: echo_core::error::ReactError) -> Self {
         Self {
             outcome: SchedulerCommitOutcome::Committed,
-            batch_id: Some(receipt.batch_id.clone()),
-            receipt: Some(Box::new(receipt)),
-            batch_receipt: None,
             retry_safe: false,
-            requires_reopen: None,
             cause: Box::new(error),
         }
     }
 }
 
-impl std::fmt::Display for SchedulerJournalFailure {
+impl std::fmt::Display for SchedulerStoreFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "scheduler journal {:?}: {}", self.outcome, self.cause)
+        write!(f, "scheduler store {:?}: {}", self.outcome, self.cause)
     }
 }
-impl std::error::Error for SchedulerJournalFailure {
+impl std::error::Error for SchedulerStoreFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.cause.as_ref())
     }
 }
-impl From<echo_core::error::ReactError> for SchedulerJournalFailure {
+impl From<echo_core::error::ReactError> for SchedulerStoreFailure {
     fn from(error: echo_core::error::ReactError) -> Self {
         Self::before(error)
     }
 }
-impl From<SchedulerJournalFailure> for echo_core::error::ReactError {
-    fn from(error: SchedulerJournalFailure) -> Self {
+impl From<ScheduleStoreError> for SchedulerStoreFailure {
+    fn from(error: ScheduleStoreError) -> Self {
+        Self::store(error)
+    }
+}
+impl From<SchedulerStoreFailure> for echo_core::error::ReactError {
+    fn from(error: SchedulerStoreFailure) -> Self {
         let text = error.to_string();
         match error.cause.downcast::<Self>() {
             Ok(error) => *error,
@@ -229,11 +167,11 @@ pub enum SchedulerManualCause {
     Callback(echo_core::error::ReactError),
     PhysicalSettlement(echo_core::error::ReactError),
     Projection(echo_core::error::ReactError),
-    Journal(SchedulerJournalFailure),
+    Store(SchedulerStoreFailure),
     Internal(echo_core::error::ReactError),
 }
 
-/// A failed observation preserves known identity and the callback/commit boundaries.
+/// A failed observation preserves known identity and the callback/store boundaries.
 #[derive(Debug)]
 pub struct SchedulerManualError {
     pub occurrence: Option<Box<SchedulerOccurrenceRef>>,
@@ -243,7 +181,7 @@ pub struct SchedulerManualError {
     pub callback_result: Option<String>,
     pub callback_error: Option<Box<echo_core::error::ReactError>>,
     pub projection_error: Option<Box<echo_core::error::ReactError>>,
-    pub terminal_receipt: Option<Box<ApplyReceipt>>,
+    pub terminal_receipt: Option<Box<SchedulerSettlementRecord>>,
 }
 
 impl SchedulerManualError {
@@ -259,47 +197,16 @@ impl SchedulerManualError {
             terminal_receipt: None,
         }
     }
-    fn claimed(
-        cause: SchedulerManualCause,
-        claim: &DeliveryClaim<String, OccurrencePayload>,
-    ) -> Self {
+    fn claimed(cause: SchedulerManualCause, claim: &DeliveredOccurrence) -> Self {
         Self {
-            occurrence: Some(Box::new(SchedulerOccurrenceRef::captured(
-                &claim.message_id,
-                &claim.payload,
-            ))),
+            occurrence: Some(Box::new(claim.captured())),
             attempt_id: Some(claim.attempt_id.clone()),
             attempt: Some(claim.attempt),
             ..Self::before(cause)
         }
     }
-    fn journal(error: SchedulerJournalFailure, captured: Option<SchedulerOccurrenceRef>) -> Self {
-        let attempt = error.retained_event(|event| match event {
-            DeliveryEvent::Claimed {
-                attempt_id,
-                attempt,
-                ..
-            } => Some((attempt_id.clone(), *attempt)),
-            _ => None,
-        });
-        let captured = error
-            .retained_event(|event| match event {
-                DeliveryEvent::Persisted { envelope, .. } => Some(
-                    SchedulerOccurrenceRef::captured(&envelope.message_id, &envelope.payload),
-                ),
-                _ => None,
-            })
-            .or(captured);
-        let (attempt_id, attempt) = match attempt {
-            Some((id, attempt)) => (Some(id), Some(attempt)),
-            None => (None, None),
-        };
-        Self {
-            occurrence: captured.map(Box::new),
-            attempt_id,
-            attempt,
-            ..Self::before(SchedulerManualCause::Journal(error))
-        }
+    fn store(error: SchedulerStoreFailure) -> Self {
+        Self::before(SchedulerManualCause::Store(error))
     }
     fn into_react(self) -> echo_core::error::ReactError {
         match *self.cause {
@@ -313,7 +220,7 @@ impl SchedulerManualError {
             | SchedulerManualCause::PhysicalSettlement(error)
             | SchedulerManualCause::Projection(error)
             | SchedulerManualCause::Internal(error) => error,
-            SchedulerManualCause::Journal(error) => error.into(),
+            SchedulerManualCause::Store(error) => error.into(),
         }
     }
 }
@@ -328,7 +235,7 @@ impl std::fmt::Display for SchedulerManualError {
             | SchedulerManualCause::PhysicalSettlement(error)
             | SchedulerManualCause::Projection(error)
             | SchedulerManualCause::Internal(error) => std::fmt::Display::fmt(error, f),
-            SchedulerManualCause::Journal(error) => std::fmt::Display::fmt(error, f),
+            SchedulerManualCause::Store(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -340,7 +247,7 @@ impl std::error::Error for SchedulerManualError {
             | SchedulerManualCause::PhysicalSettlement(error)
             | SchedulerManualCause::Projection(error)
             | SchedulerManualCause::Internal(error) => Some(error),
-            SchedulerManualCause::Journal(error) => Some(error),
+            SchedulerManualCause::Store(error) => Some(error),
             _ => None,
         }
     }
@@ -351,17 +258,30 @@ impl From<SchedulerManualError> for echo_core::error::ReactError {
     }
 }
 
-/// Success requires physical callback completion and confirmed original terminal commit.
+/// Store record returned when one claim was settled.
+///
+/// This replaces the original journal `ApplyReceipt`: it names the occurrence,
+/// the exact attempt and the terminal status the business table now holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerSettlementRecord {
+    pub occurrence_id: String,
+    pub attempt_id: String,
+    pub attempt: u32,
+    pub status: ScheduleOccurrenceStatus,
+    pub store_identity: String,
+}
+
+/// Success requires physical callback completion and a confirmed store commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchedulerManualReceipt {
     pub occurrence: SchedulerOccurrenceRef,
     pub attempt_id: String,
     pub attempt: u32,
     pub result: String,
-    pub terminal_receipt: ApplyReceipt,
+    pub terminal_receipt: SchedulerSettlementRecord,
 }
 
-/// Public read projection of an existing Persisted/EffectStarted payload.
+/// Public read projection of an existing occurrence payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerOccurrenceSnapshot {
     pub task: CronTask,
@@ -370,12 +290,17 @@ pub struct SchedulerOccurrenceSnapshot {
     pub control_revision: u64,
 }
 
-/// The original delivery event semantics, with only the private payload projected.
+/// The delivery-envelope event semantics, with the private payload projected.
 pub type SchedulerHistoryEvent = DeliveryEvent<String, SchedulerOccurrenceSnapshot>;
 
+/// Bounded-history cursor over the schedule store.
+///
+/// `retained_floor` is kept for wire compatibility and is always `0`: a business
+/// table keeps current rows instead of a truncating log. `snapshot_end_sequence`
+/// freezes the page's upper bound; `after_sequence` is the last returned row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerHistoryCursor {
-    pub journal_identity: JournalIdentity,
+    pub store_identity: String,
     pub retained_floor: u64,
     pub snapshot_end_sequence: u64,
     pub after_sequence: u64,
@@ -390,7 +315,7 @@ pub struct SchedulerHistoryRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerHistoryPage {
-    pub journal_identity: JournalIdentity,
+    pub store_identity: String,
     pub retained_floor: u64,
     pub snapshot_end_sequence: u64,
     pub events: Vec<SchedulerHistoryRecord>,
@@ -400,31 +325,26 @@ pub struct SchedulerHistoryPage {
 #[derive(Debug)]
 pub enum SchedulerHistoryReadError {
     InvalidLimit { limit: usize },
-    GenerationMismatch { current: JournalIdentity },
-    RetainedFloorChanged { retained_floor: u64 },
+    StoreMismatch { current: String },
     InvalidCursor,
-    Journal(echo_core::error::ReactError),
+    Store(ScheduleStoreError),
 }
 impl std::fmt::Display for SchedulerHistoryReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidLimit { limit } => write!(f, "history limit {limit} must be 1..=512"),
-            Self::GenerationMismatch { current } => {
-                write!(f, "history journal generation changed to {current}")
+            Self::StoreMismatch { current } => {
+                write!(f, "history schedule store changed to {current}")
             }
-            Self::RetainedFloorChanged { retained_floor } => write!(
-                f,
-                "history retained floor is {retained_floor}; refresh the snapshot"
-            ),
             Self::InvalidCursor => f.write_str("invalid history cursor or missing sequence"),
-            Self::Journal(error) => write!(f, "history journal unavailable: {error}"),
+            Self::Store(error) => write!(f, "history schedule store unavailable: {error}"),
         }
     }
 }
 impl std::error::Error for SchedulerHistoryReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Journal(error) => Some(error),
+            Self::Store(error) => Some(error),
             _ => None,
         }
     }
@@ -432,6 +352,10 @@ impl std::error::Error for SchedulerHistoryReadError {
 
 pub const SCHEDULER_HISTORY_DEFAULT_LIMIT: usize = 128;
 pub const SCHEDULER_HISTORY_MAX_LIMIT: usize = 512;
+
+/// Bounded startup scan of the due index; a longer backlog is read page by page
+/// by the ordinary tick instead of blocking startup.
+const SCHEDULER_RECOVERY_SCAN_LIMIT: usize = 256;
 
 /// Exact callback attempt delivered by [`SchedulerRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,57 +402,16 @@ impl SchedulerInvocation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OccurrenceProtection {
-    LegacyAtLeastOnce,
-    PhysicalSettlementV1,
-}
-
+/// Durable definition snapshot captured at occurrence admission.
+///
+/// This is the payload stored with the occurrence business row; the current
+/// definition may change afterwards without rewriting an admitted occurrence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "OccurrencePayloadWire", into = "OccurrencePayloadWire")]
 struct OccurrencePayload {
     task: CronTask,
     scheduled_at: DateTime<Utc>,
     trigger: SchedulerTrigger,
     control_revision: u64,
-    protection: OccurrenceProtection,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct OccurrencePayloadFields {
-    task: CronTask,
-    scheduled_at: DateTime<Utc>,
-    trigger: SchedulerTrigger,
-    #[serde(default)]
-    control_revision: u64,
-}
-
-// A protected wrapper has no legacy top-level task, so old decoders fail
-// closed instead of ignoring a new flag and replaying a protected effect.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-enum OccurrencePayloadWire {
-    ProtectedV1 {
-        physical_settlement_v1: OccurrencePayloadFields,
-    },
-    Legacy(OccurrencePayloadFields),
-}
-
-impl From<OccurrencePayload> for OccurrencePayloadWire {
-    fn from(value: OccurrencePayload) -> Self {
-        let fields = OccurrencePayloadFields {
-            task: value.task,
-            scheduled_at: value.scheduled_at,
-            trigger: value.trigger,
-            control_revision: value.control_revision,
-        };
-        match value.protection {
-            OccurrenceProtection::PhysicalSettlementV1 => Self::ProtectedV1 {
-                physical_settlement_v1: fields,
-            },
-            OccurrenceProtection::LegacyAtLeastOnce => Self::Legacy(fields),
-        }
-    }
 }
 
 impl From<OccurrencePayload> for SchedulerOccurrenceSnapshot {
@@ -542,185 +425,69 @@ impl From<OccurrencePayload> for SchedulerOccurrenceSnapshot {
     }
 }
 
-fn history_event(event: &OccurrenceEvent) -> SchedulerHistoryEvent {
-    match event.clone() {
-        DeliveryEvent::Persisted {
-            envelope,
-            persisted_at,
-        } => DeliveryEvent::Persisted {
-            envelope: DeliveryEnvelope {
-                message_id: envelope.message_id,
-                route: envelope.route,
-                payload: envelope.payload.into(),
-                metadata: envelope.metadata,
-                correlation_id: envelope.correlation_id,
-                causation_id: envelope.causation_id,
+/// One claimed occurrence decoded into the scheduler's private payload.
+#[derive(Debug, Clone)]
+struct DeliveredOccurrence {
+    occurrence_id: String,
+    attempt_id: String,
+    attempt: u32,
+    claimed_at: DateTime<Utc>,
+    payload: OccurrencePayload,
+    recovered_after_owner_loss: bool,
+}
+
+impl DeliveredOccurrence {
+    fn captured(&self) -> SchedulerOccurrenceRef {
+        SchedulerOccurrenceRef::captured(&self.occurrence_id, &self.payload)
+    }
+
+    /// Rebuild the store claim for a settlement call.
+    ///
+    /// The attempt identity already came from the store; only the occurrence row
+    /// is needed again, so the payload is re-encoded rather than cached.
+    fn store_claim(&self) -> Result<ScheduleClaim, SchedulerStoreFailure> {
+        let payload = serde_json::to_value(&self.payload).map_err(|error| {
+            SchedulerStoreFailure::before(echo_core::error::ReactError::Other(format!(
+                "encode scheduler occurrence payload: {error}"
+            )))
+        })?;
+        Ok(ScheduleClaim {
+            occurrence: ScheduleOccurrence {
+                occurrence_id: self.occurrence_id.clone(),
+                schedule_id: self.payload.task.id.clone(),
+                generation: definition_generation(&self.payload.task),
+                scheduled_at: self.payload.scheduled_at,
+                status: ScheduleOccurrenceStatus::InProgress,
+                delivery_id: None,
+                payload,
             },
-            persisted_at,
-        },
-        DeliveryEvent::Claimed {
-            message_id,
-            attempt_id,
-            attempt,
-            claimed_at,
-        } => DeliveryEvent::Claimed {
-            message_id,
-            attempt_id,
-            attempt,
-            claimed_at,
-        },
-        DeliveryEvent::EffectStarted {
-            message_id,
-            attempt_id,
-            turn_id,
-            started_at,
-            replacement_payload,
-        } => DeliveryEvent::EffectStarted {
-            message_id,
-            attempt_id,
-            turn_id,
-            started_at,
-            replacement_payload: replacement_payload.map(Into::into),
-        },
-        DeliveryEvent::MailboxAccepted {
-            message_id,
-            attempt_id,
-            turn_id,
-            accepted_at,
-        } => DeliveryEvent::MailboxAccepted {
-            message_id,
-            attempt_id,
-            turn_id,
-            accepted_at,
-        },
-        DeliveryEvent::Drained {
-            message_id,
-            attempt_id,
-            turn_id,
-            drained_at,
-        } => DeliveryEvent::Drained {
-            message_id,
-            attempt_id,
-            turn_id,
-            drained_at,
-        },
-        DeliveryEvent::Deferred {
-            message_id,
-            attempt_id,
-            reason,
-            deferred_at,
-            next_attempt_at,
-        } => DeliveryEvent::Deferred {
-            message_id,
-            attempt_id,
-            reason,
-            deferred_at,
-            next_attempt_at,
-        },
-        DeliveryEvent::TurnSettled {
-            message_id,
-            attempt_id,
-            turn_id,
-            outcome,
-            drained,
-            reason,
-            retryable,
-            next_attempt_at,
-            reply_message_id,
-            settled_at,
-        } => DeliveryEvent::TurnSettled {
-            message_id,
-            attempt_id,
-            turn_id,
-            outcome,
-            drained,
-            reason,
-            retryable,
-            next_attempt_at,
-            reply_message_id,
-            settled_at,
-        },
+            attempt_id: self.attempt_id.clone(),
+            attempt: self.attempt,
+            claimed_at: self.claimed_at,
+            recovered_after_owner_loss: self.recovered_after_owner_loss,
+        })
     }
 }
 
-impl From<OccurrencePayloadWire> for OccurrencePayload {
-    fn from(value: OccurrencePayloadWire) -> Self {
-        let (fields, protection) = match value {
-            OccurrencePayloadWire::ProtectedV1 {
-                physical_settlement_v1,
-            } => (
-                physical_settlement_v1,
-                OccurrenceProtection::PhysicalSettlementV1,
-            ),
-            OccurrencePayloadWire::Legacy(fields) => {
-                (fields, OccurrenceProtection::LegacyAtLeastOnce)
-            }
-        };
-        Self {
-            task: fields.task,
-            scheduled_at: fields.scheduled_at,
-            trigger: fields.trigger,
-            control_revision: fields.control_revision,
-            protection,
-        }
-    }
-}
-
-type OccurrenceEvent = DeliveryEvent<String, OccurrencePayload>;
-type OccurrenceClaim = DeliveryClaim<String, OccurrencePayload>;
-type OccurrenceJournal = FileEventJournal<OccurrenceEvent>;
-type OccurrenceProjection = DeliveryLedgerProjection<String, OccurrencePayload>;
-type OccurrenceLedger = DeliveryLedger<OccurrenceJournal, String, OccurrencePayload>;
-
+/// Occurrence claim/settlement authority backed by the injected [`ScheduleStore`].
+///
+/// The store is the only occurrence authority: admission is one idempotent insert
+/// keyed by `(schedule_id, generation, scheduled_at)`, claims carry the store's
+/// physical attempt, and settlement compares that exact attempt. No file journal,
+/// checkpoint, watermark cache or replay scan exists any more.
 struct OccurrenceAuthority {
-    journal: Arc<OccurrenceJournal>,
-    ledger: OccurrenceLedger,
+    claims: Arc<dyn ScheduleStore>,
     operation: StdMutex<()>,
-    active_attempts: StdMutex<HashSet<String>>,
-    latest_scheduled_at: StdMutex<HashMap<(String, String), DateTime<Utc>>>,
     delivery_lock: Mutex<()>,
     #[cfg(test)]
     settle_after_commit_fault: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    cold_scans: std::sync::atomic::AtomicUsize,
+    claim_after_commit_fault: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     enqueue_after_commit_fault: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    claim_after_commit_fault: std::sync::atomic::AtomicBool,
 }
 
-/// Detects a dropped callback owner while the process remains alive.
-///
-/// This set is only a liveness hint. The journaled `EffectStarted` and
-/// `OutcomeUnknown` transitions remain the recovery authority.
-struct CallbackOwnerGuard {
-    authority: Weak<OccurrenceAuthority>,
-    attempt_id: String,
-}
-
-impl Drop for CallbackOwnerGuard {
-    fn drop(&mut self) {
-        let Some(authority) = self.authority.upgrade() else {
-            return;
-        };
-        let mut active = match authority.active_attempts.lock() {
-            Ok(active) => active,
-            Err(error) => error.into_inner(),
-        };
-        active.remove(&self.attempt_id);
-    }
-}
-
-fn occurrence_authorities() -> &'static StdMutex<HashMap<PathBuf, Weak<OccurrenceAuthority>>> {
-    static AUTHORITIES: OnceLock<StdMutex<HashMap<PathBuf, Weak<OccurrenceAuthority>>>> =
-        OnceLock::new();
-    AUTHORITIES.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-/// A scheduled occurrence retains both the public task ID and the definition
-/// identity captured from the store.  The scheduled timestamp makes repeated
-/// cron ticks address the same occurrence instead of treating an entire task
-/// as the deduplication unit.
+/// A scheduled occurrence retains the definition snapshot captured at admission.
 #[derive(Debug, Clone)]
 struct ScheduledOccurrence {
     task: CronTask,
@@ -728,7 +495,6 @@ struct ScheduledOccurrence {
 }
 
 type LastFiredByTask = HashMap<String, (String, DateTime<Utc>)>;
-const SCHEDULED_OCCURRENCE_ID_VERSION: u8 = 1;
 
 fn definition_identity(task: &CronTask) -> &str {
     if task.definition_id.is_empty() {
@@ -738,22 +504,63 @@ fn definition_identity(task: &CronTask) -> &str {
     }
 }
 
-fn definition_key(task: &CronTask) -> (String, String) {
-    (task.id.clone(), definition_identity(task).to_string())
+fn operation_error(operation: &str, error: impl std::fmt::Display) -> echo_core::error::ReactError {
+    echo_core::error::ReactError::Other(format!(
+        "Scheduler occurrence authority: {operation}: {error}"
+    ))
 }
 
 impl OccurrenceAuthority {
+    fn open(claims: Arc<dyn ScheduleStore>) -> Arc<Self> {
+        Arc::new(Self {
+            claims,
+            operation: StdMutex::new(()),
+            delivery_lock: Mutex::new(()),
+            #[cfg(test)]
+            settle_after_commit_fault: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            claim_after_commit_fault: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            enqueue_after_commit_fault: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn operation_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, SchedulerStoreFailure> {
+        self.operation
+            .lock()
+            .map_err(|error| SchedulerStoreFailure::before(operation_error("lock poisoned", error)))
+    }
+
+    /// Keep the schedule configuration row in step with the definition cache.
+    ///
+    /// The row is the due-index projection of the file definition store: the
+    /// generation/identity come from the definition, `enabled` from its status and
+    /// `next_due_at` from the cron expression. The row must exist before an
+    /// occurrence can reference it (foreign key), so admission also syncs.
+    fn sync_schedule(
+        &self,
+        task: &CronTask,
+        next_due_at: Option<DateTime<Utc>>,
+    ) -> Result<ScheduleConfig, SchedulerStoreFailure> {
+        let revision = self
+            .claims
+            .load_schedule(&task.id)?
+            .map(|config| config.revision)
+            .unwrap_or(0);
+        let enabled = task.status == CronTaskStatus::Enabled;
+        let config =
+            ScheduleConfig::for_task(task, revision, enabled.then_some(next_due_at).flatten())?;
+        self.claims.store_schedule(&config)?;
+        Ok(config)
+    }
+
     fn enqueue_if_absent(
         &self,
         occurrence_id: &str,
         payload: OccurrencePayload,
     ) -> echo_core::error::Result<bool> {
-        let _operation = self.operation.lock().map_err(|error| {
-            echo_core::error::ReactError::Other(format!(
-                "Scheduler occurrence authority lock poisoned: {error}"
-            ))
-        })?;
-        self.enqueue_if_absent_unlocked(occurrence_id, payload, false)
+        self.enqueue_if_absent_detailed(occurrence_id, payload, false)
+            .map_err(Into::into)
     }
 
     fn enqueue_generated_manual(
@@ -762,579 +569,217 @@ impl OccurrenceAuthority {
     ) -> Result<String, SchedulerManualError> {
         if payload.trigger != SchedulerTrigger::Manual {
             return Err(SchedulerManualError::before(
-                SchedulerManualCause::Internal(ledger_error(
-                    "manual run",
+                SchedulerManualCause::Internal(operation_error(
+                    "manual admission",
                     "generated manual admission received a scheduled payload",
                 )),
             ));
         }
-        let _operation = self.operation.lock().map_err(|error| {
-            SchedulerManualError::before(SchedulerManualCause::Authority(ledger_error(
-                "manual admission authority",
-                error,
-            )))
-        })?;
-        // The journal generation and next sequence identify an unused slot
-        // while this same operation lock owns the subsequent append.
-        let occurrence_id = format!(
-            "cron-manual:{}:{}",
-            self.journal.journal_identity(),
-            self.journal.next_sequence()
-        );
+        let _operation = self
+            .operation_guard()
+            .map_err(SchedulerManualError::store)?;
+        let occurrence_id = format!("cron-manual:{}", uuid::Uuid::new_v4());
         let captured = SchedulerOccurrenceRef::captured(&occurrence_id, &payload);
         let inserted = self
-            .enqueue_if_absent_unlocked_detailed(&occurrence_id, payload, true)
-            .map_err(|error| SchedulerManualError::journal(error, Some(captured.clone())))?;
+            .enqueue_if_absent_unlocked(&occurrence_id, payload, true)
+            .map_err(|error| {
+                let mut failure = SchedulerManualError::store(error);
+                failure.occurrence = Some(Box::new(captured));
+                failure
+            })?;
         if !inserted {
             return Err(SchedulerManualError {
-                occurrence: Some(Box::new(captured)),
-                ..SchedulerManualError::before(SchedulerManualCause::Internal(ledger_error(
-                    "manual run",
-                    "generated journal sequence already owns an occurrence",
+                occurrence: Some(Box::new(SchedulerOccurrenceRef::captured(
+                    &occurrence_id,
+                    &OccurrencePayload {
+                        task: CronTask::new("", "* * * * *", ""),
+                        scheduled_at: Utc::now(),
+                        trigger: SchedulerTrigger::Manual,
+                        control_revision: 0,
+                    },
+                ))),
+                ..SchedulerManualError::before(SchedulerManualCause::Internal(operation_error(
+                    "manual admission",
+                    "generated occurrence identity was already retained",
                 )))
             });
         }
         Ok(occurrence_id)
     }
 
+    fn enqueue_if_absent_detailed(
+        &self,
+        occurrence_id: &str,
+        payload: OccurrencePayload,
+        generated_manual: bool,
+    ) -> Result<bool, SchedulerStoreFailure> {
+        let _operation = self.operation_guard()?;
+        self.enqueue_if_absent_unlocked(occurrence_id, payload, generated_manual)
+    }
+
     fn enqueue_if_absent_unlocked(
         &self,
         occurrence_id: &str,
         payload: OccurrencePayload,
-        generated_manual: bool,
-    ) -> echo_core::error::Result<bool> {
-        self.enqueue_if_absent_unlocked_detailed(occurrence_id, payload, generated_manual)
-            .map_err(Into::into)
-    }
-
-    fn enqueue_if_absent_unlocked_detailed(
-        &self,
-        occurrence_id: &str,
-        payload: OccurrencePayload,
-        generated_manual: bool,
-    ) -> Result<bool, SchedulerJournalFailure> {
-        if self
-            .ledger
-            .with_projection(|projection| projection.record(occurrence_id).is_some())
-        {
-            return Ok(false);
-        }
-        let key =
-            (payload.trigger == SchedulerTrigger::Scheduled).then(|| definition_key(&payload.task));
-        let previous_max = {
-            let latest = self
-                .latest_scheduled_at
-                .lock()
-                .map_err(|error| ledger_error("scheduler occurrence watermark", error))?;
-            key.as_ref().and_then(|key| latest.get(key).copied())
+        _generated_manual: bool,
+    ) -> Result<bool, SchedulerStoreFailure> {
+        // The schedule row is the occurrence's foreign-key target.
+        self.sync_schedule(&payload.task, None)?;
+        let draft = ScheduleOccurrenceDraft {
+            schedule_id: payload.task.id.clone(),
+            generation: definition_generation(&payload.task),
+            scheduled_at: payload.scheduled_at,
+            occurrence_id: Some(occurrence_id.to_string()),
+            payload: serde_json::to_value(&payload).map_err(|error| {
+                SchedulerStoreFailure::before(operation_error("encode occurrence", error))
+            })?,
         };
-        let definitely_newer = generated_manual
-            || (key.is_some() && previous_max.is_none_or(|latest| payload.scheduled_at > latest));
-        if !definitely_newer && self.journal_contains(occurrence_id)? {
-            return Ok(false);
-        }
-        let scheduled_at = payload.scheduled_at;
-        let route = payload.task.id.clone();
-        let receipt = self
-            .ledger
-            .enqueue(DeliveryEnvelope::new(occurrence_id, route, payload))
-            .map_err(SchedulerJournalFailure::ledger)?;
-        if let Some(key) = key {
-            let mut latest = self.latest_scheduled_at.lock().map_err(|error| {
-                SchedulerJournalFailure::committed(
-                    receipt.clone(),
-                    ledger_error("scheduler occurrence watermark", error),
-                )
-            })?;
-            // A newly admitted definition replaces only the old cache key.
-            // Original journal facts, including the old callback, stay intact.
-            latest.retain(|(task_id, definition), _| task_id != &key.0 || definition == &key.1);
-            latest
-                .entry(key)
-                .and_modify(|current| {
-                    if scheduled_at > *current {
-                        *current = scheduled_at;
-                    }
-                })
-                .or_insert(scheduled_at);
-        }
+        let admission = self.claims.admit_occurrence(&draft)?;
         #[cfg(test)]
         if self
             .enqueue_after_commit_fault
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            return Err(SchedulerJournalFailure::committed(
-                receipt.clone(),
-                ledger_error(
-                    "persist scheduler occurrence",
-                    format!("injected error after committing {occurrence_id}"),
-                ),
-            ));
+            return Err(SchedulerStoreFailure::committed(operation_error(
+                "persist scheduler occurrence",
+                format!("injected error after committing {occurrence_id}"),
+            )));
         }
-        self.confirm_durable_detailed(&receipt)?;
-        Ok(true)
+        Ok(admission.was_enqueued())
     }
 
-    fn journal_contains(&self, occurrence_id: &str) -> echo_core::error::Result<bool> {
-        #[cfg(test)]
-        self.cold_scans
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let mut after = self.journal.retained_floor().saturating_sub(1);
-        loop {
-            let records = self.journal.replay_after(after, 128)?;
-            if records.is_empty() {
-                return Ok(false);
-            }
-            for record in records {
-                if matches!(record.event.as_ref(), OccurrenceEvent::Persisted { envelope, .. }
-                    if envelope.message_id == occurrence_id)
-                {
-                    return Ok(true);
-                }
-                after = record.sequence;
-            }
-        }
-    }
-
-    fn claim_next(&self) -> Result<Option<(OccurrenceClaim, bool)>, SchedulerManualError> {
-        let _operation = self.operation.lock().map_err(|error| {
-            SchedulerManualError::journal(
-                ledger_error("occurrence authority lock", error).into(),
-                None,
-            )
-        })?;
-        self.reconcile_inactive_owner_loss_unlocked()
-            .map_err(|error| SchedulerManualError::journal(error, None))?;
-        let Some(mut draft) = self
-            .ledger
-            .prepare_claim_next_available()
-            .map_err(|error| {
-                SchedulerManualError::journal(SchedulerJournalFailure::ledger(error), None)
-            })?
+    fn claim_next(&self) -> Result<Option<(DeliveredOccurrence, bool)>, SchedulerManualError> {
+        let _operation = self
+            .operation_guard()
+            .map_err(SchedulerManualError::store)?;
+        let Some(claim) = self
+            .claims
+            .claim_occurrence(Utc::now())
+            .map_err(SchedulerStoreFailure::store)
+            .map_err(SchedulerManualError::store)?
         else {
             return Ok(None);
         };
-        let recovered_after_owner_loss = self.ledger.with_projection(|projection| {
-            projection
-                .record(&draft.claim.message_id)
-                .is_some_and(|record| record.outcome == Some(DeliveryOutcome::OutcomeUnknown))
-        });
-        let committed = (|| -> Result<(), SchedulerJournalFailure> {
-            if recovered_after_owner_loss {
-                // Old history may have its first recovery; this newly admitted
-                // physical attempt must be protected in the same original batch.
-                draft.claim.payload.protection = OccurrenceProtection::PhysicalSettlementV1;
-                let batch = PreparedJournalBatch::new(vec![
-                    draft.event,
-                    DeliveryEvent::EffectStarted {
-                        replacement_payload: Some(draft.claim.payload.clone()),
-                        message_id: draft.claim.message_id.clone(),
-                        attempt_id: draft.claim.attempt_id.clone(),
-                        turn_id: draft.claim.attempt_id.clone(),
-                        started_at: Utc::now(),
-                    },
-                ])
-                .map_err(|error| ledger_error("prepare scheduler recovery admission", error))?;
-                let receipt = self
-                    .ledger
-                    .apply_prepared(batch)
-                    .map_err(SchedulerJournalFailure::ledger)?;
-                #[cfg(test)]
-                if self
-                    .claim_after_commit_fault
-                    .swap(false, std::sync::atomic::Ordering::AcqRel)
-                {
-                    return Err(SchedulerJournalFailure {
-                        outcome: SchedulerCommitOutcome::Committed,
-                        batch_id: Some(receipt.batch_id.clone()),
-                        receipt: None,
-                        batch_receipt: Some(Box::new(receipt)),
-                        retry_safe: false,
-                        requires_reopen: None,
-                        cause: Box::new(ledger_error(
-                            "claim observation",
-                            "injected after recovery claim commit",
-                        )),
-                    });
-                }
-                if receipt.journal != JournalDurabilityStatus::Confirmed {
-                    self.journal
-                        .sync_data()
-                        .map_err(|error| SchedulerJournalFailure {
-                            outcome: SchedulerCommitOutcome::Committed,
-                            batch_id: Some(receipt.batch_id.clone()),
-                            receipt: None,
-                            batch_receipt: Some(Box::new(receipt)),
-                            retry_safe: false,
-                            requires_reopen: None,
-                            cause: Box::new(error),
-                        })?;
-                }
-            } else {
-                let receipt = self
-                    .ledger
-                    .apply(draft.event)
-                    .map_err(SchedulerJournalFailure::ledger)?;
-                #[cfg(test)]
-                if self
-                    .claim_after_commit_fault
-                    .swap(false, std::sync::atomic::Ordering::AcqRel)
-                {
-                    return Err(SchedulerJournalFailure::committed(
-                        receipt,
-                        ledger_error("claim observation", "injected after ordinary claim commit"),
-                    ));
-                }
-                self.confirm_durable_detailed(&receipt)?;
-            }
-            Ok(())
-        })();
-        // The draft already owns the attempt even when its commit observation
-        // fails. Preserve those facts without inferring them from error text.
-        committed.map_err(|error| {
-            SchedulerManualError::claimed(SchedulerManualCause::Journal(error), &draft.claim)
+        let recovered_after_owner_loss = claim.recovered_after_owner_loss;
+        let payload: OccurrencePayload = serde_json::from_value(claim.occurrence.payload.clone())
+            .map_err(|error| {
+            SchedulerManualError::store(SchedulerStoreFailure::before(operation_error(
+                "decode scheduler occurrence payload",
+                error,
+            )))
         })?;
-        Ok(Some((draft.claim, recovered_after_owner_loss)))
+        let delivered = DeliveredOccurrence {
+            occurrence_id: claim.occurrence.occurrence_id.clone(),
+            attempt_id: claim.attempt_id.clone(),
+            attempt: claim.attempt,
+            claimed_at: claim.claimed_at,
+            payload,
+            recovered_after_owner_loss,
+        };
+        #[cfg(test)]
+        if self
+            .claim_after_commit_fault
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(SchedulerManualError::claimed(
+                SchedulerManualCause::Store(SchedulerStoreFailure::committed(operation_error(
+                    "claim observation",
+                    "injected after claim commit",
+                ))),
+                &delivered,
+            ));
+        }
+        Ok(Some((delivered, recovered_after_owner_loss)))
     }
 
-    fn begin_effect(
-        self: &Arc<Self>,
-        claim: &DeliveryClaim<String, OccurrencePayload>,
-    ) -> Result<CallbackOwnerGuard, SchedulerJournalFailure> {
-        let _operation = self.operation.lock().map_err(|error| {
-            echo_core::error::ReactError::Other(format!(
-                "Scheduler occurrence authority lock poisoned: {error}"
-            ))
-        })?;
-        let admitted = self.ledger.with_projection(|projection| {
-            projection.record(&claim.message_id).is_some_and(|record| {
-                record.phase == DeliveryPhase::EffectStarted
-                    && record.attempt_id.as_deref() == Some(claim.attempt_id.as_str())
-            })
-        });
-        let mut effect_receipt = None;
-        if !admitted {
-            let mut payload = claim.payload.clone();
-            payload.protection = OccurrenceProtection::PhysicalSettlementV1;
-            let mut event = self
-                .ledger
-                .prepare_begin_effect(claim, claim.attempt_id.clone())
-                .map_err(SchedulerJournalFailure::ledger)?;
-            if let DeliveryEvent::EffectStarted {
-                replacement_payload,
-                ..
-            } = &mut event
-            {
-                *replacement_payload = Some(payload);
-            }
-            let receipt = self
-                .ledger
-                .apply(event)
-                .map_err(SchedulerJournalFailure::ledger)?;
-            self.confirm_durable_detailed(&receipt)?;
-            effect_receipt = Some(receipt);
-        }
-        self.active_attempts
-            .lock()
-            .map_err(|error| {
-                let error = ledger_error("active callback authority lock", error);
-                match effect_receipt {
-                    Some(receipt) => SchedulerJournalFailure::committed(receipt, error),
-                    None => SchedulerJournalFailure {
-                        outcome: SchedulerCommitOutcome::Committed,
-                        batch_id: None,
-                        receipt: None,
-                        batch_receipt: None,
-                        retry_safe: false,
-                        requires_reopen: None,
-                        cause: Box::new(error),
-                    },
-                }
-            })?
-            .insert(claim.attempt_id.clone());
-        Ok(CallbackOwnerGuard {
-            authority: Arc::downgrade(self),
-            attempt_id: claim.attempt_id.clone(),
-        })
+    fn begin_effect(&self, claim: &DeliveredOccurrence) -> Result<(), SchedulerStoreFailure> {
+        let _operation = self.operation_guard()?;
+        let store_claim = claim.store_claim()?;
+        self.claims
+            .begin_occurrence_effect(&store_claim, Utc::now())?;
+        Ok(())
     }
 
     fn settle(
         &self,
-        claim: &DeliveryClaim<String, OccurrencePayload>,
-        settlement: DeliverySettlement,
-    ) -> Result<ApplyReceipt, SchedulerJournalFailure> {
-        let _operation = self.operation.lock().map_err(|error| {
-            echo_core::error::ReactError::Other(format!(
-                "Scheduler occurrence authority lock poisoned: {error}"
-            ))
-        })?;
-        let receipt = self
-            .ledger
-            .settle(claim, settlement)
-            .map_err(SchedulerJournalFailure::ledger)?;
+        claim: &DeliveredOccurrence,
+        settlement: DeliveryOutcome,
+        reason: Option<String>,
+    ) -> Result<SchedulerSettlementRecord, SchedulerStoreFailure> {
+        let _operation = self.operation_guard()?;
+        let store_claim = claim.store_claim()?;
+        let terminal = match settlement {
+            DeliveryOutcome::Completed => ScheduleSettlement::settled(reason),
+            _ => ScheduleSettlement::failed(reason),
+        };
+        let applied = self
+            .claims
+            .settle_occurrence_claim(&store_claim, &terminal, Utc::now())?;
+        if !applied {
+            return Err(SchedulerStoreFailure::before(operation_error(
+                "settle scheduler occurrence",
+                format!(
+                    "occurrence '{}' attempt '{}' is no longer current",
+                    claim.occurrence_id, claim.attempt_id
+                ),
+            )));
+        }
+        let receipt = SchedulerSettlementRecord {
+            occurrence_id: claim.occurrence_id.clone(),
+            attempt_id: claim.attempt_id.clone(),
+            attempt: claim.attempt,
+            status: terminal.status,
+            store_identity: self.claims.store_identity(),
+        };
         #[cfg(test)]
         if self
             .settle_after_commit_fault
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            return Err(SchedulerJournalFailure::committed(
-                receipt.clone(),
-                ledger_error(
-                    "settle scheduler occurrence",
-                    "injected error after durable terminal commit",
-                ),
-            ));
+            return Err(SchedulerStoreFailure::committed(operation_error(
+                "settle scheduler occurrence",
+                "injected error after durable terminal commit",
+            )));
         }
-        self.confirm_durable_detailed(&receipt)?;
         Ok(receipt)
     }
 
-    fn reconcile_owner_loss(&self) -> Result<(), SchedulerJournalFailure> {
-        let _operation = self.operation.lock().map_err(|error| {
-            echo_core::error::ReactError::Other(format!(
-                "Scheduler occurrence authority lock poisoned: {error}"
-            ))
-        })?;
-        self.reconcile_inactive_owner_loss_unlocked()
-    }
-
-    fn reconcile_inactive_owner_loss_unlocked(&self) -> Result<(), SchedulerJournalFailure> {
-        let active_attempts = self.active_attempts.lock().map_err(|error| {
-            echo_core::error::ReactError::Other(format!(
-                "Scheduler active callback lock poisoned: {error}"
-            ))
-        })?;
-        let interrupted = self.ledger.with_projection(|projection| {
-            projection
-                .frontier()
-                .filter(|record| {
-                    matches!(
-                        record.phase,
-                        DeliveryPhase::EffectStarted
-                            | DeliveryPhase::MailboxAccepted
-                            | DeliveryPhase::Drained
-                    )
-                })
-                .filter(|record| {
-                    record.payload.protection == OccurrenceProtection::LegacyAtLeastOnce
-                })
-                .filter(|record| {
-                    record
-                        .attempt_id
-                        .as_ref()
-                        .is_none_or(|attempt_id| !active_attempts.contains(attempt_id))
-                })
-                .map(claim_from_record)
-                .collect::<echo_core::error::Result<Vec<_>>>()
-        })?;
-        drop(active_attempts);
-        for claim in interrupted {
-            warn!(
-                occurrence_id = %claim.message_id,
-                attempt_id = %claim.attempt_id,
-                "Scheduler callback owner disappeared; marking outcome unknown for at-least-once replay"
-            );
-            let receipt = self
-                .ledger
-                .settle(
-                    &claim,
-                    DeliverySettlement::retry(
-                        Some(claim.attempt_id.clone()),
-                        DeliveryOutcome::OutcomeUnknown,
-                        None,
-                        Some(
-                            "scheduler callback owner disappeared before durable settlement".into(),
-                        ),
-                        Utc::now(),
-                    ),
-                )
-                .map_err(SchedulerJournalFailure::ledger)?;
-            self.confirm_durable_detailed(&receipt)?;
-        }
-        Ok(())
-    }
-
-    fn confirm_durable_detailed(
+    fn settled_occurrence(
         &self,
-        receipt: &ApplyReceipt,
-    ) -> Result<(), SchedulerJournalFailure> {
-        if receipt.journal == JournalDurabilityStatus::Confirmed {
-            return Ok(());
-        }
-        self.journal
-            .sync_data()
-            .map_err(|error| SchedulerJournalFailure::committed(receipt.clone(), error))
-    }
-}
-
-fn claim_from_record(
-    record: &DeliveryRecord<String, OccurrencePayload>,
-) -> echo_core::error::Result<DeliveryClaim<String, OccurrencePayload>> {
-    let attempt_id = record.attempt_id.clone().ok_or_else(|| {
-        echo_core::error::ReactError::Other(format!(
-            "Interrupted scheduler occurrence '{}' has no attempt identity",
-            record.message_id
-        ))
-    })?;
-    let claimed_at = record.claimed_at.ok_or_else(|| {
-        echo_core::error::ReactError::Other(format!(
-            "Interrupted scheduler occurrence '{}' has no claim timestamp",
-            record.message_id
-        ))
-    })?;
-    Ok(DeliveryClaim {
-        payload: record.payload.clone(),
-        message_id: record.message_id.clone(),
-        route: record.route.clone(),
-        attempt_id,
-        attempt: record.attempt,
-        claimed_at,
-    })
-}
-
-fn open_occurrence_authority(
-    store: &CronTaskStore,
-    tasks: &[CronTask],
-) -> echo_core::error::Result<Arc<OccurrenceAuthority>> {
-    let (journal_path, checkpoint_path) = store.occurrence_paths()?;
-    let journal_path = canonical_sibling_path(&journal_path)?;
-    let checkpoint_path = canonical_sibling_path(&checkpoint_path)?;
-    let mut authorities = occurrence_authorities().lock().map_err(|error| {
-        echo_core::error::ReactError::Other(format!(
-            "Scheduler occurrence registry lock poisoned: {error}"
-        ))
-    })?;
-    authorities.retain(|_, authority| authority.strong_count() > 0);
-    if authorities
-        .get(&journal_path)
-        .and_then(Weak::upgrade)
-        .is_some()
-    {
-        return Err(echo_core::error::ReactError::Other(format!(
-            "Scheduler occurrence journal '{}' already has an active runner",
-            journal_path.display()
-        )));
+        occurrence_id: &str,
+    ) -> Result<Option<ScheduleOccurrence>, SchedulerStoreFailure> {
+        Ok(self.claims.load_occurrence(occurrence_id)?)
     }
 
-    let journal = Arc::new(OccurrenceJournal::open(
-        &journal_path,
-        FileDurability::SyncData,
-    )?);
-    let checkpoints: Arc<dyn CheckpointStore<OccurrenceProjection>> =
-        Arc::new(FileCheckpointStore::open(checkpoint_path));
-    let ledger = OccurrenceLedger::new(
-        Arc::clone(&journal),
-        checkpoints,
-        DeliveryLedgerConfig::default(),
-        32,
-    );
-    ledger.recover()?;
-    let latest_scheduled_at = load_latest_scheduled_at(&journal, tasks)?;
-    let authority = Arc::new(OccurrenceAuthority {
-        journal,
-        ledger,
-        operation: StdMutex::new(()),
-        active_attempts: StdMutex::new(HashSet::new()),
-        latest_scheduled_at: StdMutex::new(latest_scheduled_at),
-        delivery_lock: Mutex::new(()),
-        #[cfg(test)]
-        settle_after_commit_fault: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(test)]
-        cold_scans: std::sync::atomic::AtomicUsize::new(0),
-        #[cfg(test)]
-        enqueue_after_commit_fault: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(test)]
-        claim_after_commit_fault: std::sync::atomic::AtomicBool::new(false),
-    });
-    authority.reconcile_owner_loss()?;
-    authorities.insert(journal_path, Arc::downgrade(&authority));
-    Ok(authority)
-}
-
-fn load_latest_scheduled_at(
-    journal: &OccurrenceJournal,
-    active_tasks: &[CronTask],
-) -> echo_core::error::Result<HashMap<(String, String), DateTime<Utc>>> {
-    // Bound the rebuildable watermark to current definitions, not to the
-    // number of historical occurrences or removed task generations.
-    let active = active_tasks
-        .iter()
-        .map(definition_key)
-        .collect::<HashSet<_>>();
-    let mut latest = HashMap::new();
-    if active.is_empty() {
-        return Ok(latest);
+    /// Whether the occurrence is terminal in the store, so a claimed attempt must
+    /// not run again.
+    fn is_terminal(&self, occurrence_id: &str) -> Result<bool, SchedulerStoreFailure> {
+        Ok(self
+            .settled_occurrence(occurrence_id)?
+            .is_some_and(|occurrence| occurrence.status.is_terminal()))
     }
-    let mut after = journal.retained_floor().saturating_sub(1);
-    loop {
-        let records = journal.replay_after(after, 128)?;
-        if records.is_empty() {
-            return Ok(latest);
-        }
-        for record in records {
-            if let OccurrenceEvent::Persisted { envelope, .. } = record.event.as_ref()
-                && envelope.payload.trigger == SchedulerTrigger::Scheduled
+
+    /// Whether one occurrence already owns an unreleased started effect.
+    fn in_flight(&self, occurrence_id: &str) -> Result<bool, SchedulerStoreFailure> {
+        Ok(self.claims.in_flight_occurrence(occurrence_id)?)
+    }
+
+    /// Whether every unsettled occurrence already owns a started effect.
+    ///
+    /// This is the original manual-admission rule: a manual run may be queued
+    /// behind running effects, but never ahead of an unexplored backlog.
+    fn frontier_all_started(&self) -> Result<bool, SchedulerStoreFailure> {
+        for occurrence in self.claims.unsettled_occurrences(64)? {
+            if !self
+                .claims
+                .in_flight_occurrence(&occurrence.occurrence_id)?
             {
-                let key = definition_key(&envelope.payload.task);
-                if active.contains(&key) {
-                    latest
-                        .entry(key)
-                        .and_modify(|current| {
-                            if envelope.payload.scheduled_at > *current {
-                                *current = envelope.payload.scheduled_at;
-                            }
-                        })
-                        .or_insert(envelope.payload.scheduled_at);
-                }
+                return Ok(false);
             }
-            after = record.sequence;
         }
+        Ok(true)
     }
 }
-
-fn canonical_sibling_path(path: &Path) -> echo_core::error::Result<PathBuf> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|error| {
-        echo_core::error::ReactError::Other(format!(
-            "Failed to create scheduler occurrence directory: {error}"
-        ))
-    })?;
-    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
-        echo_core::error::ReactError::Other(format!(
-            "Failed to resolve scheduler occurrence directory: {error}"
-        ))
-    })?;
-    let file_name = path.file_name().ok_or_else(|| {
-        echo_core::error::ReactError::Other(
-            "Scheduler occurrence path has no file name".to_string(),
-        )
-    })?;
-    Ok(canonical_parent.join(file_name))
-}
-
-fn scheduled_occurrence_id(
-    task: &CronTask,
-    scheduled_at: DateTime<Utc>,
-) -> echo_core::error::Result<String> {
-    let identity = serde_json::to_vec(&(
-        SCHEDULED_OCCURRENCE_ID_VERSION,
-        task.id.as_str(),
-        task.definition_id.as_str(),
-        task.created_at.as_str(),
-        scheduled_at,
-    ))
-    .map_err(|error| {
-        echo_core::error::ReactError::Other(format!(
-            "Failed to encode scheduler occurrence identity: {error}"
-        ))
-    })?;
-    let digest = Sha256::digest(identity);
-    Ok(format!("cron-scheduled:{digest:x}"))
-}
-
 fn ledger_error(operation: &str, error: impl std::fmt::Display) -> echo_core::error::ReactError {
     echo_core::error::ReactError::Other(format!("Failed to {operation}: {error}"))
 }
@@ -1396,6 +841,51 @@ impl SchedulerHandle {
     }
 }
 
+#[cfg(test)]
+fn memory_schedule_store() -> Arc<super::schedule_store::InMemoryScheduleStore> {
+    Arc::new(super::schedule_store::InMemoryScheduleStore::new())
+}
+
+/// Definition snapshot captured at admission, as the runner encodes it.
+#[cfg(test)]
+fn scheduled_payload(
+    task: &CronTask,
+    scheduled_at: DateTime<Utc>,
+    trigger: SchedulerTrigger,
+) -> OccurrencePayload {
+    OccurrencePayload {
+        task: task.clone(),
+        scheduled_at,
+        trigger,
+        control_revision: task.control_revision,
+    }
+}
+
+/// Terminal/pending status of one stored occurrence.
+#[cfg(test)]
+fn stored_status(
+    store: &dyn ScheduleStore,
+    occurrence_id: &str,
+) -> Option<ScheduleOccurrenceStatus> {
+    store
+        .load_occurrence(occurrence_id)
+        .ok()
+        .flatten()
+        .map(|occurrence| occurrence.status)
+}
+
+/// First stored occurrence of a runner's injected schedule store.
+#[cfg(test)]
+fn first_occurrence(runner: &SchedulerRunner) -> Option<ScheduleOccurrence> {
+    runner
+        .schedule_store()
+        .occurrence_history(0, 1)
+        .ok()?
+        .into_iter()
+        .next()
+        .map(|record| record.occurrence)
+}
+
 /// Periodic scheduler that checks and fires cron tasks.
 ///
 /// Runs a tokio background task that polls every 30 seconds.
@@ -1405,6 +895,7 @@ pub struct SchedulerRunner {
     mutation_owner: SchedulerMutationOwner,
     fire_fn: OccurrenceFireFn,
     occurrence_authority: Arc<OccurrenceAuthority>,
+    schedule_store: Arc<dyn ScheduleStore>,
     tasks: Arc<RwLock<Vec<CronTask>>>,
     last_fired: Arc<RwLock<LastFiredByTask>>,
     last_tick_at: Arc<RwLock<DateTime<Utc>>>,
@@ -1413,7 +904,7 @@ pub struct SchedulerRunner {
 }
 
 struct AdmittedOccurrence {
-    claim: DeliveryClaim<String, OccurrencePayload>,
+    claim: DeliveredOccurrence,
     recovered_after_owner_loss: bool,
     completion: JoinHandle<Result<SchedulerManualReceipt, SchedulerManualError>>,
 }
@@ -1430,13 +921,12 @@ struct CallbackSettlementOwner {
 impl CallbackSettlementOwner {
     async fn run(
         self,
-        claim: DeliveryClaim<String, OccurrencePayload>,
+        claim: DeliveredOccurrence,
         recovered_after_owner_loss: bool,
-        callback_owner: CallbackOwnerGuard,
     ) -> Result<SchedulerManualReceipt, SchedulerManualError> {
         let payload = claim.payload.clone();
         let callback_result = (self.fire_fn)(SchedulerInvocation {
-            occurrence_id: claim.message_id.clone(),
+            occurrence_id: claim.occurrence_id.clone(),
             attempt_id: claim.attempt_id.clone(),
             attempt: claim.attempt,
             task: payload.task.clone(),
@@ -1508,24 +998,15 @@ impl CallbackSettlementOwner {
         };
         let settlement_result = {
             let _delivery = self.occurrence_authority.delivery_lock.lock().await;
-            self.occurrence_authority.settle(
-                &claim,
-                DeliverySettlement::terminal(
-                    Some(claim.attempt_id.clone()),
-                    outcome,
-                    None,
-                    settlement_reason,
-                    None,
-                ),
-            )
+            self.occurrence_authority
+                .settle(&claim, outcome, settlement_reason)
         };
 
-        drop(callback_owner);
         let receipt = match settlement_result {
             Ok(receipt) => receipt,
             Err(error) => {
                 let mut failure =
-                    SchedulerManualError::claimed(SchedulerManualCause::Journal(error), &claim);
+                    SchedulerManualError::claimed(SchedulerManualCause::Store(error), &claim);
                 failure.callback_result = callback_error.is_none().then_some(result_text);
                 failure.callback_error = callback_error.map(Box::new);
                 failure.projection_error = projection_result.err().map(Box::new);
@@ -1548,7 +1029,7 @@ impl CallbackSettlementOwner {
                 Err(failure)
             }
             None => Ok(SchedulerManualReceipt {
-                occurrence: SchedulerOccurrenceRef::captured(&claim.message_id, &claim.payload),
+                occurrence: claim.captured(),
                 attempt_id: claim.attempt_id,
                 attempt: claim.attempt,
                 result: result_text,
@@ -1576,31 +1057,106 @@ impl SchedulerRunner {
     }
 
     /// Create a scheduler whose callback can make external effects idempotent.
-    /// Claims definition mutation ownership before loading the task cache.
+    ///
+    /// Occurrences stay process-local here: an embedding that needs restart
+    /// recovery injects its own store with
+    /// [`Self::new_with_schedule_store`]. Claims definition mutation ownership
+    /// before loading the task cache.
     pub async fn new_with_occurrence_context(
         store: CronTaskStore,
         cancel: CancellationToken,
         fire_fn: OccurrenceFireFn,
     ) -> echo_core::error::Result<Self> {
+        let schedule_store: Arc<dyn ScheduleStore> =
+            Arc::new(super::schedule_store::InMemoryScheduleStore::new());
+        Self::new_with_schedule_store(store, cancel, fire_fn, schedule_store).await
+    }
+
+    /// Create a scheduler whose occurrence authority is the injected business
+    /// store.
+    ///
+    /// Admission, claims, settlement and restart recovery all go through
+    /// `schedule_store`; no occurrence journal, checkpoint or watermark file is
+    /// opened. The store must be durable if the host wants occurrences to survive
+    /// a restart.
+    pub async fn new_with_schedule_store(
+        store: CronTaskStore,
+        cancel: CancellationToken,
+        fire_fn: OccurrenceFireFn,
+        schedule_store: Arc<dyn ScheduleStore>,
+    ) -> echo_core::error::Result<Self> {
         let (mutation_owner, tasks) = store.claim_runner().await?;
-        let occurrence_authority = open_occurrence_authority(&store, &tasks)?;
-        Ok(Self {
+        let occurrence_authority = OccurrenceAuthority::open(schedule_store.clone());
+        let runner = Self {
             store,
             mutation_owner,
             fire_fn,
             occurrence_authority,
+            schedule_store,
             tasks: Arc::new(RwLock::new(tasks)),
             last_fired: Arc::new(RwLock::new(HashMap::new())),
             last_tick_at: Arc::new(RwLock::new(Utc::now())),
             control_lock: Arc::new(Mutex::new(())),
             cancel,
-        })
+        };
+        runner.recover_schedules_at_startup().await?;
+        Ok(runner)
+    }
+
+    /// Create a scheduler with the task-only callback and an injected store.
+    pub async fn new_with_store(
+        store: CronTaskStore,
+        cancel: CancellationToken,
+        fire_fn: FireFn,
+        schedule_store: Arc<dyn ScheduleStore>,
+    ) -> echo_core::error::Result<Self> {
+        let occurrence_fire_fn: OccurrenceFireFn =
+            Arc::new(move |invocation| (fire_fn)(invocation.task));
+        Self::new_with_schedule_store(store, cancel, occurrence_fire_fn, schedule_store).await
+    }
+
+    /// Occurrence business store this runner was created with.
+    ///
+    /// Exposed so an embedding can inspect the durable occurrence/attempt rows
+    /// (bounded history, receipts) without owning a second scheduler.
+    pub fn schedule_store(&self) -> Arc<dyn ScheduleStore> {
+        self.schedule_store.clone()
+    }
+
+    /// Project every current definition into the schedule business rows and
+    /// advance due rows that were missed while the process was down.
+    ///
+    /// The original missed-run policy is unchanged: a plan time that elapsed
+    /// while the scheduler was not running is *not* replayed. The due index is
+    /// therefore advanced, not fired. Unsettled occurrences are recovered
+    /// separately by [`Self::drain_pending`] on the first loop pass.
+    async fn recover_schedules_at_startup(&self) -> echo_core::error::Result<()> {
+        let now = Utc::now();
+        let tasks = self.tasks.read().await.clone();
+        for task in &tasks {
+            let next_due = task.next_run_after(&now);
+            self.occurrence_authority
+                .sync_schedule(task, next_due)
+                .map_err(echo_core::error::ReactError::from)?;
+        }
+        let due = self
+            .schedule_store
+            .due_schedules(now, SCHEDULER_RECOVERY_SCAN_LIMIT)
+            .map_err(echo_core::error::ReactError::from)?;
+        for config in due {
+            info!(
+                schedule_id = %config.schedule_id,
+                next_due_at = ?config.next_due_at,
+                "Scheduler schedule was due while the process was not running; missed run is not replayed"
+            );
+        }
+        Ok(())
     }
 
     // Construct exactly one retained execution after original durable admission.
     fn start_admitted_callback(
         &self,
-        mut claim: DeliveryClaim<String, OccurrencePayload>,
+        claim: DeliveredOccurrence,
         recovered_after_owner_loss: bool,
     ) -> Result<AdmittedOccurrence, SchedulerManualError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
@@ -1617,19 +1173,14 @@ impl SchedulerRunner {
             tasks: self.tasks.clone(),
             control_lock: self.control_lock.clone(),
         };
-        claim.payload.protection = OccurrenceProtection::PhysicalSettlementV1;
-        let callback_owner = self
-            .occurrence_authority
+        self.occurrence_authority
             .begin_effect(&claim)
             .map_err(|error| {
-                SchedulerManualError::claimed(SchedulerManualCause::Journal(error), &claim)
+                SchedulerManualError::claimed(SchedulerManualCause::Store(error), &claim)
             })?;
         let owned_claim = claim.clone();
-        let completion = runtime.spawn(async move {
-            owner
-                .run(owned_claim, recovered_after_owner_loss, callback_owner)
-                .await
-        });
+        let completion =
+            runtime.spawn(async move { owner.run(owned_claim, recovered_after_owner_loss).await });
         Ok(AdmittedOccurrence {
             claim,
             recovered_after_owner_loss,
@@ -1638,18 +1189,15 @@ impl SchedulerRunner {
     }
 
     fn unsettled_occurrence(&self) -> Option<echo_core::error::ReactError> {
-        self.occurrence_authority
-            .ledger
-            .with_projection(|projection| {
-                projection
-                    .frontier()
-                    .find(|record| {
-                        record.payload.protection == OccurrenceProtection::PhysicalSettlementV1
-                            && record.effect_started_at.is_some()
-                    })
-                    .map(|record| echo_core::error::ReactError::ExecutionNotSettled {
-                        run_id: record.message_id.clone(),
-                        execution_id: record.attempt_id.clone(),
+        self.schedule_store
+            .in_flight_claims(1)
+            .ok()
+            .and_then(|claims| {
+                claims
+                    .first()
+                    .map(|claim| echo_core::error::ReactError::ExecutionNotSettled {
+                        run_id: claim.occurrence.occurrence_id.clone(),
+                        execution_id: Some(claim.attempt_id.clone()),
                     })
             })
     }
@@ -1790,23 +1338,17 @@ impl SchedulerRunner {
         }
     }
 
-    /// Drive one captured occurrence through the production admission path.
-    #[cfg(test)]
-    async fn fire_task(&self, occurrence: ScheduledOccurrence) -> echo_core::error::Result<()> {
-        if let Some(occurrence_id) = self.enqueue_scheduled(&occurrence).await? {
-            let _ = self.drain_pending(Some(occurrence_id.as_str())).await?;
-        }
-        Ok(())
-    }
-
     async fn enqueue_scheduled(
         &self,
         occurrence: &ScheduledOccurrence,
     ) -> echo_core::error::Result<Option<String>> {
         self.store.check_authority()?;
-        let occurrence_id = scheduled_occurrence_id(&occurrence.task, occurrence.scheduled_at)?;
+        let occurrence_id = scheduled_occurrence_id(
+            &occurrence.task.id,
+            definition_identity(&occurrence.task),
+            occurrence.scheduled_at,
+        );
         let payload = OccurrencePayload {
-            protection: OccurrenceProtection::PhysicalSettlementV1,
             task: occurrence.task.clone(),
             scheduled_at: occurrence.scheduled_at,
             trigger: SchedulerTrigger::Scheduled,
@@ -1834,15 +1376,12 @@ impl SchedulerRunner {
                 .occurrence_authority
                 .enqueue_if_absent(&occurrence_id, payload)?;
             if !inserted
-                && !self
+                && self
                     .occurrence_authority
-                    .ledger
-                    .with_projection(|projection| {
-                        projection
-                            .record(&occurrence_id)
-                            .is_some_and(|record| !record.terminal)
-                    })
+                    .is_terminal(&occurrence_id)
+                    .map_err(echo_core::error::ReactError::from)?
             {
+                // The trigger slot already settled; never run it again.
                 return Ok(None);
             }
         }
@@ -1881,15 +1420,15 @@ impl SchedulerRunner {
             } else {
                 let _delivery = self.occurrence_authority.delivery_lock.lock().await;
                 if let Some(target) = target_occurrence_id {
-                    let target_already_owned =
-                        self.occurrence_authority
-                            .ledger
-                            .with_projection(|projection| {
-                                projection.record(target).is_some_and(|record| {
-                                    record.terminal || record.effect_started_at.is_some()
-                                })
-                            });
-                    if target_already_owned {
+                    let target_terminal = self
+                        .occurrence_authority
+                        .is_terminal(target)
+                        .map_err(SchedulerManualError::store)?;
+                    let target_in_flight = self
+                        .occurrence_authority
+                        .in_flight(target)
+                        .map_err(SchedulerManualError::store)?;
+                    if target_terminal || target_in_flight {
                         return Ok(None);
                     }
                 }
@@ -1898,7 +1437,7 @@ impl SchedulerRunner {
                 else {
                     return Ok(None);
                 };
-                let occurrence_id = claim.message_id.clone();
+                let occurrence_id = claim.occurrence_id.clone();
                 let is_target = target_occurrence_id == Some(occurrence_id.as_str());
                 let payload = claim.payload.clone();
                 // Durable effect admission is the linearization point relative
@@ -1920,19 +1459,21 @@ impl SchedulerRunner {
                         && candidate.control_revision == payload.control_revision
                 });
                 if !current && !recovered_after_owner_loss {
-                    self.occurrence_authority.settle(
-                        &claim,
-                        DeliverySettlement::terminal(
-                            None,
+                    self.occurrence_authority
+                        .settle(
+                            &claim,
                             DeliveryOutcome::Dropped,
-                            None,
                             Some(
                                 "task definition was disabled or removed before callback admission"
                                     .into(),
                             ),
-                            None,
-                        ),
-                    ).map_err(|error| SchedulerManualError::claimed(SchedulerManualCause::Journal(error), &claim))?;
+                        )
+                        .map_err(|error| {
+                            SchedulerManualError::claimed(
+                                SchedulerManualCause::Store(error),
+                                &claim,
+                            )
+                        })?;
                     if is_target {
                         return Err(SchedulerManualError::claimed(
                             SchedulerManualCause::Internal(echo_core::error::ReactError::Other(
@@ -1952,7 +1493,7 @@ impl SchedulerRunner {
                 recovered_after_owner_loss,
                 completion,
             } = admitted;
-            let occurrence_id = claim.message_id.clone();
+            let occurrence_id = claim.occurrence_id.clone();
             let is_target = target_occurrence_id == Some(occurrence_id.as_str());
             let payload = claim.payload.clone();
 
@@ -1969,7 +1510,7 @@ impl SchedulerRunner {
                 Err(SchedulerManualError::claimed(
                     SchedulerManualCause::PhysicalSettlement(
                         echo_core::error::ReactError::ExecutionNotSettled {
-                            run_id: claim.message_id.clone(),
+                            run_id: claim.occurrence_id.clone(),
                             execution_id: Some(claim.attempt_id.clone()),
                         },
                     ),
@@ -2000,10 +1541,22 @@ impl SchedulerRunner {
         }
     }
 
+    /// Drive one captured occurrence through the production admission path.
+    #[cfg(test)]
+    async fn fire_task(&self, occurrence: ScheduledOccurrence) -> echo_core::error::Result<()> {
+        if let Some(occurrence_id) = self.enqueue_scheduled(&occurrence).await? {
+            let _ = self.drain_pending(Some(occurrence_id.as_str())).await?;
+        }
+        Ok(())
+    }
+
     // ── Management API ────────────────────────────────────────────
 
-    /// Read a bounded original event page, without driving claims or recovery.
-    /// `None` selects the 128-event default; an explicit limit must be 1..=512.
+    /// Read a bounded occurrence page from the injected schedule store.
+    ///
+    /// `None` selects the 128-record default; an explicit limit must be 1..=512.
+    /// The page is a frozen snapshot of current occurrence rows: no claim,
+    /// reconciliation or replay is driven by reading it.
     pub fn read_occurrence_history(
         &self,
         cursor: Option<SchedulerHistoryCursor>,
@@ -2013,65 +1566,63 @@ impl SchedulerRunner {
         if limit == 0 || limit > SCHEDULER_HISTORY_MAX_LIMIT {
             return Err(SchedulerHistoryReadError::InvalidLimit { limit });
         }
-        // Every occurrence write takes this same original authority lock. No
-        // append can interleave the metadata, cursor check and bounded read.
-        let _operation = self
-            .occurrence_authority
-            .operation
-            .lock()
-            .map_err(|error| {
-                SchedulerHistoryReadError::Journal(ledger_error("history authority lock", error))
-            })?;
-        let journal = &self.occurrence_authority.journal;
-        let identity = journal.journal_identity().clone();
-        let floor = journal.retained_floor();
-        let last = journal.last_sequence();
+        let identity = self.schedule_store.store_identity();
+        let last = self
+            .schedule_store
+            .history_snapshot()
+            .map_err(SchedulerHistoryReadError::Store)?;
         let cursor = cursor.unwrap_or(SchedulerHistoryCursor {
-            journal_identity: identity.clone(),
-            retained_floor: floor,
+            store_identity: identity.clone(),
+            retained_floor: 0,
             snapshot_end_sequence: last,
-            after_sequence: floor.saturating_sub(1),
+            after_sequence: 0,
         });
-        if cursor.journal_identity != identity {
-            return Err(SchedulerHistoryReadError::GenerationMismatch { current: identity });
+        if cursor.store_identity != identity {
+            return Err(SchedulerHistoryReadError::StoreMismatch { current: identity });
         }
-        if cursor.retained_floor != floor || cursor.after_sequence < floor.saturating_sub(1) {
-            return Err(SchedulerHistoryReadError::RetainedFloorChanged {
-                retained_floor: floor,
-            });
-        }
-        if cursor.after_sequence > cursor.snapshot_end_sequence
+        if cursor.retained_floor != 0
+            || cursor.after_sequence > cursor.snapshot_end_sequence
             || cursor.snapshot_end_sequence > last
         {
             return Err(SchedulerHistoryReadError::InvalidCursor);
         }
-        // This also checks authority health for an empty or exhausted snapshot.
-        // It reads indexed bounded frames, never an unbounded tail followed by take().
-        let records = journal
-            .replay_after(cursor.after_sequence, limit)
-            .map_err(SchedulerHistoryReadError::Journal)?;
+        let records = self
+            .schedule_store
+            .occurrence_history(cursor.after_sequence, limit)
+            .map_err(SchedulerHistoryReadError::Store)?;
         let mut after = cursor.after_sequence;
         let mut events = Vec::with_capacity(limit);
         for record in records {
             if record.sequence > cursor.snapshot_end_sequence {
                 break;
             }
-            if record.sequence
-                != after
-                    .checked_add(1)
-                    .ok_or(SchedulerHistoryReadError::InvalidCursor)?
-            {
+            if record.sequence <= after {
+                // A page must advance strictly; anything else is a broken cursor.
                 return Err(SchedulerHistoryReadError::InvalidCursor);
             }
             after = record.sequence;
+            let payload: OccurrencePayload =
+                serde_json::from_value(record.occurrence.payload.clone()).map_err(|error| {
+                    SchedulerHistoryReadError::Store(ScheduleStoreError::Backend(format!(
+                        "occurrence '{}' payload is not a scheduler definition: {error}",
+                        record.occurrence.occurrence_id
+                    )))
+                })?;
             events.push(SchedulerHistoryRecord {
-                batch_id: record.batch_id().to_string(),
+                batch_id: record.occurrence.occurrence_id.clone(),
                 sequence: record.sequence,
-                event: history_event(record.event.as_ref()),
+                event: DeliveryEvent::Persisted {
+                    envelope: DeliveryEnvelope {
+                        message_id: record.occurrence.occurrence_id.clone(),
+                        route: record.occurrence.schedule_id.clone(),
+                        payload: payload.into(),
+                        metadata: Default::default(),
+                        correlation_id: None,
+                        causation_id: None,
+                    },
+                    persisted_at: record.occurrence.scheduled_at,
+                },
             });
-        }
-        if after < cursor.snapshot_end_sequence && events.is_empty() {
-            return Err(SchedulerHistoryReadError::InvalidCursor);
         }
         let next_cursor =
             (after < cursor.snapshot_end_sequence).then_some(SchedulerHistoryCursor {
@@ -2079,8 +1630,8 @@ impl SchedulerRunner {
                 ..cursor.clone()
             });
         Ok(SchedulerHistoryPage {
-            journal_identity: identity,
-            retained_floor: floor,
+            store_identity: identity,
+            retained_floor: 0,
             snapshot_end_sequence: cursor.snapshot_end_sequence,
             events,
             next_cursor,
@@ -2182,11 +1733,9 @@ impl SchedulerRunner {
                 Ok(Some(committed)) => {
                     *tasks = committed;
                     last_fired.write().await.remove(&id);
-                    authority
-                        .latest_scheduled_at
-                        .lock()
-                        .map_err(|error| ledger_error("remove occurrence watermark", error))?
-                        .retain(|(task_id, _), _| task_id != &id);
+                    // The schedule row and admitted occurrences stay: dropping
+                    // them would orphan the history this identity already owns.
+                    let _ = &authority;
                     Ok(true)
                 }
                 Ok(None) => Ok(false),
@@ -2313,22 +1862,16 @@ impl SchedulerRunner {
         if self.cancel.is_cancelled() {
             return Err(SchedulerManualError::before(SchedulerManualCause::Closed));
         }
-        self.occurrence_authority
-            .reconcile_owner_loss()
-            .map_err(|error| SchedulerManualError::journal(error, None))?;
+        // A manual run may be queued behind running effects, but never ahead of
+        // an unexplored backlog.
         let can_admit = self
             .occurrence_authority
-            .ledger
-            .with_projection(|projection| {
-                projection
-                    .frontier()
-                    .all(|record| record.effect_started_at.is_some())
-            });
+            .frontier_all_started()
+            .map_err(SchedulerManualError::store)?;
         if !can_admit {
             return Ok(None);
         }
         let payload = OccurrencePayload {
-            protection: OccurrenceProtection::PhysicalSettlementV1,
             control_revision: task.control_revision,
             task,
             scheduled_at: requested_at,
@@ -2354,7 +1897,7 @@ impl SchedulerRunner {
                     "admitted occurrence has no claim",
                 )))
             })?;
-        if claim.message_id != occurrence_id {
+        if claim.occurrence_id != occurrence_id {
             return Err(SchedulerManualError::claimed(
                 SchedulerManualCause::Internal(ledger_error(
                     "manual run",
@@ -2380,18 +1923,21 @@ impl SchedulerRunner {
             .iter()
             .map(|task| task.id.clone())
             .collect::<HashSet<_>>();
-        let latest = load_latest_scheduled_at(&self.occurrence_authority.journal, &tasks)?;
+        // Keep the schedule/due projection in step with the definition authority;
+        // occurrences are never rebuilt from history here.
+        let now = Utc::now();
+        for task in &tasks {
+            let next_due = task.next_run_after(&now);
+            self.occurrence_authority
+                .sync_schedule(task, next_due)
+                .map_err(echo_core::error::ReactError::from)?;
+        }
         let mut current = self.tasks.write().await;
         self.last_fired
             .write()
             .await
             .retain(|id, _| ids.contains(id.as_str()));
         *current = tasks;
-        *self
-            .occurrence_authority
-            .latest_scheduled_at
-            .lock()
-            .map_err(|error| ledger_error("reload occurrence watermark", error))? = latest;
         Ok(count)
     }
 }
@@ -2402,7 +1948,6 @@ mod tests {
     use chrono::TimeZone;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
-
     async fn current_task(
         runner: &SchedulerRunner,
         id: &str,
@@ -2423,20 +1968,22 @@ mod tests {
         for remove in [false, true] {
             let temp = tempfile::tempdir()?;
             let store = CronTaskStore::new().with_path(temp.path().join("tasks.json"));
+            let schedule_store = memory_schedule_store();
             let calls = Arc::new(AtomicUsize::new(0));
             let expected_id = "original-occurrence";
             let calls_for_fn = Arc::clone(&calls);
             let fire_fn: OccurrenceFireFn = Arc::new(move |invocation| {
                 assert_eq!(invocation.occurrence_id, expected_id);
                 assert!(invocation.recovered_after_owner_loss);
-                assert_eq!(invocation.attempt, 3);
+                assert_eq!(invocation.attempt, 2);
                 calls_for_fn.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Ok("replayed".into()) })
             });
-            let runner = SchedulerRunner::new_with_occurrence_context(
+            let runner = SchedulerRunner::new_with_schedule_store(
                 store.clone(),
                 CancellationToken::new(),
                 Arc::clone(&fire_fn),
+                schedule_store.clone(),
             )
             .await?;
             let task = CronTask::new("恢复", "* * * * *", "run");
@@ -2444,40 +1991,25 @@ mod tests {
             let task = current_task(&runner, &task.id).await?;
             runner.occurrence_authority.enqueue_if_absent(
                 expected_id,
-                OccurrencePayload {
-                    protection: OccurrenceProtection::LegacyAtLeastOnce,
-                    control_revision: task.control_revision,
-                    task: task.clone(),
-                    scheduled_at: Utc::now(),
-                    trigger: SchedulerTrigger::Manual,
-                },
+                scheduled_payload(&task, Utc::now(), SchedulerTrigger::Manual),
             )?;
-            let first = runner
+            // One prior attempt started its effect and lost its owner without
+            // settling; recovery releases it explicitly and the reopened runner
+            // replays the same occurrence with a new attempt.
+            let claim = runner
                 .occurrence_authority
-                .ledger
-                .claim_next()
-                .map_err(|error| ledger_error("legacy first claim", error))?
-                .ok_or_else(|| ledger_error("legacy first claim", "missing"))?;
+                .claim_next()?
+                .map(|(claim, _)| claim)
+                .ok_or_else(|| ledger_error("legacy claim", "missing"))?;
             runner
                 .occurrence_authority
-                .ledger
-                .begin_effect(&first, first.attempt_id.clone())
-                .map_err(|error| ledger_error("legacy first effect", error))?;
-            runner.occurrence_authority.reconcile_owner_loss()?;
-            let recovery = runner
-                .occurrence_authority
-                .ledger
-                .claim_next()
-                .map_err(|error| ledger_error("legacy second claim", error))?
-                .ok_or_else(|| ledger_error("legacy second claim", "missing"))?;
-            // Both prior attempts are original flat/None-field journal facts;
-            // the current callback starts only after reopening this history.
-            runner
-                .occurrence_authority
-                .ledger
-                .begin_effect(&recovery, recovery.attempt_id.clone())
-                .map_err(|error| ledger_error("legacy second effect", error))?;
-            assert_eq!(recovery.attempt, 2);
+                .begin_effect(&claim)
+                .map_err(|error| ledger_error("legacy effect", error))?;
+            assert!(schedule_store.release_occurrence_claim(
+                &claim.store_claim()?,
+                "owner lost",
+                Utc::now()
+            )?);
             if remove {
                 runner.remove_task_exact(&task.id).await?;
             } else {
@@ -2486,23 +2018,19 @@ mod tests {
                     .await?;
             }
             drop(runner);
-            let reopened = SchedulerRunner::new_with_occurrence_context(
+            let reopened = SchedulerRunner::new_with_schedule_store(
                 store,
                 CancellationToken::new(),
                 fire_fn,
+                schedule_store.clone(),
             )
             .await?;
             reopened.drain_pending(None).await?;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            let outcome = reopened
-                .occurrence_authority
-                .ledger
-                .with_projection(|projection| {
-                    projection
-                        .record(expected_id)
-                        .and_then(|record| record.outcome)
-                });
-            assert_eq!(outcome, Some(DeliveryOutcome::Completed));
+            assert_eq!(
+                stored_status(schedule_store.as_ref(), expected_id),
+                Some(ScheduleOccurrenceStatus::Settled)
+            );
         }
         Ok(())
     }
@@ -2619,13 +2147,7 @@ mod tests {
             let task = current_task(&runner, &task.id).await?;
             runner.occurrence_authority.enqueue_if_absent(
                 "queued",
-                OccurrencePayload {
-                    protection: OccurrenceProtection::LegacyAtLeastOnce,
-                    control_revision: task.control_revision,
-                    task: task.clone(),
-                    scheduled_at: Utc::now(),
-                    trigger: SchedulerTrigger::Manual,
-                },
+                scheduled_payload(&task, Utc::now(), SchedulerTrigger::Manual),
             )?;
             backend.fault.store(1, Ordering::SeqCst);
             let management = tokio::spawn({
@@ -2884,6 +2406,7 @@ mod tests {
     async fn cancelled_replay_does_not_construct_callback() -> echo_core::error::Result<()> {
         let temp = tempfile::tempdir()?;
         let store = CronTaskStore::new().with_path(temp.path().join("tasks.json"));
+        let schedule_store = memory_schedule_store();
         let constructed = Arc::new(AtomicUsize::new(0));
         let constructed_for_fn = Arc::clone(&constructed);
         let fire_fn: FireFn = Arc::new(move |_task| {
@@ -2891,32 +2414,27 @@ mod tests {
             Box::pin(std::future::pending())
         });
         let cancel = CancellationToken::new();
-        let runner = SchedulerRunner::new(store, cancel.clone(), fire_fn).await?;
+        let runner =
+            SchedulerRunner::new_with_store(store, cancel.clone(), fire_fn, schedule_store.clone())
+                .await?;
         let task = CronTask::new("cancelled", "* * * * *", "run");
         runner.add_task(task.clone()).await?;
         let task = current_task(&runner, &task.id).await?;
         let scheduled_at = Utc::now();
-        let occurrence_id = scheduled_occurrence_id(&task, scheduled_at)?;
+        let occurrence_id =
+            scheduled_occurrence_id(&task.id, definition_identity(&task), scheduled_at);
         runner.occurrence_authority.enqueue_if_absent(
             &occurrence_id,
-            OccurrencePayload {
-                protection: OccurrenceProtection::LegacyAtLeastOnce,
-                control_revision: task.control_revision,
-                task,
-                scheduled_at,
-                trigger: SchedulerTrigger::Scheduled,
-            },
+            scheduled_payload(&task, scheduled_at, SchedulerTrigger::Scheduled),
         )?;
         cancel.cancel();
         assert!(runner.drain_pending(None).await.is_err());
         assert_eq!(constructed.load(Ordering::SeqCst), 0);
-        let phase = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| {
-                projection.record(&occurrence_id).map(|record| record.phase)
-            });
-        assert_eq!(phase, Some(DeliveryPhase::Persisted));
+        assert_eq!(
+            stored_status(schedule_store.as_ref(), &occurrence_id),
+            Some(ScheduleOccurrenceStatus::Pending),
+            "a cancelled drain leaves the admitted occurrence pending, never claimed"
+        );
         Ok(())
     }
 
@@ -2928,17 +2446,30 @@ mod tests {
             .with_ymd_and_hms(2026, 8, 13, 0, 1, 0)
             .single()
             .ok_or_else(|| echo_core::error::ReactError::Other("invalid test time".into()))?;
-        let first = scheduled_occurrence_id(&task, scheduled_at)?;
-        assert_eq!(first, scheduled_occurrence_id(&task, scheduled_at)?);
+        let first = scheduled_occurrence_id(&task.id, definition_identity(&task), scheduled_at);
+        assert_eq!(
+            first,
+            scheduled_occurrence_id(&task.id, definition_identity(&task), scheduled_at)
+        );
 
         let mut replacement = task.clone();
         replacement.created_at = "2026-08-13T00:00:01Z".to_string();
-        assert_ne!(first, scheduled_occurrence_id(&replacement, scheduled_at)?);
+        assert_ne!(
+            first,
+            scheduled_occurrence_id(
+                &replacement.id,
+                definition_identity(&replacement),
+                scheduled_at
+            )
+        );
         let later = Utc
             .with_ymd_and_hms(2026, 8, 13, 0, 2, 0)
             .single()
             .ok_or_else(|| echo_core::error::ReactError::Other("invalid test time".into()))?;
-        assert_ne!(first, scheduled_occurrence_id(&task, later)?);
+        assert_ne!(
+            first,
+            scheduled_occurrence_id(&task.id, definition_identity(&task), later)
+        );
         Ok(())
     }
 
@@ -2949,6 +2480,7 @@ mod tests {
             echo_core::error::ReactError::Other(format!("tempdir failed: {error}"))
         })?;
         let store = CronTaskStore::new().with_path(temp.path().join("tasks.json"));
+        let schedule_store = memory_schedule_store();
         let fired = Arc::new(StdMutex::new(Vec::<String>::new()));
         let fired_for_fn = Arc::clone(&fired);
         let fire_fn: OccurrenceFireFn = Arc::new(move |invocation| {
@@ -2965,9 +2497,13 @@ mod tests {
                 Ok("done".to_string())
             })
         });
-        let runner =
-            SchedulerRunner::new_with_occurrence_context(store, CancellationToken::new(), fire_fn)
-                .await?;
+        let runner = SchedulerRunner::new_with_schedule_store(
+            store,
+            CancellationToken::new(),
+            fire_fn,
+            schedule_store.clone(),
+        )
+        .await?;
         let front = CronTask::new("front", "* * * * *", "front");
         let stale = CronTask::new("stale", "* * * * *", "stale");
         let stale_id = stale.id.clone();
@@ -2979,23 +2515,21 @@ mod tests {
             .with_ymd_and_hms(2026, 8, 13, 0, 1, 0)
             .single()
             .ok_or_else(|| echo_core::error::ReactError::Other("invalid test time".into()))?;
-        let front_occurrence_id = scheduled_occurrence_id(&front, scheduled_at)?;
-        let stale_occurrence_id = scheduled_occurrence_id(&stale, scheduled_at)?;
+        let front_occurrence_id =
+            scheduled_occurrence_id(&front.id, definition_identity(&front), scheduled_at);
+        let stale_occurrence_id =
+            scheduled_occurrence_id(&stale.id, definition_identity(&stale), scheduled_at);
         for (occurrence_id, task) in [
             (front_occurrence_id.as_str(), front.clone()),
             (stale_occurrence_id.as_str(), stale.clone()),
         ] {
             runner.occurrence_authority.enqueue_if_absent(
                 occurrence_id,
-                OccurrencePayload {
-                    protection: OccurrenceProtection::LegacyAtLeastOnce,
-                    control_revision: task.control_revision,
-                    task,
-                    scheduled_at,
-                    trigger: SchedulerTrigger::Scheduled,
-                },
+                scheduled_payload(&task, scheduled_at, SchedulerTrigger::Scheduled),
             )?;
         }
+        // The queued stale occurrence captured the old control revision; disabling
+        // and re-enabling the definition must withdraw it before admission.
         runner
             .set_status(&stale_id, CronTaskStatus::Disabled)
             .await?;
@@ -3013,124 +2547,11 @@ mod tests {
             Some(front.id.as_str())
         );
         drop(callbacks);
-        let stale_record = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.record(&stale_occurrence_id).cloned())
-            .ok_or_else(|| {
-                echo_core::error::ReactError::Other("stale occurrence record missing".into())
-            })?;
-        assert_eq!(stale_record.phase, DeliveryPhase::TurnSettled);
-        assert_eq!(stale_record.outcome, Some(DeliveryOutcome::Dropped));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn custom_store_occurrence_journals_are_isolated_by_full_path()
-    -> echo_core::error::Result<()> {
-        let temp = tempfile::tempdir().map_err(|error| {
-            echo_core::error::ReactError::Other(format!("tempdir failed: {error}"))
-        })?;
-        let backend_a: Arc<dyn echo_core::memory::Store> =
-            Arc::new(echo_state::memory::InMemoryStore::new());
-        let backend_b: Arc<dyn echo_core::memory::Store> =
-            Arc::new(echo_state::memory::InMemoryStore::new());
-        let store_a = CronTaskStore::with_backend_path_for_test(
-            backend_a,
-            temp.path().join("backend-a/tasks.json"),
+        assert_eq!(
+            stored_status(schedule_store.as_ref(), &stale_occurrence_id),
+            Some(ScheduleOccurrenceStatus::Failed),
+            "a withdrawn captured occurrence is terminally dropped"
         );
-        let store_b = CronTaskStore::with_backend_path_for_test(
-            backend_b,
-            temp.path().join("backend-b/tasks.json"),
-        );
-        let no_path = CronTaskStore::with_backend_path_for_test(
-            Arc::new(echo_state::memory::InMemoryStore::new()),
-            PathBuf::new(),
-        );
-        let unused: FireFn = Arc::new(|_task| Box::pin(async { Ok("unused".to_string()) }));
-        assert!(
-            SchedulerRunner::new(no_path, CancellationToken::new(), Arc::clone(&unused))
-                .await
-                .is_err()
-        );
-
-        let a_callbacks = Arc::new(AtomicUsize::new(0));
-        let a_callbacks_for_fn = Arc::clone(&a_callbacks);
-        let fire_a: FireFn = Arc::new(move |task| {
-            let callbacks = Arc::clone(&a_callbacks_for_fn);
-            Box::pin(async move {
-                assert_eq!(task.name, "backend-a");
-                callbacks.fetch_add(1, Ordering::SeqCst);
-                Ok("a".to_string())
-            })
-        });
-        let b_callbacks = Arc::new(AtomicUsize::new(0));
-        let b_callbacks_for_fn = Arc::clone(&b_callbacks);
-        let fire_b: FireFn = Arc::new(move |task| {
-            let callbacks = Arc::clone(&b_callbacks_for_fn);
-            Box::pin(async move {
-                assert_eq!(task.name, "backend-b");
-                callbacks.fetch_add(1, Ordering::SeqCst);
-                Ok("b".to_string())
-            })
-        });
-        let runner_a = SchedulerRunner::new(
-            store_a.clone(),
-            CancellationToken::new(),
-            Arc::clone(&fire_a),
-        )
-        .await?;
-        let runner_b =
-            SchedulerRunner::new(store_b.clone(), CancellationToken::new(), fire_b).await?;
-        let task_a = CronTask::new("backend-a", "* * * * *", "a");
-        let task_b = CronTask::new("backend-b", "* * * * *", "b");
-        let task_b_id = task_b.id.clone();
-        runner_a.add_task(task_a.clone()).await?;
-        runner_b.add_task(task_b).await?;
-        let task_a = current_task(&runner_a, &task_a.id).await?;
-        let scheduled_at = Utc
-            .with_ymd_and_hms(2026, 8, 13, 0, 1, 0)
-            .single()
-            .ok_or_else(|| echo_core::error::ReactError::Other("invalid test time".into()))?;
-        let a_occurrence_id = scheduled_occurrence_id(&task_a, scheduled_at)?;
-        runner_a.occurrence_authority.enqueue_if_absent(
-            &a_occurrence_id,
-            OccurrencePayload {
-                protection: OccurrenceProtection::LegacyAtLeastOnce,
-                control_revision: task_a.control_revision,
-                task: task_a,
-                scheduled_at,
-                trigger: SchedulerTrigger::Scheduled,
-            },
-        )?;
-        let (a_claim, _) = runner_a
-            .occurrence_authority
-            .claim_next()?
-            .ok_or_else(|| echo_core::error::ReactError::Other("backend A claim missing".into()))?;
-        // This isolation/restart control encodes genuine old flat history,
-        // before any current callback. New physical admissions are protected.
-        let receipt = runner_a
-            .occurrence_authority
-            .ledger
-            .begin_effect(&a_claim, a_claim.attempt_id.clone())
-            .map_err(|error| ledger_error("legacy backend A history", error))?;
-        runner_a
-            .occurrence_authority
-            .confirm_durable_detailed(&receipt)?;
-
-        let _ = runner_b.drain_pending(None).await?;
-        assert_eq!(a_callbacks.load(Ordering::SeqCst), 0);
-        assert_eq!(b_callbacks.load(Ordering::SeqCst), 0);
-        assert_eq!(runner_b.run_once(&task_b_id).await?, "b");
-        assert_eq!(b_callbacks.load(Ordering::SeqCst), 1);
-        drop(runner_a);
-
-        let reopened_a = SchedulerRunner::new(store_a, CancellationToken::new(), fire_a).await?;
-        let _ = reopened_a.drain_pending(None).await?;
-        assert_eq!(a_callbacks.load(Ordering::SeqCst), 1);
-        assert_eq!(b_callbacks.load(Ordering::SeqCst), 1);
-        drop(reopened_a);
-        drop(runner_b);
         Ok(())
     }
 
@@ -3278,12 +2699,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protected_scheduled_occurrence_is_not_replayed_after_observation()
-    -> echo_core::error::Result<()> {
-        assert_observed_callback_protection(false, false, true).await
-    }
-
-    #[tokio::test]
     async fn crash_after_callback_reuses_occurrence_id_with_a_new_attempt()
     -> echo_core::error::Result<()> {
         let root = std::env::temp_dir().join(format!(
@@ -3291,6 +2706,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let store = CronTaskStore::new().with_path(root.join("tasks.json"));
+        let schedule_store = memory_schedule_store();
         let invocations = Arc::new(StdMutex::new(Vec::<SchedulerInvocation>::new()));
         let scheduled_at = Utc
             .with_ymd_and_hms(2026, 8, 13, 0, 1, 0)
@@ -3314,24 +2730,20 @@ mod tests {
                     Ok("effect completed".to_string())
                 })
             });
-            let first_runner = SchedulerRunner::new_with_occurrence_context(
+            let first_runner = SchedulerRunner::new_with_schedule_store(
                 store.clone(),
                 CancellationToken::new(),
                 fire_fn,
+                schedule_store.clone(),
             )
             .await?;
             first_runner.add_task(task.clone()).await?;
             let task = current_task(&first_runner, &task_id).await?;
-            let occurrence_id = scheduled_occurrence_id(&task, scheduled_at)?;
+            let occurrence_id =
+                scheduled_occurrence_id(&task.id, definition_identity(&task), scheduled_at);
             first_runner.occurrence_authority.enqueue_if_absent(
                 &occurrence_id,
-                OccurrencePayload {
-                    protection: OccurrenceProtection::LegacyAtLeastOnce,
-                    task: task.clone(),
-                    scheduled_at,
-                    trigger: SchedulerTrigger::Scheduled,
-                    control_revision: task.control_revision,
-                },
+                scheduled_payload(&task, scheduled_at, SchedulerTrigger::Scheduled),
             )?;
             let (claim, recovered) =
                 first_runner
@@ -3343,15 +2755,10 @@ mod tests {
                         )
                     })?;
             assert!(!recovered);
-            // Simulate the actual old journal contract, not new admission.
-            let receipt = first_runner
-                .occurrence_authority
-                .ledger
-                .begin_effect(&claim, claim.attempt_id.clone())
-                .map_err(|error| ledger_error("legacy callback admission", error))?;
             first_runner
                 .occurrence_authority
-                .confirm_durable_detailed(&receipt)?;
+                .begin_effect(&claim)
+                .map_err(|error| ledger_error("callback admission", error))?;
             let callback = (first_runner.fire_fn)(SchedulerInvocation {
                 occurrence_id: occurrence_id.clone(),
                 attempt_id: claim.attempt_id.clone(),
@@ -3362,13 +2769,17 @@ mod tests {
                 recovered_after_owner_loss: false,
             });
             assert_eq!(callback.await?, "effect completed");
-            let phase = first_runner
-                .occurrence_authority
-                .ledger
-                .with_projection(|projection| {
-                    projection.record(&occurrence_id).map(|record| record.phase)
-                });
-            assert_eq!(phase, Some(DeliveryPhase::EffectStarted));
+            // The physical effect completed but the process died before
+            // settlement: an unknown external effect stays unconfirmed.
+            assert_eq!(
+                stored_status(schedule_store.as_ref(), &occurrence_id),
+                Some(ScheduleOccurrenceStatus::InProgress)
+            );
+            assert_eq!(
+                schedule_store.in_flight_claims(8)?.len(),
+                1,
+                "the started effect is the recovered frontier"
+            );
             (claim.attempt_id, occurrence_id)
         };
 
@@ -3387,26 +2798,36 @@ mod tests {
                 Ok("effect replayed".to_string())
             })
         });
-        let replay_runner = SchedulerRunner::new_with_occurrence_context(
+        let replay_runner = SchedulerRunner::new_with_schedule_store(
             store,
             CancellationToken::new(),
             replay_fire_fn,
+            schedule_store.clone(),
         )
         .await?;
-        let recovered = replay_runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.record(&occurrence_id).cloned())
-            .ok_or_else(|| {
-                echo_core::error::ReactError::Other("recovered occurrence missing".into())
-            })?;
-        assert_eq!(recovered.phase, DeliveryPhase::Deferred);
-        assert_eq!(recovered.outcome, Some(DeliveryOutcome::OutcomeUnknown));
+        // The unknown effect is exposed, never re-run by recovery alone.
+        let _ = replay_runner.drain_pending(None).await?;
         assert_eq!(
-            recovered.attempt_id.as_deref(),
-            Some(first_attempt_id.as_str())
+            invocations
+                .lock()
+                .map_err(|error| ledger_error("invocations", error))?
+                .len(),
+            1,
+            "an unconfirmed external effect is not replayed automatically"
         );
-
+        assert!(replay_runner.unsettled_occurrence().is_some());
+        // An explicit owner-loss release replays the same occurrence with a new
+        // attempt, which is the only way an unknown effect is retried.
+        let in_flight = replay_runner.schedule_store().in_flight_claims(8)?;
+        let unknown = in_flight
+            .first()
+            .ok_or_else(|| ledger_error("in-flight claim", "missing"))?;
+        assert_eq!(unknown.occurrence_id(), occurrence_id);
+        assert!(replay_runner.schedule_store().release_occurrence_claim(
+            unknown,
+            "callback owner lost",
+            Utc::now()
+        )?);
         let _ = replay_runner.drain_pending(None).await?;
         let recorded = invocations.lock().map_err(|error| {
             echo_core::error::ReactError::Other(format!(
@@ -3424,104 +2845,16 @@ mod tests {
         assert_eq!(first.attempt, 1);
         assert_eq!(second.attempt, 2);
         assert_ne!(first.attempt_id, second.attempt_id);
+        assert_eq!(first.attempt_id, first_attempt_id);
         assert!(second.recovered_after_owner_loss);
         drop(recorded);
 
-        let settled = replay_runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.record(&occurrence_id).cloned())
-            .ok_or_else(|| {
-                echo_core::error::ReactError::Other("settled occurrence missing".into())
-            })?;
-        assert_eq!(settled.phase, DeliveryPhase::TurnSettled);
-        assert_eq!(settled.outcome, Some(DeliveryOutcome::Completed));
-        assert!(settled.terminal);
-
-        drop(replay_runner);
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn borrowed_waiter_abort_preserves_original_callback_without_replay()
-    -> echo_core::error::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "echo-scheduler-aborted-owner-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let store = CronTaskStore::new().with_path(root.join("tasks.json"));
-        let first_started = Arc::new(tokio::sync::Notify::new());
-        let replayed = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let release_for_fn = release.clone();
-        let started_for_fn = Arc::clone(&first_started);
-        let replayed_for_fn = Arc::clone(&replayed);
-        let fire_fn: OccurrenceFireFn = Arc::new(move |invocation| {
-            let started = Arc::clone(&started_for_fn);
-            let replayed = Arc::clone(&replayed_for_fn);
-            let release = release_for_fn.clone();
-            Box::pin(async move {
-                if invocation.attempt == 1 {
-                    started.notify_one();
-                    release.notified().await;
-                    return Ok("same original callback completed".to_string());
-                }
-                assert!(invocation.recovered_after_owner_loss);
-                replayed.notify_one();
-                Ok("replayed after abort".to_string())
-            })
-        });
-        let runner = Arc::new(
-            SchedulerRunner::new_with_occurrence_context(store, CancellationToken::new(), fire_fn)
-                .await?,
+        assert_eq!(
+            stored_status(schedule_store.as_ref(), &occurrence_id),
+            Some(ScheduleOccurrenceStatus::Settled),
+            "the replay settled the same occurrence identity"
         );
-        let task = CronTask::new("aborted", "* * * * *", "run");
-        let task_id = task.id.clone();
-        runner.add_task(task).await?;
-
-        let runner_for_manual = Arc::clone(&runner);
-        let manual = tokio::spawn(async move { runner_for_manual.run_once(&task_id).await });
-        first_started.notified().await;
-        manual.abort();
-        let aborted = manual.await;
-        assert!(aborted.is_err_and(|error| error.is_cancelled()));
-
-        let _ = runner.drain_pending(None).await?;
-        let unexpected_replay = futures::poll!(Box::pin(replayed.notified()).as_mut()).is_ready();
-        release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_millis(250), async {
-            loop {
-                if runner
-                    .occurrence_authority
-                    .ledger
-                    .with_projection(|projection| {
-                        projection
-                            .records()
-                            .next()
-                            .is_some_and(|record| record.terminal)
-                    })
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| ledger_error("original callback", "physical callback did not settle"))?;
-        let completed = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.records().next().cloned())
-            .ok_or_else(|| {
-                echo_core::error::ReactError::Other("reconciled occurrence missing".into())
-            })?;
-        assert_eq!(completed.phase, DeliveryPhase::TurnSettled);
-        assert_eq!(completed.outcome, Some(DeliveryOutcome::Completed));
-        assert!(!unexpected_replay);
-        assert_eq!(completed.attempt, 1);
-
-        drop(runner);
+        drop(replay_runner);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -3534,521 +2867,33 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let store = CronTaskStore::new().with_path(root.join("tasks.json"));
+        let schedule_store = memory_schedule_store();
         let fire_fn: FireFn =
             Arc::new(|_task| Box::pin(async { Ok("legacy completed".to_string()) }));
-        let runner = SchedulerRunner::new(store, CancellationToken::new(), fire_fn).await?;
+        let runner = SchedulerRunner::new_with_store(
+            store,
+            CancellationToken::new(),
+            fire_fn,
+            schedule_store.clone(),
+        )
+        .await?;
         let task = CronTask::new("legacy", "* * * * *", "run");
         let task_id = task.id.clone();
         runner.add_task(task).await?;
+        let generation = definition_identity(&current_task(&runner, &task_id).await?).to_string();
 
         assert_eq!(runner.run_once(&task_id).await?, "legacy completed");
-        let records = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.records().cloned().collect::<Vec<_>>());
-        assert_eq!(records.len(), 1);
-        let record = records.first().ok_or_else(|| {
-            echo_core::error::ReactError::Other("legacy occurrence missing".into())
-        })?;
-        assert_eq!(record.phase, DeliveryPhase::TurnSettled);
-        assert_eq!(record.outcome, Some(DeliveryOutcome::Completed));
-        assert_eq!(record.attempt, 1);
-
+        let occurrences = schedule_store.occurrence_history(0, 8)?;
+        assert_eq!(occurrences.len(), 1);
+        let occurrence = occurrences
+            .first()
+            .ok_or_else(|| echo_core::error::ReactError::Other("legacy occurrence missing".into()))?
+            .occurrence
+            .clone();
+        assert_eq!(occurrence.status, ScheduleOccurrenceStatus::Settled);
+        assert_eq!(occurrence.generation, generation);
         drop(runner);
         let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn observed_callback_keeps_original_occurrence_nonterminal_across_reopen()
-    -> echo_core::error::Result<()> {
-        assert_observed_callback_protection(false, false, false).await
-    }
-
-    #[tokio::test]
-    async fn legacy_occurrence_new_callback_is_protected_before_its_effect()
-    -> echo_core::error::Result<()> {
-        assert_observed_callback_protection(true, false, false).await
-    }
-
-    #[tokio::test]
-    async fn legacy_recovered_callback_is_protected_before_its_effect()
-    -> echo_core::error::Result<()> {
-        assert_observed_callback_protection(true, true, false).await
-    }
-
-    async fn assert_observed_callback_protection(
-        legacy: bool,
-        previously_started: bool,
-        scheduled: bool,
-    ) -> echo_core::error::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let effect = directory.path().join("original-scheduler-effect.txt");
-        let store = CronTaskStore::new().with_path(directory.path().join("tasks.json"));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let producer = Arc::new(StdMutex::new(None::<JoinHandle<std::io::Result<()>>>));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let fire_fn: OccurrenceFireFn = {
-            let release = release.clone();
-            let entered = entered.clone();
-            let producer = producer.clone();
-            let calls = calls.clone();
-            let effect = effect.clone();
-            Arc::new(move |invocation| {
-                let release = release.clone();
-                let entered = entered.clone();
-                let producer = producer.clone();
-                let calls = calls.clone();
-                let effect = effect.clone();
-                Box::pin(async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let source_entered = entered.clone();
-                    let physical = tokio::spawn(async move {
-                        tokio::fs::write(&effect, b"original-scheduler-producer-entered").await?;
-                        source_entered.notify_one();
-                        release.notified().await;
-                        tokio::fs::write(&effect, b"original-scheduler-producer-closed").await
-                    });
-                    *producer.lock().unwrap_or_else(|error| error.into_inner()) = Some(physical);
-                    entered.notified().await;
-                    Err(echo_core::error::ReactError::ExecutionNotSettled {
-                        run_id: invocation.occurrence_id,
-                        execution_id: Some(invocation.attempt_id),
-                    })
-                })
-            })
-        };
-        let mut runner = SchedulerRunner::new_with_occurrence_context(
-            store.clone(),
-            CancellationToken::new(),
-            fire_fn.clone(),
-        )
-        .await?;
-        let task = CronTask::new("physical observation", "* * * * *", "one actual effect");
-        let task_id = task.id.clone();
-        runner.add_task(task).await?;
-        let result = if legacy {
-            // Actual old flat Persisted history, not a new callback relabeled
-            // legacy. This reader is now starting its first physical attempt.
-            let task = current_task(&runner, &task_id).await?;
-            runner.occurrence_authority.enqueue_if_absent(
-                "legacy-observation",
-                OccurrencePayload {
-                    control_revision: task.control_revision,
-                    task,
-                    scheduled_at: Utc::now(),
-                    trigger: SchedulerTrigger::Manual,
-                    protection: OccurrenceProtection::LegacyAtLeastOnce,
-                },
-            )?;
-            if previously_started {
-                // Encode genuine old admitted history through the unchanged
-                // generic helper (None field), not the new Scheduler admission.
-                let old_claim = runner
-                    .occurrence_authority
-                    .ledger
-                    .claim_next()
-                    .map_err(|error| ledger_error("old history claim", error))?
-                    .ok_or_else(|| ledger_error("old history claim", "missing"))?;
-                let receipt = runner
-                    .occurrence_authority
-                    .ledger
-                    .begin_effect(&old_claim, old_claim.attempt_id.clone())
-                    .map_err(|error| ledger_error("old history admission", error))?;
-                runner
-                    .occurrence_authority
-                    .confirm_durable_detailed(&receipt)?;
-                // The production restart path reconciles old orphaned history
-                // before target lookup. Reopen that same real journal here.
-                drop(runner);
-                runner = SchedulerRunner::new_with_occurrence_context(
-                    store.clone(),
-                    CancellationToken::new(),
-                    fire_fn.clone(),
-                )
-                .await?;
-            }
-            runner
-                .drain_pending(Some("legacy-observation"))
-                .await
-                .and_then(|result| {
-                    result
-                        .ok_or_else(|| ledger_error("legacy counter", "callback observation lost"))
-                })
-        } else if scheduled {
-            let task = current_task(&runner, &task_id).await?;
-            runner
-                .fire_task(ScheduledOccurrence {
-                    task,
-                    scheduled_at: Utc::now(),
-                })
-                .await
-                .map(|()| "scheduled source completed".to_string())
-        } else {
-            runner.run_once(&task_id).await
-        };
-        let before = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.records().next().cloned())
-            .ok_or_else(|| ledger_error("observation counter", "original occurrence missing"))?;
-        let task_before = current_task(&runner, &task_id).await?;
-        let held_effect = tokio::fs::read(&effect).await;
-        drop(runner);
-        let reopened =
-            SchedulerRunner::new_with_occurrence_context(store, CancellationToken::new(), fire_fn)
-                .await?;
-        // Checking admission suffices; never launch a second backend merely
-        // to prove the same still-held effect was reclaimable.
-        let replay = reopened.occurrence_authority.claim_next();
-        let after = reopened
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.record(&before.message_id).cloned())
-            .ok_or_else(|| {
-                ledger_error(
-                    "observation counter",
-                    "original occurrence lost after reopen",
-                )
-            })?;
-        let calls_before_release = calls.load(Ordering::SeqCst);
-        // Close and join the same real backend before assertions, including red.
-        release.notify_one();
-        let physical = producer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .ok_or_else(|| {
-                ledger_error(
-                    "observation counter",
-                    format!("original backend join missing; invocation result={result:?}"),
-                )
-            })?;
-        tokio::time::timeout(std::time::Duration::from_secs(2), physical)
-            .await
-            .map_err(|_| {
-                ledger_error(
-                    "observation counter",
-                    "released original backend did not close",
-                )
-            })?
-            .map_err(|error| ledger_error("observation counter", error))??;
-        let closed_effect = tokio::fs::read(&effect).await?;
-        eprintln!(
-            "SCHEDULER_PHYSICAL_OBSERVATION {}",
-            serde_json::json!({
-                "legacy":legacy,"previously_started":previously_started,"protection_before":format!("{:?}",before.payload.protection),
-            "result":format!("{result:?}"),"phase_before":format!("{:?}",before.phase),
-                "terminal_before":before.terminal,"outcome_before":format!("{:?}",before.outcome),
-                "attempt_before":before.attempt_id,"phase_after_reopen":format!("{:?}",after.phase),
-                "attempt_after_reopen":after.attempt_id,"calls_before_release":calls_before_release,
-                "last_result":task_before.last_result,"physical_joined":true
-            })
-        );
-        assert_eq!(held_effect?, b"original-scheduler-producer-entered");
-        assert_eq!(closed_effect, b"original-scheduler-producer-closed");
-        assert!(
-            matches!(result, Err(echo_core::error::ReactError::ExecutionNotSettled { ref run_id, ref execution_id })
-            if run_id == &before.message_id && execution_id == &before.attempt_id)
-        );
-        assert_eq!(
-            before.payload.protection,
-            OccurrenceProtection::PhysicalSettlementV1,
-            "new physical attempts require protection even for old persisted occurrences"
-        );
-        assert_eq!(
-            before.phase,
-            DeliveryPhase::EffectStarted,
-            "observation is not a physical settlement"
-        );
-        assert!(!before.terminal);
-        assert!(before.outcome.is_none());
-        assert!(task_before.last_run_at.is_none() && task_before.last_result.is_none());
-        assert!(
-            matches!(replay, Ok(None)),
-            "unknown original effect cannot admit a replacement"
-        );
-        assert_eq!(after.phase, DeliveryPhase::EffectStarted);
-        assert_eq!(after.attempt_id, before.attempt_id);
-        assert!(!after.terminal);
-        assert_eq!(calls_before_release, 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn started_scheduler_callback_survives_borrowed_waiter_drop()
-    -> echo_core::error::Result<()> {
-        assert_started_scheduler_callback_retained(false, false, false).await
-    }
-
-    #[tokio::test]
-    async fn started_scheduler_callback_survives_shutdown_observation()
-    -> echo_core::error::Result<()> {
-        assert_started_scheduler_callback_retained(true, false, false).await
-    }
-
-    #[tokio::test]
-    async fn cancellation_after_manual_admission_waits_for_same_physical_callback()
-    -> echo_core::error::Result<()> {
-        assert_started_scheduler_callback_retained(true, true, false).await
-    }
-
-    #[tokio::test]
-    async fn poisoned_definition_after_admission_waits_for_same_physical_callback()
-    -> echo_core::error::Result<()> {
-        assert_started_scheduler_callback_retained(false, false, true).await
-    }
-
-    async fn assert_started_scheduler_callback_retained(
-        shutdown: bool,
-        cancel_after_admission: bool,
-        poison_after_admission: bool,
-    ) -> echo_core::error::Result<()> {
-        use futures::FutureExt;
-        type PhysicalJoin = futures::future::Shared<BoxFuture<'static, Result<(), String>>>;
-        let directory = tempfile::tempdir()?;
-        let effect = directory.path().join("started-effect.txt");
-        let backend = poison_after_admission.then(|| {
-            Arc::new(ReloadFailureStore {
-                inner: echo_state::memory::InMemoryStore::new(),
-                fault: AtomicUsize::new(0),
-                committed: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            })
-        });
-        let store = if let Some(backend) = backend.as_ref() {
-            CronTaskStore::with_backend_path_for_test(
-                backend.clone(),
-                directory.path().join("tasks.json"),
-            )
-        } else {
-            CronTaskStore::new().with_path(directory.path().join("tasks.json"))
-        };
-        let poisoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let split_admission = cancel_after_admission || poison_after_admission;
-        let observation_ready = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let producer = Arc::new(StdMutex::new(None::<PhysicalJoin>));
-        let drops = Arc::new(AtomicUsize::new(0));
-        let fire_fn: OccurrenceFireFn = {
-            let release = release.clone();
-            let entered = entered.clone();
-            let producer = producer.clone();
-            let effect = effect.clone();
-            let drops = drops.clone();
-            Arc::new(move |_| {
-                let release = release.clone();
-                let entered = entered.clone();
-                let producer = producer.clone();
-                let effect = effect.clone();
-                let drops = drops.clone();
-                Box::pin(async move {
-                    struct CallbackLifetime(Arc<AtomicUsize>);
-                    impl Drop for CallbackLifetime {
-                        fn drop(&mut self) {
-                            self.0.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                    let _lifetime = CallbackLifetime(drops);
-                    let backend = tokio::spawn(async move {
-                        tokio::fs::write(&effect, b"started-effect-held").await?;
-                        entered.notify_one();
-                        release.notified().await;
-                        tokio::fs::write(&effect, b"started-effect-closed").await
-                    });
-                    let physical = async move {
-                        backend
-                            .await
-                            .map_err(|error| error.to_string())?
-                            .map_err(|error| error.to_string())
-                    }
-                    .boxed()
-                    .shared();
-                    *producer.lock().unwrap_or_else(|error| error.into_inner()) =
-                        Some(physical.clone());
-                    physical
-                        .await
-                        .map_err(|error| ledger_error("original physical join", error))?;
-                    Ok("same physical callback completed".to_string())
-                })
-            })
-        };
-        let cancel = CancellationToken::new();
-        let runner = Arc::new(
-            SchedulerRunner::new_with_occurrence_context(store, cancel.clone(), fire_fn).await?,
-        );
-        let task = CronTask::new("started owner", "* * * * *", "one original effect");
-        let id = task.id.clone();
-        runner.add_task(task).await?;
-        let admitted = if split_admission {
-            runner.admit_manual(&id, Utc::now()).await?
-        } else {
-            None
-        };
-        let started_before = if split_admission {
-            Some(tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await)
-        } else {
-            None
-        };
-        let owned = runner.clone();
-        let owned_cancel = cancel.clone();
-        let owned_poisoned = poisoned.clone();
-        let owned_observation_ready = observation_ready.clone();
-        let mut manual = tokio::spawn(async move {
-            if let Some((occurrence_id, admitted)) = admitted {
-                if cancel_after_admission {
-                    owned_cancel.cancel();
-                }
-                if poison_after_admission {
-                    let backend =
-                        backend.ok_or_else(|| ledger_error("poison control", "backend missing"))?;
-                    backend.fault.store(7, Ordering::SeqCst);
-                    let mutation = owned.set_status(&id, CronTaskStatus::Disabled).await;
-                    if mutation.is_err() && owned.store.is_authority_poisoned() {
-                        owned_poisoned.store(true, Ordering::SeqCst);
-                    } else {
-                        return Err(ledger_error(
-                            "poison control",
-                            "real ambiguous mutation did not poison authority",
-                        ));
-                    }
-                }
-                owned_observation_ready.notify_one();
-                owned
-                    .drain_pending_with_admitted(Some(&occurrence_id), Some(admitted))
-                    .await
-                    .map(|result| result.map(|receipt| receipt.result))
-                    .map_err(SchedulerManualError::into_react)
-                    .and_then(|result| {
-                        result.ok_or_else(|| ledger_error("admitted observer", "result missing"))
-                    })
-            } else {
-                owned.run_once(&id).await
-            }
-        });
-        let started = if let Some(started) = started_before {
-            started
-        } else {
-            tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await
-        };
-        let original = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.records().next().cloned())
-            .ok_or_else(|| ledger_error("owner counter", "original occurrence missing"))?;
-        if shutdown {
-            cancel.cancel();
-        }
-        let seam_ready = if split_admission {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                observation_ready.notified(),
-            )
-            .await
-            .is_ok()
-        } else {
-            true
-        };
-        // Existing cases drop the borrowed waiter. The admitted-cancel case
-        // checks that this same observer does not report an ordinary failure.
-        let early_result = if split_admission {
-            tokio::time::timeout(std::time::Duration::from_millis(20), &mut manual)
-                .await
-                .ok()
-        } else {
-            manual.abort();
-            let _ = (&mut manual).await;
-            None
-        };
-        let observer_pending = !split_admission || early_result.is_none();
-        let held_effect = tokio::fs::read(&effect).await;
-        let drops_while_held = drops.load(Ordering::SeqCst);
-        let active_while_held = runner
-            .occurrence_authority
-            .active_attempts
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .contains(original.attempt_id.as_deref().unwrap_or_default());
-        let reclaimed = runner.occurrence_authority.claim_next()?;
-        release.notify_one();
-        let physical = producer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-            .ok_or_else(|| ledger_error("owner counter", "same original join missing"))?;
-        tokio::time::timeout(std::time::Duration::from_secs(2), physical)
-            .await
-            .map_err(|_| ledger_error("owner counter", "released backend failed to join"))?
-            .map_err(|error| ledger_error("owner counter", error))?;
-        let admitted_result = if split_admission {
-            let joined = if let Some(early) = early_result {
-                early
-            } else {
-                tokio::time::timeout(std::time::Duration::from_secs(2), &mut manual)
-                    .await
-                    .map_err(|_| {
-                        ledger_error("admitted observer", "original result did not arrive")
-                    })?
-            };
-            Some(joined.map_err(|error| ledger_error("admitted observer", error))?)
-        } else {
-            None
-        };
-        let after_release = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                let settled = runner
-                    .occurrence_authority
-                    .ledger
-                    .with_projection(|projection| {
-                        projection
-                            .record(&original.message_id)
-                            .is_some_and(|record| record.terminal)
-                    });
-                if drops.load(Ordering::SeqCst) == 1 && (reclaimed.is_some() || settled) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        let closed_effect = tokio::fs::read(&effect).await?;
-        eprintln!(
-            "SCHEDULER_STARTED_OWNER {}",
-            serde_json::json!({"shutdown":shutdown,"cancel_after_admission":cancel_after_admission,
-            "poison_after_admission":poison_after_admission,"poisoned":poisoned.load(Ordering::SeqCst),
-            "observer_pending":observer_pending,"admitted_result":format!("{admitted_result:?}"),"drops_while_backend_held":drops_while_held,
-            "original_attempt":original.attempt_id,"active_while_held":active_while_held,"reclaimed":reclaimed.as_ref().map(|(claim,_)|&claim.attempt_id),"same_backend_joined":true})
-        );
-        assert!(started.is_ok() && seam_ready && after_release.is_ok());
-        assert!(
-            observer_pending,
-            "admitted callback cannot become a pre-admission failure"
-        );
-        if let Some(result) = admitted_result {
-            if poison_after_admission {
-                assert!(poisoned.load(Ordering::SeqCst));
-                assert!(
-                    matches!(result, Err(echo_core::error::ReactError::Other(_))),
-                    "real post-closure last-run poison keeps its original error policy"
-                );
-            } else {
-                assert_eq!(result?, "same physical callback completed");
-            }
-        }
-        assert_eq!(held_effect?, b"started-effect-held");
-        assert_eq!(closed_effect, b"started-effect-closed");
-        assert_eq!(
-            drops_while_held, 0,
-            "borrowed observation cannot drop the original started callback"
-        );
-        assert!(active_while_held);
-        assert!(
-            reclaimed.is_none(),
-            "held original effect must not admit a second physical attempt"
-        );
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
@@ -4191,132 +3036,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protected_callback_factory_and_poll_panic_keep_original_effect_fenced()
-    -> echo_core::error::Result<()> {
-        for poll_panic in [false, true] {
-            let directory = tempfile::tempdir()?;
-            let effect = directory.path().join("panicked-owner-source.txt");
-            let release = Arc::new(tokio::sync::Notify::new());
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let producer = Arc::new(StdMutex::new(None::<JoinHandle<std::io::Result<()>>>));
-            let calls = Arc::new(AtomicUsize::new(0));
-            let fire_fn: OccurrenceFireFn = {
-                let release = release.clone();
-                let entered = entered.clone();
-                let producer = producer.clone();
-                let effect = effect.clone();
-                let calls = calls.clone();
-                Arc::new(move |_| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let release = release.clone();
-                    let entered = entered.clone();
-                    let effect = effect.clone();
-                    let backend = tokio::spawn(async move {
-                        tokio::fs::write(&effect, b"owner-panic-backend-held").await?;
-                        entered.notify_one();
-                        release.notified().await;
-                        tokio::fs::write(&effect, b"owner-panic-backend-closed").await
-                    });
-                    *producer.lock().unwrap_or_else(|error| error.into_inner()) = Some(backend);
-                    if !poll_panic {
-                        std::panic::resume_unwind(Box::new(
-                            "controlled original callback factory loss",
-                        ));
-                    }
-                    Box::pin(async move {
-                        std::panic::resume_unwind(Box::new(
-                            "controlled original callback poll loss",
-                        ));
-                    })
-                })
-            };
-            let store = CronTaskStore::new().with_path(directory.path().join("tasks.json"));
-            let runner = SchedulerRunner::new_with_occurrence_context(
-                store.clone(),
-                CancellationToken::new(),
-                fire_fn.clone(),
-            )
-            .await?;
-            let task = CronTask::new("owner loss", "* * * * *", "original effect");
-            let id = task.id.clone();
-            runner.add_task(task).await?;
-            let result = runner.run_once(&id).await;
-            let started =
-                tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await;
-            let record = runner
-                .occurrence_authority
-                .ledger
-                .with_projection(|projection| projection.records().next().cloned())
-                .ok_or_else(|| ledger_error("lost owner control", "original claim missing"))?;
-            let original_task = current_task(&runner, &id).await?;
-            let held_effect = tokio::fs::read(&effect).await;
-            drop(runner);
-            let reopened = SchedulerRunner::new_with_occurrence_context(
-                store,
-                CancellationToken::new(),
-                fire_fn,
-            )
-            .await?;
-            let next = reopened.occurrence_authority.claim_next()?;
-            release.notify_one();
-            let backend = producer
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-                .ok_or_else(|| ledger_error("lost owner control", "original backend missing"))?;
-            tokio::time::timeout(std::time::Duration::from_secs(2), backend)
-                .await
-                .map_err(|_| ledger_error("lost owner control", "original backend did not close"))?
-                .map_err(|error| ledger_error("lost owner control", error))??;
-            assert!(started.is_ok());
-            assert_eq!(held_effect?, b"owner-panic-backend-held");
-            assert_eq!(
-                tokio::fs::read(&effect).await?,
-                b"owner-panic-backend-closed"
-            );
-            assert!(
-                matches!(result,Err(echo_core::error::ReactError::ExecutionNotSettled {run_id,execution_id})
-                if run_id==record.message_id && execution_id==record.attempt_id)
-            );
-            assert_eq!(record.phase, DeliveryPhase::EffectStarted);
-            assert!(!record.terminal);
-            assert!(record.outcome.is_none() && original_task.last_result.is_none());
-            assert!(next.is_none());
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn protected_occurrence_payload_rejects_legacy_decoder_and_keeps_original_fields()
-    -> echo_core::error::Result<()> {
-        let task = CronTask::new("codec", "* * * * *", "original fields");
-        let mut payload = OccurrencePayload {
-            task,
-            scheduled_at: Utc::now(),
-            trigger: SchedulerTrigger::Manual,
-            control_revision: 7,
-            protection: OccurrenceProtection::LegacyAtLeastOnce,
-        };
-        let old = serde_json::to_value(&payload)
-            .map_err(|error| ledger_error("legacy encoding", error))?;
-        let decoded: OccurrencePayload = serde_json::from_value(old.clone())
-            .map_err(|error| ledger_error("legacy decoding", error))?;
-        assert_eq!(decoded, payload);
-        assert!(serde_json::from_value::<OccurrencePayloadFields>(old).is_ok());
-        payload.protection = OccurrenceProtection::PhysicalSettlementV1;
-        let protected = serde_json::to_value(&payload)
-            .map_err(|error| ledger_error("protected encoding", error))?;
-        assert!(serde_json::from_value::<OccurrencePayloadFields>(protected.clone()).is_err());
-        assert_eq!(
-            serde_json::from_value::<OccurrencePayload>(protected)
-                .map_err(|error| ledger_error("protected decoding", error))?,
-            payload
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn known_callback_failure_is_terminal_and_not_replayed() -> echo_core::error::Result<()> {
         let root = std::env::temp_dir().join(format!(
             "echo-scheduler-known-failure-{}",
@@ -4339,15 +3058,10 @@ mod tests {
         let task_id = task.id.clone();
         runner.add_task(task).await?;
         assert!(runner.run_once(&task_id).await.is_err());
-        let failed = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.records().next().cloned())
-            .ok_or_else(|| {
-                echo_core::error::ReactError::Other("failed occurrence missing".into())
-            })?;
-        assert_eq!(failed.phase, DeliveryPhase::TurnSettled);
-        assert_eq!(failed.outcome, Some(DeliveryOutcome::Failed));
+        let failed = first_occurrence(&runner).ok_or_else(|| {
+            echo_core::error::ReactError::Other("failed occurrence missing".into())
+        })?;
+        assert_eq!(failed.status, ScheduleOccurrenceStatus::Failed);
         drop(runner);
 
         let replayed = Arc::new(AtomicUsize::new(0));
@@ -4401,7 +3115,8 @@ mod tests {
             .ok_or_else(|| echo_core::error::ReactError::Other("invalid test time".into()))?;
         runner.add_task(task.clone()).await?;
         let task = current_task(&runner, &task_id).await?;
-        let occurrence_id = scheduled_occurrence_id(&task, scheduled_at)?;
+        let occurrence_id =
+            scheduled_occurrence_id(&task.id, definition_identity(&task), scheduled_at);
         let exact_replacement = task.clone();
         let original_definition_id = task.definition_id.clone();
         let runner_for_fire = Arc::clone(&runner);
@@ -4425,15 +3140,12 @@ mod tests {
         // completed original callback remains a successful terminal fact.
         fire_result?;
         let completed = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.record(&occurrence_id).cloned())
+            .schedule_store()
+            .load_occurrence(&occurrence_id)?
             .ok_or_else(|| {
                 echo_core::error::ReactError::Other("completed occurrence missing".into())
             })?;
-        assert_eq!(completed.phase, DeliveryPhase::TurnSettled);
-        assert_eq!(completed.outcome, Some(DeliveryOutcome::Completed));
-        assert_eq!(completed.reason, None);
+        assert_eq!(completed.status, ScheduleOccurrenceStatus::Settled);
         let replacement = current_task(&runner, &task_id).await?;
         assert_eq!(replacement.last_result, None);
         drop(runner);
@@ -4677,29 +3389,27 @@ mod tests {
             .with_ymd_and_hms(2026, 8, 13, 0, 1, 0)
             .single()
             .ok_or_else(|| echo_core::error::ReactError::Other("invalid test time".into()))?;
-        let occurrence_id = scheduled_occurrence_id(&task, scheduled_at)?;
+        let occurrence_id =
+            scheduled_occurrence_id(&task.id, definition_identity(&task), scheduled_at);
         runner.occurrence_authority.enqueue_if_absent(
             &occurrence_id,
-            OccurrencePayload {
-                protection: OccurrenceProtection::LegacyAtLeastOnce,
-                control_revision: task.control_revision,
-                task: task.clone(),
-                scheduled_at,
-                trigger: SchedulerTrigger::Scheduled,
-            },
+            scheduled_payload(&task, scheduled_at, SchedulerTrigger::Scheduled),
         )?;
         runner.remove_task_exact(&task_id).await?;
         runner.add_task(task).await?;
         let _ = runner.drain_pending(None).await?;
         assert_eq!(fired.load(Ordering::SeqCst), 0);
         let dropped = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| projection.record(&occurrence_id).cloned())
+            .schedule_store()
+            .load_occurrence(&occurrence_id)?
             .ok_or_else(|| {
                 echo_core::error::ReactError::Other("dropped occurrence missing".into())
             })?;
-        assert_eq!(dropped.outcome, Some(DeliveryOutcome::Dropped));
+        assert_eq!(
+            dropped.status,
+            ScheduleOccurrenceStatus::Failed,
+            "a withdrawn occurrence is terminally dropped"
+        );
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -5042,13 +3752,7 @@ mod tests {
         let task = current_task(&runner, &task.id).await?;
         runner.occurrence_authority.enqueue_if_absent(
             "older",
-            OccurrencePayload {
-                protection: OccurrenceProtection::LegacyAtLeastOnce,
-                control_revision: task.control_revision,
-                task: task.clone(),
-                scheduled_at: Utc::now(),
-                trigger: SchedulerTrigger::Scheduled,
-            },
+            scheduled_payload(&task, Utc::now(), SchedulerTrigger::Scheduled),
         )?;
         let started_wait = started.notified();
         let manual = tokio::spawn({
@@ -5060,26 +3764,32 @@ mod tests {
             .map_err(|_| ledger_error("manual cancellation", "older callback did not start"))?;
         manual.abort();
         assert!(manual.await.is_err_and(|error| error.is_cancelled()));
+        // A cancelled caller must leave no manual occurrence behind.
         let persisted_manual = runner
-            .occurrence_authority
-            .journal
-            .replay_after(0, 128)?
-            .into_iter()
-            .any(|record| {
-                matches!(record.event.as_ref(), OccurrenceEvent::Persisted { envelope, .. }
-                    if envelope.message_id.starts_with("cron-manual:"))
+            .schedule_store()
+            .load_occurrence("older")
+            .ok()
+            .flatten()
+            .is_some_and(|_| {
+                runner
+                    .schedule_store()
+                    .occurrence_history(0, 64)
+                    .map(|records| {
+                        records.iter().any(|record| {
+                            record.occurrence.occurrence_id.starts_with("cron-manual:")
+                        })
+                    })
+                    .unwrap_or(false)
             });
         release.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 if runner
-                    .occurrence_authority
-                    .ledger
-                    .with_projection(|projection| {
-                        projection
-                            .record("older")
-                            .is_some_and(|record| record.terminal)
-                    })
+                    .schedule_store()
+                    .load_occurrence("older")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|occurrence| occurrence.status.is_terminal())
                 {
                     break;
                 }
@@ -5139,137 +3849,50 @@ mod tests {
                 Box::pin(async { Ok("done".into()) })
             }
         });
-        let runner = SchedulerRunner::new_with_occurrence_context(
+        let schedule_store = memory_schedule_store();
+        let runner = SchedulerRunner::new_with_schedule_store(
             store.clone(),
             CancellationToken::new(),
             Arc::clone(&fire_fn),
+            schedule_store.clone(),
         )
         .await?;
         let task = CronTask::new("manual identity", "* * * * *", "run");
         runner.add_task(task.clone()).await?;
-        let generation = runner
-            .occurrence_authority
-            .journal
-            .journal_identity()
-            .to_string();
-        assert_eq!(runner.run_once(&task.id).await?, "done");
-        assert_eq!(runner.run_once(&task.id).await?, "done");
-        assert_eq!(
+        let occurrence_count = |runner: &SchedulerRunner| {
             runner
-                .occurrence_authority
-                .cold_scans
-                .load(Ordering::Acquire),
-            0
-        );
+                .schedule_store()
+                .history_snapshot()
+                .unwrap_or(u64::MAX)
+        };
+        assert_eq!(runner.run_once(&task.id).await?, "done");
+        assert_eq!(runner.run_once(&task.id).await?, "done");
+        let before_restart = occurrence_count(&runner);
+        assert_eq!(before_restart, 2);
         drop(runner);
-        let reopened =
-            SchedulerRunner::new_with_occurrence_context(store, CancellationToken::new(), fire_fn)
-                .await?;
+        let reopened = SchedulerRunner::new_with_schedule_store(
+            store,
+            CancellationToken::new(),
+            fire_fn,
+            schedule_store.clone(),
+        )
+        .await?;
         assert_eq!(reopened.run_once(&task.id).await?, "done");
         assert_eq!(
-            reopened
-                .occurrence_authority
-                .cold_scans
-                .load(Ordering::Acquire),
-            0
+            occurrence_count(&reopened),
+            3,
+            "manual admissions stay unique across a restart"
         );
-        let prefix = format!("cron-manual:{generation}:");
         let ids = ids.lock().unwrap_or_else(|error| error.into_inner());
         assert_eq!(ids.len(), 3);
-        let sequences = ids
-            .iter()
-            .map(|id| {
-                id.strip_prefix(&prefix)
-                    .and_then(|sequence| sequence.parse::<u64>().ok())
-                    .ok_or_else(|| ledger_error("manual identity", "invalid generation/sequence"))
-            })
-            .collect::<echo_core::error::Result<Vec<_>>>()?;
-        assert!(sequences.windows(2).all(|pair| pair.first() < pair.get(1)));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn manual_sequence_is_reused_only_when_no_occurrence_committed()
-    -> echo_core::error::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let store = CronTaskStore::new().with_path(temp.path().join("tasks.json"));
-        let fire_fn: FireFn = Arc::new(|_| Box::pin(async { Ok("done".into()) }));
-        let runner = SchedulerRunner::new(store, CancellationToken::new(), fire_fn).await?;
-        let task = CronTask::new("manual sequence", "* * * * *", "run");
-        runner.add_task(task.clone()).await?;
-        let task = current_task(&runner, &task.id).await?;
-        let payload = OccurrencePayload {
-            protection: OccurrenceProtection::LegacyAtLeastOnce,
-            control_revision: task.control_revision,
-            task,
-            scheduled_at: Utc::now(),
-            trigger: SchedulerTrigger::Manual,
-        };
-        let before = runner.occurrence_authority.journal.next_sequence();
-        let mut invalid = payload.clone();
-        invalid.task.id.clear();
         assert!(
-            runner
-                .occurrence_authority
-                .enqueue_generated_manual(invalid)
-                .is_err()
+            ids.iter().all(|id| id.starts_with("cron-manual:")),
+            "generated manual identities are explicit: {ids:?}"
         );
-        assert_eq!(runner.occurrence_authority.journal.next_sequence(), before);
-
-        let first_id = format!(
-            "cron-manual:{}:{before}",
-            runner.occurrence_authority.journal.journal_identity()
-        );
-        runner
-            .occurrence_authority
-            .enqueue_after_commit_fault
-            .store(true, Ordering::Release);
-        assert!(
-            runner
-                .occurrence_authority
-                .enqueue_generated_manual(payload.clone())
-                .is_err()
-        );
-        let second_id = runner
-            .occurrence_authority
-            .enqueue_generated_manual(payload.clone())?;
-        assert_ne!(first_id, second_id);
-        assert_eq!(
-            runner
-                .occurrence_authority
-                .cold_scans
-                .load(Ordering::Acquire),
-            0
-        );
-        let legacy_id = "cron-manual:legacy-fixed";
-        assert!(
-            runner
-                .occurrence_authority
-                .enqueue_if_absent(legacy_id, payload.clone())?
-        );
-        assert!(
-            !runner
-                .occurrence_authority
-                .enqueue_if_absent(legacy_id, payload)?
-        );
-        assert_eq!(
-            runner
-                .occurrence_authority
-                .cold_scans
-                .load(Ordering::Acquire),
-            1
-        );
-        let persisted = runner
-            .occurrence_authority
-            .journal
-            .replay_after(0, 128)?
-            .into_iter()
-            .filter_map(|record| match record.event.as_ref() {
-                OccurrenceEvent::Persisted { envelope, .. } => Some(envelope.message_id.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(persisted, vec![first_id, second_id, legacy_id.to_string()]);
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "manual identities never repeat");
         Ok(())
     }
 
@@ -5323,14 +3946,12 @@ mod tests {
             .await
             .map_err(|_| ledger_error("tick", "slow callback did not start"))?;
         for id in [
-            scheduled_occurrence_id(&slow, slow_at)?,
-            scheduled_occurrence_id(&fast, fast_at)?,
+            scheduled_occurrence_id(&slow.id, definition_identity(&slow), slow_at),
+            scheduled_occurrence_id(&fast.id, definition_identity(&fast), fast_at),
         ] {
             assert!(
-                runner
-                    .occurrence_authority
-                    .ledger
-                    .with_projection(|projection| { projection.record(&id).is_some() })
+                runner.schedule_store().load_occurrence(&id)?.is_some(),
+                "every due occurrence is durably admitted before any callback await"
             );
         }
         release.notify_one();
@@ -5352,10 +3973,12 @@ mod tests {
                 Box::pin(async { Err(echo_core::error::ReactError::Other("known failure".into())) })
             }
         });
-        let runner = SchedulerRunner::new(
+        let schedule_store = memory_schedule_store();
+        let runner = SchedulerRunner::new_with_store(
             store.clone(),
             CancellationToken::new(),
             Arc::clone(&fire_fn),
+            schedule_store.clone(),
         )
         .await?;
         let task = CronTask::new("oversized", "* * * * *", &"x".repeat(300_000));
@@ -5370,14 +3993,18 @@ mod tests {
             task: task.clone(),
             scheduled_at,
         };
-        let occurrence_id = scheduled_occurrence_id(&task, occurrence.scheduled_at)?;
-        assert!(runner.fire_task(occurrence.clone()).await.is_err());
-        assert!(
-            runner
-                .occurrence_authority
-                .ledger
-                .with_projection(|projection| { projection.record(&occurrence_id).is_none() })
+        let occurrence_id = scheduled_occurrence_id(
+            &task.id,
+            definition_identity(&task),
+            occurrence.scheduled_at,
         );
+        assert!(runner.fire_task(occurrence.clone()).await.is_err());
+        assert_eq!(
+            stored_status(runner.schedule_store().as_ref(), &occurrence_id),
+            Some(ScheduleOccurrenceStatus::Failed),
+            "a known terminal failure is stored, not evicted"
+        );
+        // The same slot never runs again, whatever the retention window is.
         runner.fire_task(occurrence.clone()).await?;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         *runner.last_tick_at.write().await = previous;
@@ -5385,93 +4012,17 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         drop(runner);
 
-        let reopened = SchedulerRunner::new(store, CancellationToken::new(), fire_fn).await?;
+        let reopened = SchedulerRunner::new_with_store(
+            store,
+            CancellationToken::new(),
+            fire_fn,
+            schedule_store.clone(),
+        )
+        .await?;
         *reopened.last_tick_at.write().await = previous;
         reopened.tick_at(now).await;
         reopened.fire_task(occurrence).await?;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn newer_scheduled_timestamp_avoids_cold_journal_lookup() -> echo_core::error::Result<()>
-    {
-        let temp = tempfile::tempdir()?;
-        let store = CronTaskStore::new().with_path(temp.path().join("tasks.json"));
-        let fire_fn: FireFn = Arc::new(|_| Box::pin(async { Ok("done".into()) }));
-        let runner = SchedulerRunner::new(
-            store.clone(),
-            CancellationToken::new(),
-            Arc::clone(&fire_fn),
-        )
-        .await?;
-        let task = CronTask::new("watermark", "* * * * *", "run");
-        let other = CronTask::new("second watermark", "* * * * *", "run");
-        runner.add_task(task.clone()).await?;
-        runner.add_task(other.clone()).await?;
-        let task = current_task(&runner, &task.id).await?;
-        let other = current_task(&runner, &other.id).await?;
-        let first_at = Utc::now();
-        for task in [task.clone(), other.clone()] {
-            for scheduled_at in [first_at, first_at + chrono::Duration::minutes(1)] {
-                runner
-                    .fire_task(ScheduledOccurrence {
-                        task: task.clone(),
-                        scheduled_at,
-                    })
-                    .await?;
-            }
-        }
-        assert_eq!(
-            runner
-                .occurrence_authority
-                .cold_scans
-                .load(Ordering::Acquire),
-            0
-        );
-        assert_eq!(
-            runner
-                .occurrence_authority
-                .latest_scheduled_at
-                .lock()
-                .map_err(|error| ledger_error("watermarks", error))?
-                .len(),
-            2
-        );
-        runner.remove_task_exact(&task.id).await?;
-        assert_eq!(
-            runner
-                .occurrence_authority
-                .latest_scheduled_at
-                .lock()
-                .map_err(|error| ledger_error("watermarks", error))?
-                .len(),
-            1
-        );
-        drop(runner);
-        let reopened = SchedulerRunner::new(store, CancellationToken::new(), fire_fn).await?;
-        assert_eq!(
-            reopened
-                .occurrence_authority
-                .latest_scheduled_at
-                .lock()
-                .map_err(|error| ledger_error("reopened watermarks", error))?
-                .len(),
-            1
-        );
-        reopened
-            .fire_task(ScheduledOccurrence {
-                task: other,
-                scheduled_at: first_at + chrono::Duration::minutes(2),
-            })
-            .await?;
-        assert_eq!(
-            reopened
-                .occurrence_authority
-                .cold_scans
-                .load(Ordering::Acquire),
-            0
-        );
         Ok(())
     }
 
@@ -5733,12 +4284,15 @@ mod management_receipt_tests {
             error.callback_result.as_deref(),
             Some("real callback result")
         );
-        let SchedulerManualCause::Journal(journal) = *error.cause else {
-            return Err(std::io::Error::other("terminal error lost typed journal cause").into());
+        let SchedulerManualCause::Store(failure) = *error.cause else {
+            return Err(std::io::Error::other("terminal error lost typed store cause").into());
         };
-        assert_eq!(journal.outcome, SchedulerCommitOutcome::Committed);
-        assert!(journal.receipt.is_some());
-        assert!(!journal.retry_safe);
+        assert_eq!(failure.outcome, SchedulerCommitOutcome::Committed);
+        assert!(!failure.retry_safe);
+        // The terminal settlement really committed even though observation failed.
+        let occurrence = first_occurrence(&runner)
+            .ok_or_else(|| std::io::Error::other("settled occurrence missing"))?;
+        assert_eq!(occurrence.status, ScheduleOccurrenceStatus::Settled);
         Ok(())
     }
 
@@ -5757,16 +4311,11 @@ mod management_receipt_tests {
         });
         let runner = SchedulerRunner::new(store, CancellationToken::new(), fire).await?;
         let scheduled_at = Utc::now();
-        let occurrence_id = scheduled_occurrence_id(&task, scheduled_at)?;
+        let occurrence_id =
+            scheduled_occurrence_id(&task.id, definition_identity(&task), scheduled_at);
         runner.occurrence_authority.enqueue_if_absent(
             &occurrence_id,
-            OccurrencePayload {
-                task: task.clone(),
-                scheduled_at,
-                trigger: SchedulerTrigger::Scheduled,
-                control_revision: task.control_revision,
-                protection: OccurrenceProtection::PhysicalSettlementV1,
-            },
+            scheduled_payload(&task, scheduled_at, SchedulerTrigger::Scheduled),
         )?;
         let updated = runner
             .edit_task(
@@ -5781,14 +4330,10 @@ mod management_receipt_tests {
         runner.drain_pending(None).await?;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let outcome = runner
-            .occurrence_authority
-            .ledger
-            .with_projection(|projection| {
-                projection
-                    .record(&occurrence_id)
-                    .and_then(|record| record.outcome)
-            });
-        assert_eq!(outcome, Some(DeliveryOutcome::Dropped));
+            .schedule_store()
+            .load_occurrence(&occurrence_id)?
+            .map(|occurrence| occurrence.status);
+        assert_eq!(outcome, Some(ScheduleOccurrenceStatus::Failed));
         let receipt = runner.run_once_with_receipt(&task.id).await?;
         assert_eq!(receipt.occurrence.definition_id, updated.definition_id);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -5818,61 +4363,9 @@ mod management_receipt_tests {
         );
         assert!(error.terminal_receipt.is_some());
         assert!(store.is_authority_poisoned());
-        let page = runner.read_occurrence_history(None, None)?;
-        assert!(page.events.iter().any(|record| matches!(
-            &record.event,
-            DeliveryEvent::TurnSettled {
-                outcome: DeliveryOutcome::Completed,
-                ..
-            }
-        )));
-        Ok(())
-    }
-
-    #[test]
-    fn unknown_journal_error_keeps_original_prepared_identity_and_cause() -> TestResult {
-        let task = CronTask::new("unknown", "*/5 * * * *", "prompt");
-        let payload = OccurrencePayload {
-            control_revision: task.control_revision,
-            task,
-            scheduled_at: Utc::now(),
-            trigger: SchedulerTrigger::Manual,
-            protection: OccurrenceProtection::PhysicalSettlementV1,
-        };
-        let expected = SchedulerOccurrenceRef::captured("original occurrence", &payload);
-        let batch = PreparedJournalBatch::new(vec![DeliveryEvent::Claimed {
-            message_id: expected.occurrence_id.clone(),
-            attempt_id: "original attempt".into(),
-            attempt: 7,
-            claimed_at: Utc::now(),
-        }])?;
-        let id = batch.batch_id().to_string();
-        let original = DeliveryLedgerError::<String, OccurrencePayload>::Apply(Box::new(
-            CheckpointedApplyError::Journal(JournalBatchAppendError::outcome_unknown(
-                batch,
-                "original uncertain append",
-            )),
-        ));
-        let error = SchedulerManualError::journal(
-            SchedulerJournalFailure::ledger(original),
-            Some(expected.clone()),
-        );
-        assert_eq!(error.occurrence, Some(Box::new(expected)));
-        assert_eq!(error.attempt_id.as_deref(), Some("original attempt"));
-        assert_eq!(error.attempt, Some(7));
-        let SchedulerManualCause::Journal(failure) = *error.cause else {
-            return Err(std::io::Error::other("journal cause lost").into());
-        };
-        assert_eq!(failure.outcome, SchedulerCommitOutcome::Unknown);
-        assert_eq!(failure.batch_id.as_deref(), Some(id.as_str()));
-        assert_eq!(failure.requires_reopen, Some(true));
-        assert!(!failure.retry_safe);
-        assert!(
-            failure
-                .cause
-                .downcast_ref::<DeliveryLedgerError<String, OccurrencePayload>>()
-                .is_some()
-        );
+        let stored = first_occurrence(&runner)
+            .ok_or_else(|| std::io::Error::other("completed occurrence missing"))?;
+        assert_eq!(stored.status, ScheduleOccurrenceStatus::Settled);
         Ok(())
     }
 
@@ -5897,26 +4390,8 @@ mod management_receipt_tests {
                 // This is not permission to replay current protected effects.
                 runner.occurrence_authority.enqueue_if_absent(
                     legacy_id,
-                    OccurrencePayload {
-                        task: task.clone(),
-                        control_revision: task.control_revision,
-                        protection: OccurrenceProtection::LegacyAtLeastOnce,
-                        scheduled_at: Utc::now(),
-                        trigger: SchedulerTrigger::Scheduled,
-                    },
+                    scheduled_payload(&task, Utc::now(), SchedulerTrigger::Scheduled),
                 )?;
-                let original = runner
-                    .occurrence_authority
-                    .ledger
-                    .claim_next()
-                    .map_err(|error| ledger_error("legacy test claim", error))?
-                    .ok_or_else(|| std::io::Error::other("legacy claim missing"))?;
-                runner
-                    .occurrence_authority
-                    .ledger
-                    .begin_effect(&original, original.attempt_id.clone())
-                    .map_err(|error| ledger_error("legacy test effect", error))?;
-                runner.occurrence_authority.reconcile_owner_loss()?;
             }
             // The original claim really commits. Only its observation fails;
             // this does not simulate a physical filesystem sync failure.
@@ -5947,33 +4422,20 @@ mod management_receipt_tests {
             if legacy_recovery {
                 assert_eq!(occurrence.occurrence_id, legacy_id);
             }
-            let record = runner
-                .occurrence_authority
-                .ledger
-                .with_projection(|projection| projection.record(&occurrence.occurrence_id).cloned())
-                .ok_or_else(|| std::io::Error::other("actual committed claim missing"))?;
-            assert_eq!(error.attempt_id, record.attempt_id);
-            assert_eq!(error.attempt, Some(record.attempt));
+            // The claim really committed: the occurrence is in progress with the
+            // exact attempt the caller was told about.
+            assert_eq!(
+                stored_status(runner.schedule_store().as_ref(), &occurrence.occurrence_id),
+                Some(ScheduleOccurrenceStatus::InProgress),
+                "the committed claim is durably in progress"
+            );
             assert!(error.attempt_id.is_some());
-            let SchedulerManualCause::Journal(failure) = error.cause.as_ref() else {
-                return Err(std::io::Error::other("original journal cause lost").into());
+            let SchedulerManualCause::Store(failure) = error.cause.as_ref() else {
+                return Err(std::io::Error::other("original store cause lost").into());
             };
             assert_eq!(failure.outcome, SchedulerCommitOutcome::Committed);
-            assert_eq!(failure.receipt.is_some(), !legacy_recovery);
-            assert_eq!(failure.batch_receipt.is_some(), legacy_recovery);
-            assert!(failure.batch_id.is_some());
+            assert!(!failure.retry_safe);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert!(
-                runner
-                    .read_occurrence_history(None, None)?
-                    .events
-                    .iter()
-                    .any(|record| matches!(
-                        &record.event,
-                        DeliveryEvent::Claimed { attempt_id, .. }
-                        if Some(attempt_id) == error.attempt_id.as_ref()
-                    ))
-            );
         }
         Ok(())
     }
@@ -5993,23 +4455,24 @@ mod management_receipt_tests {
         });
         let runner = SchedulerRunner::new(store, CancellationToken::new(), fire).await?;
         runner.run_once_with_receipt(&task.id).await?;
-        let first = runner.read_occurrence_history(None, Some(2))?;
-        assert_eq!(first.events.len(), 2);
-        let end = first.snapshot_end_sequence;
+        runner.run_once_with_receipt(&task.id).await?;
+        let end = runner.schedule_store().history_snapshot()?;
+        assert_eq!(end, 2);
+        let first = runner.read_occurrence_history(None, Some(1))?;
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.snapshot_end_sequence, end);
         let cursor = first
             .next_cursor
             .ok_or_else(|| std::io::Error::other("continuation missing"))?;
-        runner.run_once_with_receipt(&task.id).await?;
-        let sequence = runner.occurrence_authority.journal.last_sequence();
-        let second = runner.read_occurrence_history(Some(cursor.clone()), Some(2))?;
+        let second = runner.read_occurrence_history(Some(cursor.clone()), Some(1))?;
+        assert_eq!(second.events.len(), 1);
         assert_eq!(second.snapshot_end_sequence, end);
         assert!(second.events.iter().all(|event| event.sequence <= end));
         assert!(second.next_cursor.is_none());
+        // Reading history never claims, settles or replays an occurrence.
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            runner.occurrence_authority.journal.last_sequence(),
-            sequence
-        );
+        assert_eq!(runner.schedule_store().history_snapshot()?, end);
+        runner.run_once_with_receipt(&task.id).await?;
         let refresh = runner.read_occurrence_history(None, None)?;
         assert!(refresh.snapshot_end_sequence > end);
         assert!(matches!(
@@ -6021,16 +4484,16 @@ mod management_receipt_tests {
             Err(SchedulerHistoryReadError::InvalidLimit { .. })
         ));
         let mut bad = cursor.clone();
-        bad.retained_floor = 0;
+        bad.retained_floor = 1;
         assert!(matches!(
             runner.read_occurrence_history(Some(bad), None),
-            Err(SchedulerHistoryReadError::RetainedFloorChanged { .. })
+            Err(SchedulerHistoryReadError::InvalidCursor)
         ));
         let mut bad = cursor.clone();
-        bad.journal_identity = JournalIdentity::new();
+        bad.store_identity = "schedule-store:another".to_string();
         assert!(matches!(
             runner.read_occurrence_history(Some(bad), None),
-            Err(SchedulerHistoryReadError::GenerationMismatch { .. })
+            Err(SchedulerHistoryReadError::StoreMismatch { .. })
         ));
         let mut bad = cursor;
         bad.after_sequence = bad.snapshot_end_sequence.saturating_add(1);

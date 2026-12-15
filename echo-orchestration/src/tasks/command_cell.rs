@@ -322,6 +322,7 @@ struct CellArtifactState {
 pub struct CommandCellHandle {
     cell_id: String,
     name: String,
+    access_scope: Option<String>,
     /// Terminal-phase + exit code (write-once at completion).
     state: RwLock<CellState>,
     /// Tail-retained output; std Mutex (short critical sections, no await).
@@ -580,6 +581,13 @@ impl BackgroundCommandManager {
         prune_terminal_history(&self.cells, self.config.max_terminal_history);
     }
 
+    /// Compare the host's opaque identity without exposing it in snapshots.
+    pub fn belongs_to_scope(&self, cell_id: &str, access_scope: &str) -> bool {
+        self.cells
+            .get(cell_id)
+            .is_some_and(|entry| entry.access_scope.as_deref() == Some(access_scope))
+    }
+
     fn acquire_waiter_lease(
         &self,
         cell_id: &str,
@@ -605,6 +613,15 @@ impl BackgroundCommandManager {
     pub async fn prepare_launch(
         &self,
         request: CommandCellRequest,
+    ) -> std::result::Result<CommandCellReservation, CommandCellError> {
+        self.prepare_launch_in_scope(request, None).await
+    }
+
+    /// Retain opaque host access identity for the lifetime of the cell entry.
+    pub async fn prepare_launch_in_scope(
+        &self,
+        request: CommandCellRequest,
+        access_scope: Option<String>,
     ) -> std::result::Result<CommandCellReservation, CommandCellError> {
         self.validate_request(&request)?;
         let runtime =
@@ -691,6 +708,7 @@ impl BackgroundCommandManager {
         let handle = Arc::new(CommandCellHandle {
             cell_id: cell_id.clone(),
             name,
+            access_scope,
             state: RwLock::new(CellState {
                 phase: CommandCellPhase::Prepared,
                 exit_code: None,
@@ -2267,6 +2285,7 @@ mod tests {
         Arc::new(CommandCellHandle {
             cell_id: cell_id.to_string(),
             name: cell_id.to_string(),
+            access_scope: None,
             state: RwLock::new(CellState {
                 phase: CommandCellPhase::Running,
                 exit_code: None,

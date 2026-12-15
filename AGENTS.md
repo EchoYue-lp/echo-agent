@@ -1,14 +1,79 @@
 # echo-agent AGENTS.md
 
+## 2026-11-17 当前 SQLite Goal：个人桌面轻量设计
+
+用户已在当前主会话明确采用磁盘中 2026-11-17“个人桌面轻量设计”。本条取代下方旧通用 Goal/Review/产物证明链、消费者就绪证明、普遍 exactly-once、精确复活旧调用及完整外部环境恢复要求；旧源码、程序、失败、授权和验证原件保留原切点，不重签旧资格。执行入口仍为主根 `docs/supreme/specs/2026-11-12T1749-SQLite会话存储与输出去重/continuation-prompt.md`，以最新 Design、Goal、三个章节、delivery-map 和原 plan_04/05/07/09/06 为依据，五份活动计划保持 `ready`。
+
+- 主 Agent 理解目标、维护普通 Todo、自行执行或委派，并依据真实结果判断完成。取消 Echo 通用 Goal/Review/产物证明门禁；工具 success、Turn 结束、Todo 勾选和投递仍各自表达事实，不伪造成功。
+- Run、ToolCall 与子调用结果由原执行路径直接保存。UI、Trace 和异步投影只作观察/展示，不以消费者就绪或消费回执作为执行结束前置。保留原 owner、数据库、scope/generation、会话/窗口、权限、角色、委派深度、HITL、取消和物理 EOF 监督；Framework 通过中立宿主合同消费绑定，guard 不变可读容器。
+- 保留普通短事务、必要 FK/唯一约束、内容去重和必要入口去重；不建设全效果 exactly-once、通用操作 digest 重放或跨效果事务。独立 Framework/记忆/文件等确有用途的原 CAS、hash 和 claim 不因名称批量删除。
+- 崩溃后原活跃记录标为中断，读取已存会话和窗口，以新 Run 接续；不精确复活旧 future/调用，不盲目重发结果未知的写入。普通前后台、消息、等待、暂停/取消及独立子会话保留。
+- 默认备份一致 SQLite 快照、应用托管附件/工具输出与简单 manifest。外部项目、用户数据库和远程环境列为依赖；包内应用数据在原路径不可用时可恢复，坏包拒绝，恢复不执行模型/工具/投递或复核历史 Goal 证明。
+- Echo 无应用 DAG；Framework 独立可选 DAG 和合理 File/InMemory/SQLite 能力保留。GUI/IM/cron 继续复用原共享运行时，不新增调度器或人工 Agent 组控制台。
+- 先完成功能和必要定向正确性，再固定明确源码/feature/profile统一功能验收，最后安静运行原规模性能。旧严格测试退出须逐项记录需求变更；仍成立的权限、数据保真、必要去重、HITL及原性能断言/预算不得削弱，不增加 skip/ignore 冒作通过。
+
+严格唯一主目录、单文件单 writer、依赖冻结；在途命令自然结束并保全 source/program/log/真实出口，reader 归零后才写。文档更新不代表实现完成。新的代码、逻辑或设计冲突给出证据和建议及时找用户确认，已确认轻量方向不重复询问。不采用旧用户数据、不自动 GUI、不改 SDK pin、不 stage/commit/push/merge/发布；依赖风险、人工 GUI/Provider/手机/SDK Host/main CI 与 Git 资格分别验收。
+
+## 2026-11-16 当前 SQLite Goal：Echo 应用退出 DAG
+
+用户已在主会话明确裁决“采用磁盘新方向：退出 Echo 应用 DAG”。本条取代下方旧“应用保留显式图/CurrentAgent 节点”的目标；旧授权、源码、程序、失败与验证原件保留原切点，不因改方向重签资格。唯一执行入口仍为主根 `docs/supreme/specs/2026-11-12T1749-SQLite会话存储与输出去重/continuation-prompt.md`，最新方向见同目录 Design、Goal 与第三章。
+
+- **主 Agent 安排与执行**：主模型理解目标，维护可选方案/Todo，自行调用工具或按需委派，读取真实结果后更新安排。Todo 不要求依赖、执行者、claim 或 SubagentRun，一项可由多个调用完成，同一子会话可继续工作。不把普通顺序安排编译成轻量图或另一个 Workflow 引擎。
+- **Echo 应用退役范围**：移除 task_create/task_update/task_list/task_execute、图用途 create_complex_task、图专用 schema/提示词/IPC/HTTP/UI/默认内存工具旁路，以及 PlanTask/依赖/图 claim/节点自动重试和按图恢复。CurrentAgent 不再是应用正式节点选项，不保高级模式或隐藏 DAG。不按 TaskRuntime/tasks/claim/revision 名称整包删除共享运行能力。
+- **Framework 独立能力**：TaskSpec/TaskExecution/TaskClaim、唯一 DAG 内核、合理公开图工具/存储/示例和测试继续作为独立可选能力维护；解除 Echo 消费，不扩大为框架能力删除。原图语义回归转入独立 Framework 消费者，不能以应用退役弱化其合同。
+- **保留可靠运行**：GUI/IM/cron 共用原接纳、轻量 TaskRun、AgentTurnDriver 和 SQLite owner。保留 Goal/要求/证据、Todo、稳定 Agent/session、一次 invocation/execution、真实工具尝试、输入/producer/schedule/delivery 认领、CAS、消息/HITL、前后台/取消/暂停/恢复、配额与物理 EOF/UNKNOWN 监督。投影、监督槽和 lease 按真实非图用途复用，不盲回滚有效修复。
+- **原归属与身份**：一次捕获原 owner、scope/宿主与产品代际、数据库、会话/窗口、工具、Trace、可信根、模型/HITL和生命周期。普通 child 派生自己的 scope/provider，缺必需 owner 在副作用前拒绝，不从全局投影注册、Pool 弱引用或 GUI 焦点重找。持久 scope_generation 使用 DB.product_data_generation；live host receipt 单独核对。Framework 只消费宿主行为，InvocationResourceGuard 仍只保活/匹配身份。
+- **真实结果与目标验收**：accepted、调用 outcome、Turn 结束、TaskRun settled、Goal 验收、Todo 进度和 delivery 分开。保原目标修订、真实产物/来源、observed 和确有要求的 review；解除 PlanTask/claim 前置，不以清单勾完、父 Turn Completed 或工具 success 代签目标。证据不足、相关失败、验证器异常和 UNKNOWN 不得完成；辅助失败保真但不虚构所有历史调用必须成功。
+- **领域与恢复**：角色/工具/委派深度和证据规则保持。requires_plan 若只要求方案正文沿原规则；确需可执行 DAG 的插件在激活/调用前明确不支持，不静默转 Todo。恢复读取原 SQLite 当前事实和窗口，由主模型继续安排，已完成效果不重跑，活跃/未知 session 不当空闲，消息入队不等于已读或立即中断工具。
+- **当前计划与验收**：活动计划为原 plan_04/05/07/09/06；plan_08 保原身份/Outcome并 abandoned，不能改回 ready 或冒作完成。仍按功能开发→固定源统一功能（含备份/源路径不可用的独立恢复/坏备份拒绝）→安静性能推进。原图载体保全后逐项映射，Echo 无图替代场景保原1k/10k/100k、5,292,436B、5000 HTTP、15/10/20秒、SHA/FK/opaque/raw-approved/HITL/only-once断言，不加skip/ignore、不改低阈值；不声称旧原命令通过。
+
+当前为功能开发，规则/文档更新不代表应用图已退役、目标新schema已建成或最终功能/性能通过。仍限唯一主目录、单文件单 writer、实际依赖冻结、在途命令自然退出/证据保全/reader归零后写。精确依赖风险、旧用户数据、SDK pin、自动GUI与Git交付边界不变；不 stage/commit/push/merge/发布。
+
+## 2026-11-16 原三层关系历史切点（已由应用 DAG 退役裁决取代）
+
+本轮用户已明确要求按原 Goal、唯一 Design 与原 plan_04/05/06/07/08 实施；执行入口为主根 `docs/supreme/specs/2026-11-12T1749-SQLite会话存储与输出去重/continuation-prompt.md`。以下是已确认目标及当前规则，不代表实现或验收已经完成，不创建替代 Goal，也不续签旧源码资格。
+
+- **工作安排**：主模型理解目标、形成可选方案、维护普通 Todo、选择自行执行或委派并读取结果。普通 Todo 不要求执行者、依赖、claim 或 SubagentRun；一项可由主 Agent 或多个调用完成，不能由勾选推断 Agent、正式任务、Goal 或投递成功。
+- **实际执行**：GUI、IM、cron 复用原共享运行时、接纳、轻量 TaskRun、AgentTurnDriver 与 SQLite owner。角色定义、Agent/子会话及一次调用各有身份；普通委派不以 `create_complex_task`/`task_create` 为前置，不因批准方案、更新 Todo、工作复杂或调用 Agent 自动建 DAG。同子会话可继续工作，独立上下文不自动创建新数据库、工作区或 worktree。
+- **显式编排**：明确选择强依赖、逐节点验收、受控重试或可恢复编排时，复用唯一 TaskRuntime DAG 与 TaskSpec/TaskExecution/TaskClaim。`TaskRun → PlanTask → SubagentRun` 仅描述正式编排，不是所有普通工作的强制关系。节点 kind 与执行者选择分开；`CurrentAgent` 是原协调 Agent，不能按 GUI 焦点或固定 global primary 重选。领域 `requires_plan`、角色、工具、深度、claim、产物/observed/review 与完成规则保持。
+- **调用归属**：接纳/领取时一次捕获原 owner、scope/generation、数据库、会话/窗口、TaskRuntime、ToolRepo、Trace、可信根、模型/HITL 和生命周期。仅正式节点携带原 task/revision/claim；无节点不填假 FK。必需 owner 缺失须在副作用前拒绝，不在 Subagent 深层通过全局投影注册表、Pool 弱引用或 GUI 焦点兜底。Framework 只消费宿主行为合同，不依赖 Echo 表，不把 InvocationResourceGuard 改为可读服务容器。
+- **真实状态**：普通调用、Turn、TaskRun、Goal、Todo 与 delivery 分别表达当前事实。前台等待真实结果，后台先返回 `accepted`；`settled` 配原 `run_status`/调用 outcome，不用 `status=completed` 包住失败终态。消息入队不等于已读、完成或立即中断工具；父 Turn Completed 或工具 success 不能代正式验收，UNKNOWN 不盲重发。
+- **收尾顺序**：先功能开发与必要定向正确性，再固定源码/feature/profile统一功能验收，最后独立安静窗口性能验收。备份、外部资源、源路径不可用的独立恢复及坏备份拒绝属于功能验收。保留既有成果/WIP、失败、原预算、SHA/FK/来源/opaque/raw-approved/HTTP/HITL/only-once 断言；不增加 skip/ignore 或弱化耐久。当前在途验证自然结束、证据保全且依赖 reader 归零后才写，严格单文件单 writer。
+
+本条不扩大依赖风险、旧用户数据采用、SDK pin、自动 GUI 或 Git 交付授权；不 stage/commit/push/merge/发布。正式中文说明、ADR、示例及计划状态随真实实现同步；五份活动计划在完成 Review 与最终验证前保持 `ready`，旧资格仅保原切点。
+
+## 2026-11-14 SQLite 最终收尾的写权统一与并行授权
+
+用户在当前主会话直接回答“统一移交并允许并行 Subagent（推荐）”，将 TaskRuntime、ChatEventLog、分页 IPC 和性能验收写权统一移交本主会话，并允许按互不重叠范围派发 Subagent。原问答保存在主根 `.echo-semantic/local/sqlite-goal-20261113-r01/finalization-r01/authorization.json`，SHA256 `895e800e161d862a3a66ce40768f32978d620efc485ab367807a05d95584bc65`。此条取代下方这些范围的旧独占保留；原交付、失败、证据与冻结快照保留，仍严格单文件单 writer、独立 target 与依赖源码冻结。不扩大依赖风险、SDK pin、用户数据、自动 GUI 或 Git 交付授权。
+
+
+## 2026-11-14 当前 SQLite Goal 的 journal／前端写权移交
+
+用户对当前主会话列明两个范围、已有审查问题和接管理由的问题直接回答：“移交给主 AI 收尾（推荐）”。原问答保存于主根 `.echo-semantic/local/sqlite-goal-20261113-r01/main-takeover-r01/authorization.json`，SHA256 `5c2193cca71fe0f82b44fdafa95663850c82aee1523a01e434698cc53819ccbe`。
+
+本次将 `echo-agent/echo-state/src/journal/` 与 `echo-agent-cli/web-frontend/` 的当前 SQLite Goal 写权移交主 AI，覆盖已列明缺陷修复、必要接口和最终验收，取代后文对这两处的旧独占保留。原未提交交付、失败与验证证据须保留；当前应用验证的源码冻结释放后才能写入其依赖。IPC、ChatEventLog、TaskRuntime 和性能会话的其它写权不变，不因此允许并发 writer 或全仓格式化。
+
+本次不扩大 Goal、依赖风险接受、SDK pin、GUI 操作或现有用户数据权限；不授权 stage、commit、push、merge 或发布。唯一主目录、独立 target、源码冻结、真实失败与自然退出的规则继续保持。
+
+## 2026-11-13 Framework 驱动统一新锁的精确绑定
+
+用户对本次列明新锁和完整身份变化的问题直接回答：“同意，仅本次 Framework 精确绑定（推荐）”。原问答在主根 `.echo-semantic/local/sqlite-goal-20261113-r01/authorization.json`，SHA256 `1b86a0f0462dd84afca6fc3d90cb849141aefda4b6c6239a7d7d0ceb27492fc2`。
+
+本次仅采用 Framework 锁 `15f262c3cf6b751300df08afdc01ac6762aea76c158c38ef41915be46ce4b11c`（677包）；仍49组108个完整name/version/source身份，唯一替换hashlink 0.9.1→0.12.2，来源均为`registry+https://github.com/rust-lang/crates.io-index`，其余107身份保持。正式baseline仅更新锁和该身份，SHA256 `abe6a706091d4d4f69881da908659938bbe75157e9cac48a9309a90b41bd9a5c`；deny.toml、cargo-deny0.20.2、原四类命令、原strict parser、14控制及原4个audit ignore保持，不增加ignore/allow、不关闭fresh/yanked。rusqlite0.42.0/libsqlite3-sys0.40.0替换受影响绑定，sqlx-sqlite退出解析图；rustix精确修复1.1.6。下方旧锁、失败及授权保留历史切点，不冒作本次新采用。
+
+采用前actual/canonical默认fresh audit（额外deny warnings）均自然0、原4ignore下0漏洞/0额外warning；原四类scanner0，旧正式gate1和候选比较0分别保留。采用后仍须实际执行原14控制，并用同一完整官方raw/receipt经原parser取得正式比较；实际结果另记。此授权不接受未来锁、版本、来源、风险或CLI/SDK变化，不授权GUI、用户数据采用、提交、推送、合并或发布；后续Goal各结果、完整本地门禁和精确main CI分别验收。
+
+正式采用后，原14项控制实际自然0，原未改strict parser对同一完整官方raw/receipt复核自然0，authorization=ACCEPTED_BY_HUMAN、matches_exact_baseline=true、49组108身份。原scanner0未重跑，raw为726150B/SHA256 `6a44afcf1899514283d3a16b799816ae7bcbdc5c7bb79eb88b3e5668ed831aab`，旧gate1与原失败保留。采用后执行在主根 `.echo-semantic/local/sqlite-goal-20261113-r01/formal-adoption-r01/execution.json`；执行后新锁、baseline、deny策略无漂移。
+
 ## 2026-11-09 本次整合交付范围
 
 用户要求全部既有开发成果合入本仓 `main`，交付时仅保留主分支；`echo-agent-learning` 是本 workspace 的学习子项目，随框架一同验证、交付。经功能核对的 Exa 既有分支属于本次范围，覆盖旧迭代排除 Exa、保留 baseline 分支的限定；固定历史 tag 和必要恢复证据保留。
 
 仍在任务分支通过适用本地门禁后 PR squash 合入 main，并核验精确 main CI；核对旧分支功能覆盖与最新远端 tip 后再清理。本次不扩张下文精确依赖风险接受，不以源码或 CI 通过代替消费者 GUI、真实 Provider 或手机验收。
 
-## 当前 GUI 消费者名称：Eclip
+## 当前 GUI 消费者名称：Echo
 
-用户于 2026-11-06 明确纠正 GUI 产品名为 **Eclip**。本文件中 EKO 为同一应用的历史称呼；新增对外产品说明使用 Eclip，原产品边界与退役裁决不变。框架保持产品无关，产品 HTTP 身份由宿主注入，不在 framework 硬编码 Eclip 品牌。`EKO_*`、`.eko`、`EkoConfig` 等既有技术标识不因品牌修正而自动迁移。
+用户于 2026-11-15 明确确认 GUI 当前产品名为 **Echo**；2026-11-06 的原名称 Eclip 及历史授权保持原义。本文件中 EKO 为同一应用的历史称呼；新增对外产品说明使用 Echo，原产品边界与退役裁决不变。框架保持产品无关，产品 HTTP 身份由宿主注入，不在 framework 硬编码 Echo 品牌。`EKO_*`、`.eko`、`EkoConfig` 等既有技术标识不因品牌修正而自动迁移。
 
 本文件是 AI agent 在本仓库工作时的**最高优先级约束**(优先级高于 agent 默认行为和任何技能),请严格遵守。本仓库可独立检出使用,本文件即完整约束,不依赖外部 superproject。
 
@@ -38,11 +103,11 @@
 
 用户于 2026-10-24 确认:EKO 只保留 GUI 主入口,继续保留 IM 收发和 cron 后台触发,退役独立 TUI、REPL、CLI/JSONL 产品入口,不再扩张待退役入口的能力对等目标。GUI 内置终端、Agent shell、桌面启动所需最小系统参数、构建命令和独立 SDK Host stdio 不属于该退役范围。GUI、IM、cron 继续复用共享 Agent、Task/Subagent、工具、HITL、记忆和恢复权威;共享逻辑先按真实 owner 归位,不得按 `src/cli` 目录名连带删除 IM/调度或终端能力。
 
-EKO 仍是本地个人产品,用户直接操作终端/MCP 与 Agent 自动执行的权限边界不变;应用继续文件持久化、不启用 SQLite。框架的合理存储实现与其它 public API 不因 EKO 的产品取舍而删除。以上是已批准目标,当前入口、feature 和实现仍存在,本批规则/ADR不等于运行退役已经完成。
+EKO 仍是本地个人产品,用户直接操作终端/MCP 与 Agent 自动执行的权限边界不变;应用的结构化持久化目标已由2026-11-13 Goal更新为SQLite，按当前设计实施；框架的合理File/InMemory存储实现与其它public API继续保留。自建业务表统一echo_agent_前缀，数据库工具执行用户给定SQL时不改写其目标表名。以上是已批准目标,当前入口、feature 和实现仍存在,本批规则/ADR不等于运行退役已经完成。
 
 ## 统一术语:只有 Subagent,没有 Worker(强制)
 
-产品模型、领域模型、运行时模型和代码术语中都只有 `Subagent`,没有 `Worker` 概念。标准关系是 `TaskRun → PlanTask → SubagentRun`。类型、trait、字段、函数、事件、注释、文档和 UI 文案均使用 subagent 命名;后续迭代中触及遗留 `worker` 命名必须随手迁移。仅第三方协议固定 wire name 可在最小适配边界保留,内部立即转换。
+产品模型、领域模型、运行时模型和代码术语中都只有 `Subagent`,没有 `Worker` 概念。Framework 可选独立图消费者可使用正式编排关系；Echo 应用仅保主 Agent、Todo、独立子会话/调用与目标验收，不消费图节点或 claim。类型、trait、字段、函数、事件、注释、文档和 UI 文案均使用 subagent 命名;后续迭代中触及遗留 `worker` 命名必须随手迁移。仅第三方协议固定 wire name 可在最小适配边界保留,内部立即转换。
 
 ## Rust 编码硬性约束(最高优先级)
 
@@ -93,7 +158,7 @@ CI 对 lib/bins 强制 `-D clippy::unwrap_used -D clippy::expect_used -D clippy:
 - 先按名称、概念、相邻命名风格 grep 整个仓库,分清哪个实现是活的、哪个是死的(`#[allow(dead_code)]`、只在 `#[cfg(test)]`、被永远 false 的 guard 挡住 = 死信号)。
 - 能复用就不新建,能扩展就不另起。发现重复就归一,发现过时就删。
 - 严禁平行实现同一语义:同一种动态 PlanTask 调度、DAG 校验、状态迁移只能有一个权威实现。迁移期可有薄 adapter(只做类型转换/注入,不得重新拥有 ready frontier、DAG 主循环、重试取消),每阶段必须切换至少一条真实主路径并删除被替代逻辑。
-- 任务关系只有一个权威 API:框架提供 `task_create/task_update/task_list`;`TaskPlan` 只能是版本化 artifact,`TodoItem` 只能是 UI 投影,不得各自拥有 store、状态机或执行器。
+- Framework 继续提供独立可选 `task_create/task_update/task_list` 与 TaskSpec/TaskExecution/TaskClaim 唯一 DAG 内核及合理公开消费者；Echo 解除全部图消费，不应触发默认内存图工具旁路。普通 Todo、独立 Agent/子会话与一次调用是不同事实，宿主可用原业务存储保存，不强制节点/claim。Framework 不依赖 Echo 表，不因应用去图删除独立公共能力或另建调度器。
 
 ## 关键决策:先调研业界成熟实现(强制)
 
@@ -210,3 +275,14 @@ Linux 测试分组是资源下限:单一 workspace test job 在标准 runner 上
 all-feature 测试也曾令 `echo_agent`/`echo_tools` runner 失联。all-feature 测试属于本地
 合并前门禁,CI 的默认 feature 测试只负责 Linux 运行时信号。不得为了远端资源限制放宽
 产品测试契约或加入常驻诊断依赖。
+
+## 2026-11-13 Agent 数据库工具的实现范围
+
+用户说明Agent通常连接测试库或不敏感库，允许复杂的事务原子性、未知提交和取消资源处理采用简单实现。数据库工具使用原生驱动事务与普通错误回执，不建设跨引擎原子性证明、五态提交状态机、操作日志/恰好一次协议或专用取消清算协议；失败写入不自动重放。只读工具与任务自有文件清理归属仍保持，Echo内部持久化/CAS/journal的合同不受此简化影响。本次方向不扩张任何精确依赖风险接受。
+
+
+## 2026-11-13 当前 SQLite Goal 的新格式与写权
+
+用户最新明确无需后向兼容、不迁移现有用户数据。当前实现仅考虑新格式下的完整功能、事务、幂等、重启恢复和备份；不建设旧数据采用、旧字段/旧摘要/旧序列化字节兼容、旧二进制兼容或长期双写。允许直接整理类型化checkpoint与当前公开契约，并同步当前消费者和示例；合理File/Memory后端的功能继续保留。JSON容器按规范化逻辑值计摘要，opaque/signature字符串或二进制原值保持，不转浮点损坏大整数。既有数据不被自动覆盖、重置或删除；本规则不扩大任何依赖风险、GUI、SDK pin或Git交付授权。
+
+本Goal并行写权：第二位AI独占echo-agent/echo-state/src/journal/（含mod.rs、SQLite后端、必要接口与测试），第三位AI独占echo-agent-cli/web-frontend/中本任务相关文件；后端分页IPC AI独占echo-agent-cli/src/tauri/commands/conversations.rs、tool_executions.rs本任务逻辑及同目录分页/正文辅助模块与专属测试。TaskRuntime接入会话01a1d4da-ad83-7861-8acb-46e1d8423a73独占echo-agent-cli/echo-agent-app-core/src/tasks/task_runtime/本任务持久化、读模型和测试；主AI不写或格式化该目录。ChatEventLog/presentation会话01a1d507-52fb-75d1-a26c-a3ba4542047c独占echo-agent-cli/echo-agent-app-core/src/chat_event_log/及相关测试，Main保留其中原有WIP且不并写或格式化；主AI负责其它存储、联合保存、类型化恢复、数据库创建与默认装配、共享schema/owner、Cargo和锁、命令注册、设计计划及最终集成验收。主AI不并写上述保留范围，也不在并行期执行会改写它们的全仓格式化；验证使用独立target与约定的依赖源码冻结窗口。两位AI的任务仅在交付后统一验收，不以协调代替主线实现。

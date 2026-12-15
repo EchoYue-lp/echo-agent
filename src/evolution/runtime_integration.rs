@@ -19,6 +19,9 @@ pub struct MemoryRuntimeIntegrationBuilder {
     store: Arc<dyn Store>,
     evolution_observer: Option<Arc<dyn EvolutionObserver>>,
     change_log_path: Option<PathBuf>,
+    change_log: Option<Arc<dyn ChangeLog>>,
+    mutation_operations: Option<Arc<dyn super::operation_store::MutationOperationStore>>,
+    warm_committer: Option<Arc<dyn super::memory_commit::MemoryMutationCommitter>>,
 }
 
 impl MemoryRuntimeIntegrationBuilder {
@@ -29,12 +32,47 @@ impl MemoryRuntimeIntegrationBuilder {
             store,
             evolution_observer: None,
             change_log_path: None,
+            change_log: None,
+            mutation_operations: None,
+            warm_committer: None,
         }
     }
 
     /// Register an observer called after successful durable evolution events.
     pub fn evolution_observer(mut self, observer: Arc<dyn EvolutionObserver>) -> Self {
         self.evolution_observer = Some(observer);
+        self
+    }
+
+    /// Inject the durable change log this integration must use.
+    ///
+    /// A host with a shared database-backed audit log (Echo) passes it here so
+    /// the layer manager never opens the default JSONL file.
+    pub fn change_log(mut self, change_log: Arc<dyn ChangeLog>) -> Self {
+        self.change_log = Some(change_log);
+        self
+    }
+
+    /// Inject the operation owner used for recovery and explicit rollback.
+    /// Injection is applied before construction, so no default file backend is
+    /// opened as a side effect.
+    pub fn mutation_operations(
+        mut self,
+        operations: Arc<dyn super::operation_store::MutationOperationStore>,
+    ) -> Self {
+        self.mutation_operations = Some(operations);
+        self
+    }
+
+    /// Select one authority for pure-warm KV, audit and operation settlement.
+    /// It must retain the exact Store selected by this builder; construction
+    /// rejects a different Store instead of silently replacing the host's
+    /// ownership and any wrappers around that Store.
+    pub fn warm_mutation_committer(
+        mut self,
+        committer: Arc<dyn super::memory_commit::MemoryMutationCommitter>,
+    ) -> Self {
+        self.warm_committer = Some(committer);
         self
     }
 
@@ -51,8 +89,14 @@ impl MemoryRuntimeIntegrationBuilder {
             .join("change-log.jsonl")
     }
 
-    /// Create a JSONL change log, ensuring the parent directory exists.
+    /// Create the durable change log, preferring an injected implementation.
+    ///
+    /// Without an injection this falls back to the JSONL file so non-Echo hosts
+    /// keep their existing behavior.
     pub fn create_change_log(&self) -> Result<Box<dyn ChangeLog>> {
+        if let Some(change_log) = &self.change_log {
+            return Ok(Box::new(Arc::clone(change_log)));
+        }
         let log_path = self
             .change_log_path
             .clone()
@@ -65,11 +109,31 @@ impl MemoryRuntimeIntegrationBuilder {
 
     /// Create the fully wired layer manager.
     pub fn build_layer_manager(&self) -> Result<MemoryLayerManager> {
-        let mut layer_manager = MemoryLayerManager::try_new(
-            self.echo_agent_dir.clone(),
-            self.store.clone(),
-            self.create_change_log()?,
-        )?;
+        let mut layer_manager = if let Some(committer) = &self.warm_committer {
+            if !Arc::ptr_eq(&self.store, &committer.memory_store()) {
+                return Err(crate::error::ReactError::Other(
+                    "memory committer does not retain the builder's selected Store".into(),
+                ));
+            }
+            MemoryLayerManager::try_new_with_warm_committer(
+                self.echo_agent_dir.clone(),
+                Arc::clone(committer),
+            )?
+        } else {
+            match &self.mutation_operations {
+                Some(operations) => MemoryLayerManager::try_new_with_operations(
+                    self.echo_agent_dir.clone(),
+                    self.store.clone(),
+                    self.create_change_log()?,
+                    Arc::clone(operations),
+                )?,
+                None => MemoryLayerManager::try_new(
+                    self.echo_agent_dir.clone(),
+                    self.store.clone(),
+                    self.create_change_log()?,
+                )?,
+            }
+        };
 
         if let Some(observer) = &self.evolution_observer {
             layer_manager = layer_manager.with_evolution_observer(observer.clone());
@@ -266,6 +330,46 @@ mod tests {
                 .join("change-log.jsonl")
                 .exists()
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn injected_builder_creates_no_jsonl_backend() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("injected");
+        let database = echo_state::sqlite::SqliteDatabase::open_in_memory_core(
+            echo_state::sqlite::DatabaseKind::Workspace,
+            "test-generation",
+            Some("memory-contract-test"),
+        )?;
+        let operations = Arc::new(super::super::SqliteMutationOperations::new(
+            database.clone(),
+            "builder-test",
+        )?);
+        let log = Arc::new(super::super::SqliteChangeLog::new(
+            database,
+            "builder-test",
+        )?);
+        let manager =
+            MemoryRuntimeIntegrationBuilder::new(root.clone(), Arc::new(InMemoryStore::new()))
+                .change_log(log)
+                .mutation_operations(operations)
+                .build_layer_manager_reconciled()
+                .await?;
+        manager
+            .write_memory(
+                "injected",
+                "Use the injected owner",
+                MemoryMeta::new(
+                    MemoryType::ProjectFact,
+                    MemorySource::AutoExtracted,
+                    "runtime",
+                ),
+            )
+            .await?;
+        assert!(!root.join("evolution/memory-operations.jsonl").exists());
+        assert!(!root.join("evolution/change-log.jsonl").exists());
         Ok(())
     }
 

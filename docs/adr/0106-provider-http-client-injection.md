@@ -4,7 +4,7 @@
 
 ## 背景
 
-应用经 LlmConfig 工厂创建客户端，但既有工厂无法传入宿主已经配置的 reqwest::Client。部分兼容网关拒绝没有 User-Agent 的请求。产品身份属于宿主，框架不能写入 Eclip 或其它具体产品品牌。Chat 与 Responses 已有 with_client 构造入口；Anthropic 缺少工厂内部注入接缝。
+应用经 LlmConfig 工厂创建客户端，但既有工厂无法传入宿主已经配置的 reqwest::Client。部分兼容网关拒绝没有 User-Agent 的请求。产品身份属于宿主，框架不能写入 Echo 或其它具体产品品牌。Chat 与 Responses 已有 with_client 构造入口；Anthropic 缺少工厂内部注入接缝。
 
 ## 参考与候选
 

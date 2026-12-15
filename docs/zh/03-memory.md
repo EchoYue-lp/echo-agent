@@ -7,7 +7,7 @@ echo-agent 的记忆系统包含三个正交层次，每层解决不同的"记�
 | 层次 | 接口 | 类比 | 解决的问题 |
 |------|------|------|-----------|
 | **运行时检查点** | `RuntimeStateStore` | 黑匣子 | 进程崩溃后恢复进行中的对话 |
-| **历史投影** | `ConversationStore` | 聊天记录 | 用户可见的消息历史投影（驱动 GUI/TUI 历史面板） |
+| **历史投影** | `ConversationStore` | 聊天记录 | 用户可见的消息历史投影（驱动历史面板） |
 | **长期知识** | `Store` | 笔记本 | 跨会话保留用户偏好、领域知识、任务结果 |
 
 运行时检查点和历史投影针对同一段对话从不同角度切入：检查点保存 ReAct 循环状态（消息 + 激活技能 + 阻塞原因），用于重启循环；历史投影是**用户可见**的消息流投影。版本化任务关系、计划 artifact 与生命周期只属于 canonical task runtime，不进入该检查点。Store 是正交的长期知识后端。
@@ -36,7 +36,7 @@ LLM 的上下文窗口在每次请求结束后就消失了，进程也可能在�
         ▼
 FileRuntimeStateStore/runtime_state/_runtime_owners/<编码身份>.json
   owner：版本2 + 显式 RuntimeStateVersion（Unmanaged/Managed/Retired）
-  checkpoint：schema3 消息payload + active_skills/blocked_reason/working_dir/timestamp
+  checkpoint：schema4 类型化payload + active_skills/blocked_reason/working_dir/timestamp
   managed：保原 epoch/revision/pending effect/ack 证明
   scope/index：仍为当前版本1
 ```
@@ -73,7 +73,7 @@ trait、文件实现和可选 SQLite 实现位于 `echo-agent/src/state/mod.rs`�
 
 ## 历史投影：ConversationStore
 
-`ConversationStore` 是消息流的用户可见投影，一行一条 `StoredMessage`。框架在压缩前、工具、guard、hook 和终态安全点结算；GUI/TUI 历史面板渲染已提交的结果。
+`ConversationStore` 是消息流的用户可见投影，一行一条 `StoredMessage`。框架在压缩前、工具、guard、hook 和终态安全点结算；历史面板渲染已提交的结果。
 
 - 以稳定产品 `conversation_id` 为键；`RuntimeStateStore` 为每个 runtime generation
   使用独立 key，并将它持久绑定回该稳定 scope
@@ -122,14 +122,40 @@ let agent = ReactAgentBuilder::new()
 使用进程级文件操作 owner。
 
 ownership 与并发设计见 [ADR 0004](../adr/0004-async-file-store-ownership.md)。
-SQLite 仍是框架可选后端，并与文件后端实现相同的原子投影、deadline 和 retirement 合同。
+SQLite 是框架可选后端，并与文件后端实现相同的原子投影、deadline 和 retirement 合同。
 
-投影不再使用 read-modify-replace，而是 prepare/apply/ack：runtime checkpoint 先保存
+文件后端及没有共同事务能力的组合使用 prepare/apply/ack：runtime checkpoint 先保存
 完整 pending batch；`ConversationStore` 原子返回 `Applied` 或 `AlreadyApplied`；随后
 checkpoint CAS 推进 cursor 并清除 pending。dispatch 后 timeout 会保留 durable
 `Deferred` debt，warm admission 与 cold recovery 都必须在模型执行前结算。
 `TranscriptProjectionSettlement` 总是在 invocation terminal 前出现。详见
 [ADR 0056](../adr/0056-durable-transcript-projection-settlement.md)。
+
+### SQLite 的共享事务与有界历史
+
+启用 `sqlite` feature 后，可通过 `echo_agent::sqlite::SqliteDatabase` 创建共同 owner，
+再分别用 `SqliteConversationStore::from_database` 与
+`SqliteRuntimeStateStore::from_database` 注入同一 owner。框架的原协调器只在两个实际
+adapter 共享同一 live owner 时使用联合保存：窗口 CAS、transcript 和 ACK proof 在一个
+事务内提交。路径相同、数据库身份字符串相同或两个独立连接均不能代替这项能力校验。
+
+`AgentCheckpoint.payload` 是版本 4 的 `ManagedAgentCheckpointPayload`，包含类型化
+消息、cursor 与 pending。SQLite 使用有序消息版本引用保存当前窗口，正常恢复直接组装
+类型化 payload，不经过嵌套 `messages_json`。File 后端保存同一公开类型，合理的
+runtime-only/raw 用法继续保留。
+
+界面浏览使用 `ConversationStore::get_history_page`，按 canonical 顺序取得有限页；
+`get_messages` 仍是显式全量读取接口，不能作为分页后切片的实现。快照绑定数据库、
+conversation epoch、transcript generation 与冻结读取点；新追加不进入旧快照，替换
+或删除使旧引用失效。大正文通过 `read_history_content` 在 UTF-8 边界分片读取，未加载
+内容保留引用。native parts、tool-call 头部与扩展 metadata 有独立的有界读取接口，
+不能因为页头已读完就认定正文、来源或产品批准也已完整。
+
+当前格式不迁移旧数据；不支持的数据库布局明确拒绝并保留原件。框架保留各领域原有
+File/InMemory 能力；ConversationStore 后端未实现有界历史接口时明确返回
+`Unsupported`。事务、内容引用和
+应用接入边界见 [持久化概念](./41-persistence-concepts.md) 与
+[ADR 0111](../adr/0111-shared-sqlite-persistence-foundation.md)。
 
 ---
 

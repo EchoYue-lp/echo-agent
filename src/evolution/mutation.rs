@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::audit::ChangeEntry;
 use super::layer::HotEntryMeta;
+use super::operation_store::{MutationOperationStore, MutationPhase, mutation_payload_digest};
 
 type Result<T> = std::result::Result<T, ReactError>;
 
@@ -30,6 +31,8 @@ pub(super) struct MemoryOperation {
     pub hot_before: Option<HotValue>,
     pub hot_after: Option<HotValue>,
     pub audit: ChangeEntry,
+    #[serde(default)]
+    pub witness_before: Option<super::memory_commit::MemoryKeyWitness>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,8 +65,13 @@ pub(super) struct MemoryOperationHistory {
     pub generation: u64,
 }
 
+enum MemoryOperationBackend {
+    File(Arc<FileEventJournal<MemoryOperationEvent>>),
+    Injected(Arc<dyn MutationOperationStore>),
+}
+
 pub(super) struct MemoryOperationJournal {
-    journal: Arc<FileEventJournal<MemoryOperationEvent>>,
+    backend: MemoryOperationBackend,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -89,7 +97,44 @@ impl MemoryOperationJournal {
                 created
             }
         };
-        Ok(Self { journal, serial })
+        Ok(Self {
+            backend: MemoryOperationBackend::File(journal),
+            serial,
+        })
+    }
+
+    /// Use a host-owned business store without opening a journal file.
+    pub fn with_operations(operations: Arc<dyn MutationOperationStore>) -> Result<Self> {
+        static SERIALS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+            OnceLock::new();
+        let identity = operations.durable_destination_identity();
+        let mut serials = SERIALS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|error| {
+                ReactError::Other(format!("memory operation registry is poisoned: {error}"))
+            })?;
+        let serial = serials
+            .get(&identity)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let serial = Arc::new(tokio::sync::Mutex::new(()));
+                serials.insert(identity, Arc::downgrade(&serial));
+                serial
+            });
+        Ok(Self {
+            backend: MemoryOperationBackend::Injected(operations),
+            serial,
+        })
+    }
+
+    pub fn owner_identity(&self) -> Option<String> {
+        match &self.backend {
+            MemoryOperationBackend::Injected(operations) => {
+                Some(operations.durable_destination_identity())
+            }
+            MemoryOperationBackend::File(_) => None,
+        }
     }
 
     pub fn serial(&self) -> Arc<tokio::sync::Mutex<()>> {
@@ -99,19 +144,24 @@ impl MemoryOperationJournal {
     fn append_confirmed(&self, event: MemoryOperationEvent) -> Result<()> {
         let batch = PreparedJournalBatch::new(vec![event])
             .map_err(|error| ReactError::Other(error.to_string()))?;
-        let receipt = self
-            .journal
+        let MemoryOperationBackend::File(journal) = &self.backend else {
+            return Err(ReactError::Other(
+                "file append is unavailable for injected memory operations".into(),
+            ));
+        };
+        let receipt = journal
             .append_batch(batch)
             .map_err(|error| ReactError::Other(error.to_string()))?;
         match receipt.durability() {
             JournalDurabilityStatus::Confirmed => Ok(()),
-            JournalDurabilityStatus::Degraded { .. } => self.journal.sync_data(),
+            JournalDurabilityStatus::Degraded { .. } => journal.sync_data(),
             JournalDurabilityStatus::Unconfirmed => Err(ReactError::Other(
                 "memory operation journal append has unconfirmed durability".into(),
             )),
         }
     }
 
+    #[cfg(test)]
     pub fn prepare(&self, operation: MemoryOperation) -> Result<()> {
         self.prepare_batch(MemoryOperationBatch {
             id: operation.id.clone(),
@@ -139,11 +189,81 @@ impl MemoryOperationJournal {
                 ));
             }
         }
-        self.append_confirmed(MemoryOperationEvent::Prepared(batch))
+        match &self.backend {
+            MemoryOperationBackend::File(_) => {
+                self.append_confirmed(MemoryOperationEvent::Prepared(batch))
+            }
+            MemoryOperationBackend::Injected(operations) => {
+                let payload = serde_json::to_value(&batch)?;
+                operations.prepare(
+                    &batch.id,
+                    "memory_operation",
+                    "layered-memory",
+                    mutation_payload_digest(&payload)?,
+                    &payload,
+                )?;
+                Ok(())
+            }
+        }
     }
 
     pub fn settle(&self, id: &str) -> Result<()> {
-        self.append_confirmed(MemoryOperationEvent::Settled { id: id.to_owned() })
+        match &self.backend {
+            MemoryOperationBackend::File(_) => {
+                self.append_confirmed(MemoryOperationEvent::Settled { id: id.to_owned() })
+            }
+            MemoryOperationBackend::Injected(operations) => {
+                operations.complete(id)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Recovery examines only unfinished operations; settled history is for
+    /// explicit rollback inspection and never repairs the current Store.
+    pub fn pending_batches(&self) -> Result<Vec<MemoryOperationBatch>> {
+        match &self.backend {
+            MemoryOperationBackend::Injected(operations) => operations
+                .incomplete("memory_operation")?
+                .into_iter()
+                .map(|record| Self::decode_record(record).map(|item| item.batch))
+                .collect(),
+            MemoryOperationBackend::File(_) => Ok(self
+                .history()?
+                .into_iter()
+                .filter_map(|(batch, settled)| (!settled).then_some(batch))
+                .collect()),
+        }
+    }
+
+    pub(super) fn decode_record(
+        record: super::operation_store::MutationOperationRecord,
+    ) -> Result<MemoryOperationHistory> {
+        if !matches!(
+            record.phase,
+            MutationPhase::Prepared | MutationPhase::Settled
+        ) {
+            return Err(ReactError::Other(format!(
+                "memory operation {} has invalid phase",
+                record.operation_id
+            )));
+        }
+        if record.request_digest != mutation_payload_digest(&record.payload)? {
+            return Err(ReactError::Other(
+                "memory operation request digest mismatch".into(),
+            ));
+        }
+        let batch: MemoryOperationBatch = serde_json::from_value(record.payload)?;
+        if batch.id != record.operation_id || record.mutation_kind != "memory_operation" {
+            return Err(ReactError::Other(
+                "memory operation payload identity mismatch".into(),
+            ));
+        }
+        Ok(MemoryOperationHistory {
+            batch,
+            settled: record.phase == MutationPhase::Settled,
+            generation: record.sequence,
+        })
     }
 
     pub fn history(&self) -> Result<Vec<(MemoryOperationBatch, bool)>> {
@@ -155,13 +275,23 @@ impl MemoryOperationJournal {
     }
 
     pub fn history_with_generations(&self) -> Result<Vec<MemoryOperationHistory>> {
-        self.journal.sync_data()?;
+        let journal = match &self.backend {
+            MemoryOperationBackend::Injected(operations) => {
+                return operations
+                    .history("memory_operation")?
+                    .into_iter()
+                    .map(Self::decode_record)
+                    .collect();
+            }
+            MemoryOperationBackend::File(journal) => journal,
+        };
+        journal.sync_data()?;
         let mut identities = HashMap::<String, usize>::new();
         let mut known_ids = HashSet::<String>::new();
         let mut history = Vec::<MemoryOperationHistory>::new();
         let mut sequence = 0_u64;
         loop {
-            let records = self.journal.replay_after(sequence, 512)?;
+            let records = journal.replay_after(sequence, 512)?;
             if records.is_empty() {
                 break;
             }

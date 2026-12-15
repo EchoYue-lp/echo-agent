@@ -65,6 +65,11 @@ impl fmt::Debug for WeixinUpdates {
 /// the original client ID and settle its original delivery receipt exactly once.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WeixinSendOutcome {
+    NotSent {
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Accepted {
         client_id: String,
         message_id: Option<String>,

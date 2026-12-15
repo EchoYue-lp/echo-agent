@@ -15,11 +15,11 @@
 
 use chrono::Utc;
 use echo_agent::evolution::{
-    ChangeFilter, ChangeLog, ChangeType, Curator, CuratorConfig, JsonlChangeLog, MemoryLayer,
-    MemoryRollbackOutcome, MemoryRollbackPreviewOutcome, MemoryRollbackTarget,
-    MemoryRuntimeIntegrationBuilder, SkillApprovalArtifact, SkillCandidateDetector, SkillLifecycle,
-    SkillMeta, SkillMutationAuthority, SkillMutationKind, SkillMutationOutcome,
-    SkillMutationRequest,
+    ChangeFilter, ChangeLog, ChangeType, Curator, CuratorConfig, FileMutationOperations,
+    JsonlChangeLog, MemoryLayer, MemoryRollbackOutcome, MemoryRollbackPreviewOutcome,
+    MemoryRollbackTarget, MemoryRuntimeIntegrationBuilder, SkillApprovalArtifact,
+    SkillCandidateDetector, SkillLifecycle, SkillMeta, SkillMutationAuthority, SkillMutationKind,
+    SkillMutationOutcome, SkillMutationRequest,
 };
 use echo_agent::improve::*;
 use echo_agent::memory::store::FileStore;
@@ -228,7 +228,10 @@ async fn contract_demo51_skill_candidate_reinforcement_audit()
     let detector = SkillCandidateDetector::new(Curator::new(
         CuratorConfig::default(),
         dir.path().join("curator-state.json"),
-    ));
+    ))
+    .with_operations(Arc::new(FileMutationOperations::open(
+        dir.path().join("candidate-operations.json"),
+    )?));
     let meta = MemoryMeta::new(
         MemoryType::WorkflowPattern,
         MemorySource::RepeatedWorkflow,
@@ -492,7 +495,11 @@ async fn demo_curator() -> Result<(), Box<dyn std::error::Error>> {
         dir.path().join("curator_state.json"),
     );
     let change_log = Arc::new(JsonlChangeLog::new(dir.path().join("skill-changes.jsonl"))?);
-    let authority = SkillMutationAuthority::open(curator.clone(), change_log)?;
+    let operations = Arc::new(FileMutationOperations::open(
+        dir.path().join("skill-operations.json"),
+    )?);
+    let authority =
+        SkillMutationAuthority::open_with_operations(curator.clone(), change_log, operations)?;
     let before = curator.load_state()?;
     let mut after = before.clone();
     let now = Utc::now();

@@ -98,7 +98,16 @@ impl LinkedResource {
     /// framework message stored in Session history.
     #[doc(hidden)]
     pub fn model_text(&self) -> String {
-        let encoded = serde_json::to_string(self)
+        // Match the logical JSON stored in history even when another crate
+        // enables serde_json's insertion-ordered maps.
+        let mut resource = self.clone();
+        for value in [&mut resource.annotations, &mut resource.meta]
+            .into_iter()
+            .flatten()
+        {
+            value.sort_all_objects();
+        }
+        let encoded = serde_json::to_string(&resource)
             .unwrap_or_else(|_| "{\"resource_link\":\"serialization_failed\"}".to_string());
         format!("[Linked resource]\n{encoded}")
     }
@@ -125,7 +134,7 @@ impl Serialize for MessageContent {
         match self {
             MessageContent::Text(s) => serializer.serialize_str(s),
             MessageContent::Parts(parts) => parts.serialize(serializer),
-            MessageContent::Empty => serializer.serialize_str(""),
+            MessageContent::Empty => serializer.serialize_none(),
         }
     }
 }
@@ -134,19 +143,16 @@ impl<'de> Deserialize<'de> for MessageContent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         match value {
-            serde_json::Value::String(s) => {
-                if s.is_empty() {
-                    Ok(MessageContent::Empty)
-                } else {
-                    Ok(MessageContent::Text(s))
-                }
-            }
+            serde_json::Value::String(s) => Ok(MessageContent::Text(s)),
             serde_json::Value::Array(_) => {
                 let parts: Vec<ContentPart> =
                     serde_json::from_value(value).map_err(serde::de::Error::custom)?;
                 Ok(MessageContent::Parts(parts))
             }
-            _ => Ok(MessageContent::Empty),
+            serde_json::Value::Null => Ok(MessageContent::Empty),
+            _ => Err(serde::de::Error::custom(
+                "message content must be text, parts, or null",
+            )),
         }
     }
 }
@@ -329,10 +335,41 @@ impl From<&str> for Role {
 
 // ── Conversation Messages ─────────────────────────────────────────────────────
 
+/// 协议回放所需的原生字段。按条目 ID 和段索引定位，不复制正文、工具参数或推理。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseReplay {
+    /// 配置端点的单向指纹。供应商更换地址时不得继续发送原私有载荷。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub items: std::collections::BTreeMap<String, ResponseItemMetadata>,
+    /// Chat 的拒答文本由原有 content 投影承载。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refusal: bool,
+}
+
+impl ResponseReplay {
+    fn is_empty(&self) -> bool {
+        self.endpoint.is_none() && self.items.is_empty() && !self.refusal
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseItemMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub annotations: std::collections::BTreeMap<u32, Vec<serde_json::Value>>,
+}
+
 /// 同一供应商响应的原始观察；不授予模型能力、正文批准或执行终态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderResponseMetadata {
+    #[serde(default, skip_serializing_if = "ResponseReplay::is_empty")]
+    pub replay: ResponseReplay,
     pub protocol: crate::llm::LlmApiProtocol,
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1281,6 +1318,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn current_content_format_preserves_empty_variants() -> Result<(), serde_json::Error> {
+        assert_eq!(
+            serde_json::to_value(MessageContent::Empty)?,
+            serde_json::Value::Null
+        );
+        let empty: MessageContent = serde_json::from_value(serde_json::Value::Null)?;
+        let text: MessageContent = serde_json::from_value(serde_json::json!(""))?;
+        let parts: MessageContent = serde_json::from_value(serde_json::json!([]))?;
+        assert!(matches!(empty, MessageContent::Empty));
+        assert!(matches!(text, MessageContent::Text(ref value) if value.is_empty()));
+        assert!(matches!(parts, MessageContent::Parts(ref value) if value.is_empty()));
+        let message = Message::user(String::new());
+        let restored: Message = serde_json::from_value(serde_json::to_value(&message)?)?;
+        assert!(matches!(restored.content, MessageContent::Text(ref value) if value.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn current_content_format_rejects_unsupported_values() {
+        for value in [
+            serde_json::json!({"unsupported":true}),
+            serde_json::json!(42),
+            serde_json::json!(false),
+        ] {
+            assert!(serde_json::from_value::<MessageContent>(value).is_err());
+        }
+    }
+
+    #[test]
     fn assistant_blocks_round_trip_with_message_history() -> Result<(), Box<dyn std::error::Error>>
     {
         let mut message = Message::assistant("已完成检查".to_string());
@@ -1762,7 +1828,10 @@ mod tests {
             size: Some(42),
             title: Some("Library".to_string()),
             uri: "file:///workspace/src/lib.rs".to_string(),
-            meta: Some(serde_json::json!({"trace": "abc"})),
+            meta: Some(serde_json::json!({
+                "trace": "abc",
+                "extra": [{"z": u64::MAX, "a": "opaque:原值"}],
+            })),
         };
         let content = MessageContent::Parts(vec![ContentPart::ResourceLink {
             resource: Box::new(resource.clone()),
@@ -1771,6 +1840,9 @@ mod tests {
         assert!(text.starts_with("[Linked resource]\n"));
         assert!(text.contains("file:///workspace/src/lib.rs"));
         assert!(text.contains("source context"));
+        assert!(text.contains(
+            r#""meta":{"extra":[{"a":"opaque:原值","z":18446744073709551615}],"trace":"abc"}"#
+        ));
 
         let encoded = serde_json::to_string(&content).unwrap_or_default();
         let decoded = serde_json::from_str::<MessageContent>(&encoded).ok();

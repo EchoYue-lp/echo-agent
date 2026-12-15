@@ -1,15 +1,16 @@
 //! Canonical durable mutation owner for Skill lifecycle resources.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Mutex as RegistryMutex, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
 use echo_core::error::{MemoryError, ReactError};
-use echo_core::utils::fs::FileDurability;
-use echo_state::journal::file::FileEventJournal;
-use echo_state::journal::{EventJournal, JournalDurabilityStatus, PreparedJournalBatch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -17,6 +18,9 @@ use super::audit::{
     ChangeEntry, ChangeEntryBuilder, ChangeFilter, ChangeLog, ChangeType, EntityType,
 };
 use super::curator::{Curator, CuratorState};
+use super::operation_store::{
+    MutationOperationRecord, MutationOperationStore, MutationPhase, mutation_payload_digest,
+};
 use super::security::{PromptInjectionDetector, SecretScanner};
 use crate::error::Result;
 
@@ -245,11 +249,22 @@ struct SkillOperationBatch {
     rollback_of: Option<SkillRollbackLineage>,
 }
 
+/// Mutation kind of every skill lifecycle operation row.
+const SKILL_OPERATION_KIND: &str = "skill_mutation";
+
+/// Mutation kind of the single row that binds this history to one audit
+/// authority (and therefore to one physical destination).
+const SKILL_AUTHORITY_BINDING_KIND: &str = "skill_authority_binding";
+
+/// Stored payload of one skill lifecycle operation.
+///
+/// The authority id travels inside the payload because the table's columns are
+/// the shared evolution contract: a row copied from another authority's database
+/// is rejected by [`SkillOperationStore::history`] instead of being replayed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-enum SkillOperationEvent {
-    Bound { audit_authority_id: String },
-    Prepared(Box<SkillOperationBatch>),
-    Settled { id: String },
+struct SkillOperationPayload {
+    authority_id: String,
+    batch: SkillOperationBatch,
 }
 
 #[derive(Clone)]
@@ -259,162 +274,210 @@ struct SkillHistoryItem {
     generation: u64,
 }
 
-struct SkillJournalHistory {
-    audit_authority_id: Option<String>,
-    operations: Vec<SkillHistoryItem>,
+/// Explicit failure for an authority that was never wired to the SQLite owner.
+///
+/// The retired private journal created `<state_dir>/evolution/curator-state.json
+/// .skill-operations.jsonl` on construction; this error replaces that silent
+/// file with a hard requirement so no Echo production path can fall back to a
+/// line-oriented sidecar.
+fn unavailable_error() -> ReactError {
+    ReactError::from(MemoryError::Unsupported(
+        "skill lifecycle mutation requires an injected SqliteMutationOperations owner over the \
+         evolution business tables; the retired skill-operations.jsonl journal no longer exists"
+            .to_string(),
+    ))
 }
 
-struct SkillOperationJournal {
-    journal: Arc<FileEventJournal<SkillOperationEvent>>,
+/// Current-state operation history of one skill authority.
+///
+/// All history, approval-idempotency, rollback-target and generation semantics
+/// come from `echo_agent_mutation_operation` rows of
+/// [`SKILL_OPERATION_KIND`]; only the in-process serialisation mutex is local.
+struct SkillOperationStore {
+    owner: Option<Arc<dyn MutationOperationStore>>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl SkillOperationJournal {
-    fn open(path: &Path) -> Result<Self> {
-        let journal = Arc::new(FileEventJournal::open(path, FileDurability::SyncData)?);
-        static SERIALS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+impl SkillOperationStore {
+    fn open(owner: Arc<dyn MutationOperationStore>) -> Result<Self> {
+        // Two authorities over the same database scope must share one serial so
+        // revalidation, prepare and projection cannot interleave in-process.
+        let identity = owner.durable_destination_identity();
+        static SERIALS: OnceLock<RegistryMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
             OnceLock::new();
         let mut serials = SERIALS
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| RegistryMutex::new(HashMap::new()))
             .lock()
-            .map_err(|error| ReactError::Other(format!("skill journal lock poisoned: {error}")))?;
-        let serial = serials
-            .get(journal.path())
-            .and_then(Weak::upgrade)
-            .unwrap_or_else(|| {
+            .map_err(|error| {
+                ReactError::Other(format!(
+                    "skill operation lock registry is poisoned: {error}"
+                ))
+            })?;
+        let serial = match serials.get(&identity).and_then(Weak::upgrade) {
+            Some(existing) => existing,
+            None => {
                 let created = Arc::new(tokio::sync::Mutex::new(()));
-                serials.insert(journal.path().to_path_buf(), Arc::downgrade(&created));
+                serials.insert(identity, Arc::downgrade(&created));
                 created
-            });
-        Ok(Self { journal, serial })
+            }
+        };
+        Ok(Self {
+            owner: Some(owner),
+            serial,
+        })
     }
 
-    fn append(&self, event: SkillOperationEvent) -> Result<()> {
-        let receipt = self
-            .journal
-            .append_batch(
-                PreparedJournalBatch::new(vec![event])
-                    .map_err(|error| ReactError::Other(error.to_string()))?,
-            )
-            .map_err(|error| ReactError::Other(error.to_string()))?;
-        match receipt.durability() {
-            JournalDurabilityStatus::Confirmed => Ok(()),
-            JournalDurabilityStatus::Degraded { .. } => self.journal.sync_data(),
-            JournalDurabilityStatus::Unconfirmed => Err(ReactError::Other(
-                "skill operation journal durability is unconfirmed".into(),
-            )),
+    fn operations(&self) -> Result<&dyn MutationOperationStore> {
+        self.owner.as_deref().ok_or_else(unavailable_error)
+    }
+
+    fn decode(record: &MutationOperationRecord) -> Result<SkillOperationPayload> {
+        let payload: SkillOperationPayload = serde_json::from_value(record.payload.clone())
+            .map_err(|error| {
+                ReactError::Other(format!(
+                    "invalid stored skill operation {} payload: {error}",
+                    record.operation_id
+                ))
+            })?;
+        if payload.batch.id != record.operation_id {
+            return Err(ReactError::Other(format!(
+                "skill operation {} payload disagrees with its row identity",
+                record.operation_id
+            )));
         }
+        if payload.batch.request.entity_key != record.target_key {
+            return Err(ReactError::Other(format!(
+                "skill operation {} payload disagrees with its row target",
+                record.operation_id
+            )));
+        }
+        Ok(payload)
     }
 
-    fn prepare(&self, batch: SkillOperationBatch) -> Result<()> {
-        self.append(SkillOperationEvent::Prepared(Box::new(batch)))
+    /// One batch per row, in stable insert order, without the authority check.
+    ///
+    /// Only the authority-opening path needs this: it must be able to observe
+    /// "history exists but no binding row" as a distinct failure.
+    fn prepared_batches(&self) -> Result<Vec<SkillOperationBatch>> {
+        self.operations()?
+            .history(SKILL_OPERATION_KIND)?
+            .iter()
+            .map(|record| Self::decode(record).map(|payload| payload.batch))
+            .collect()
+    }
+
+    /// One batch per row, in stable insert order.
+    fn prepare(&self, authority_id: &str, batch: &SkillOperationBatch) -> Result<()> {
+        let payload = serde_json::to_value(SkillOperationPayload {
+            authority_id: authority_id.to_string(),
+            batch: batch.clone(),
+        })?;
+        let digest = mutation_payload_digest(&payload)?;
+        let inserted = self.operations()?.prepare(
+            &batch.id,
+            SKILL_OPERATION_KIND,
+            &batch.request.entity_key,
+            digest,
+            &payload,
+        )?;
+        if !inserted {
+            return Err(ReactError::Other(format!(
+                "duplicate skill operation batch {}",
+                batch.id
+            )));
+        }
+        Ok(())
     }
 
     fn settle(&self, id: &str) -> Result<()> {
-        self.append(SkillOperationEvent::Settled { id: id.to_owned() })
+        if self.operations()?.complete(id)? {
+            Ok(())
+        } else {
+            Err(ReactError::Other(format!(
+                "skill operation batch {id} was already settled"
+            )))
+        }
     }
 
-    fn bind(&self, audit_authority_id: &str) -> Result<()> {
-        if audit_authority_id.is_empty() {
-            return Err(ReactError::Other(
-                "skill audit authority identity must not be empty".into(),
-            ));
+    fn history(&self, authority_id: &str) -> Result<Vec<SkillHistoryItem>> {
+        let mut items = Vec::new();
+        for record in self.operations()?.history(SKILL_OPERATION_KIND)? {
+            let payload = Self::decode(&record)?;
+            if payload.authority_id != authority_id {
+                return Err(ReactError::Other(format!(
+                    "skill operation history belongs to authority {}, not {authority_id}",
+                    payload.authority_id
+                )));
+            }
+            let settled = match record.phase {
+                MutationPhase::Prepared => false,
+                MutationPhase::Settled => true,
+                other => {
+                    return Err(ReactError::Other(format!(
+                        "skill operation {} has an invalid phase {}",
+                        record.operation_id,
+                        other.as_str()
+                    )));
+                }
+            };
+            items.push(SkillHistoryItem {
+                batch: payload.batch,
+                settled,
+                generation: record.sequence,
+            });
         }
-        let history = self.history_state()?;
-        match history.audit_authority_id {
-            Some(existing) if existing == audit_authority_id => Ok(()),
-            Some(existing) => Err(ReactError::Other(format!(
-                "skill journal is bound to audit authority {existing}, not {audit_authority_id}"
-            ))),
-            None if history.operations.is_empty() => self.append(SkillOperationEvent::Bound {
-                audit_authority_id: audit_authority_id.to_owned(),
-            }),
-            None => Err(ReactError::Other(
-                "skill journal has operations without an audit authority binding".into(),
+        Ok(items)
+    }
+
+    fn read_binding(&self) -> Result<Option<(SkillAuditBinding, MutationPhase)>> {
+        let records = self.operations()?.history(SKILL_AUTHORITY_BINDING_KIND)?;
+        match records.as_slice() {
+            [] => Ok(None),
+            [record] => {
+                let binding: SkillAuditBinding = serde_json::from_value(record.payload.clone())
+                    .map_err(|error| {
+                        ReactError::Other(format!("invalid skill authority binding row: {error}"))
+                    })?;
+                if binding.authority_id.is_empty()
+                    || binding.destination_identity.is_empty()
+                    || binding.authority_id != record.operation_id
+                {
+                    return Err(ReactError::Other(
+                        "skill authority binding row is invalid".into(),
+                    ));
+                }
+                Ok(Some((binding, record.phase)))
+            }
+            _ => Err(ReactError::Other(
+                "skill operation history has duplicate authority bindings".into(),
             )),
         }
     }
 
-    fn history(&self) -> Result<Vec<SkillHistoryItem>> {
-        let history = self.history_state()?;
-        if history.audit_authority_id.is_none() && !history.operations.is_empty() {
-            return Err(ReactError::Other(
-                "skill journal operation history is unbound".into(),
-            ));
-        }
-        Ok(history.operations)
+    fn bind(&self, binding: &SkillAuditBinding) -> Result<()> {
+        let payload = serde_json::to_value(binding)?;
+        let digest = mutation_payload_digest(&payload)?;
+        let owner = self.operations()?;
+        owner.prepare(
+            &binding.authority_id,
+            SKILL_AUTHORITY_BINDING_KIND,
+            &binding.destination_identity,
+            digest,
+            &payload,
+        )?;
+        owner.complete(&binding.authority_id)?;
+        Ok(())
     }
 
-    fn history_state(&self) -> Result<SkillJournalHistory> {
-        self.journal.sync_data()?;
-        let mut audit_authority_id = None;
-        let mut pending = HashMap::<String, usize>::new();
-        let mut known = HashSet::<String>::new();
-        let mut history = Vec::<SkillHistoryItem>::new();
-        let mut sequence = 0_u64;
-        loop {
-            let records = self.journal.replay_after(sequence, 512)?;
-            if records.is_empty() {
-                break;
-            }
-            for record in records {
-                match record.event.as_ref() {
-                    SkillOperationEvent::Bound {
-                        audit_authority_id: observed,
-                    } => {
-                        if observed.is_empty()
-                            || audit_authority_id.is_some()
-                            || !history.is_empty()
-                        {
-                            return Err(ReactError::Other(
-                                "skill journal has an invalid audit authority binding".into(),
-                            ));
-                        }
-                        audit_authority_id = Some(observed.clone());
-                    }
-                    SkillOperationEvent::Prepared(batch) => {
-                        if audit_authority_id.is_none() {
-                            return Err(ReactError::Other(
-                                "skill prepare precedes audit authority binding".into(),
-                            ));
-                        }
-                        if !known.insert(batch.id.clone()) {
-                            return Err(ReactError::Other(format!(
-                                "duplicate skill operation batch {}",
-                                batch.id
-                            )));
-                        }
-                        let index = history.len();
-                        pending.insert(batch.id.clone(), index);
-                        history.push(SkillHistoryItem {
-                            batch: batch.as_ref().clone(),
-                            settled: false,
-                            generation: record.sequence,
-                        });
-                    }
-                    SkillOperationEvent::Settled { id } => {
-                        let index = pending.remove(id).ok_or_else(|| {
-                            ReactError::Other(format!("skill settlement {id} has no prepare"))
-                        })?;
-                        let item = history.get_mut(index).ok_or_else(|| {
-                            ReactError::Other(format!("skill history index missing for {id}"))
-                        })?;
-                        item.settled = true;
-                    }
-                }
-                sequence = record.sequence;
-            }
-        }
-        Ok(SkillJournalHistory {
-            audit_authority_id,
-            operations: history,
-        })
+    fn settle_binding(&self, authority_id: &str) -> Result<()> {
+        self.operations()?.complete(authority_id)?;
+        Ok(())
     }
 }
 
 pub struct SkillMutationAuthority {
     curator: Curator,
-    journal: SkillOperationJournal,
+    store: SkillOperationStore,
     change_log: Arc<dyn ChangeLog>,
     audit_authority_id: String,
     scanner: SecretScanner,
@@ -436,12 +499,27 @@ enum SkillMutationFailPoint {
 }
 
 impl SkillMutationAuthority {
-    pub fn open(curator: Curator, change_log: Arc<dyn ChangeLog>) -> Result<Self> {
-        let journal = SkillOperationJournal::open(&curator.skill_operation_journal_path())?;
-        let _serial = journal.serial.try_lock().map_err(|_| {
+    /// Open a skill authority with an injected SQLite operation owner.
+    ///
+    /// `operations` must be the same database and business scope as the change
+    /// audit (an `EvolutionStore` hands out both). There is no file journal any
+    /// more: skill lifecycle history, approval idempotency, rollback targets and
+    /// receipt generations all live in `echo_agent_mutation_operation`.
+    pub fn open_with_operations(
+        curator: Curator,
+        change_log: Arc<dyn ChangeLog>,
+        operations: Arc<dyn MutationOperationStore>,
+    ) -> Result<Self> {
+        let store = SkillOperationStore::open(operations)?;
+        let _serial = store.serial.try_lock().map_err(|_| {
             ReactError::Other("skill authority is busy during destination binding".into())
         })?;
-        let history = journal.history_state()?;
+        let binding = store.read_binding()?;
+        let batches = if binding.is_none() {
+            store.prepared_batches()?
+        } else {
+            Vec::new()
+        };
         let destination_identity = change_log.durable_destination_identity()?.ok_or_else(|| {
             ReactError::from(MemoryError::Unsupported(
                 "Skill mutation authority requires a durable ChangeLog destination identity".into(),
@@ -456,29 +534,56 @@ impl SkillMutationAuthority {
                 marker.destination_identity, destination_identity
             )));
         }
-        let audit_authority_id = match (history.audit_authority_id, audit_marker) {
-            (Some(journal_id), Some(binding)) if journal_id == binding.authority_id => journal_id,
-            (Some(journal_id), Some(binding)) => {
+        let audit_authority_id = match (binding, audit_marker) {
+            (Some((binding, phase)), Some(marker))
+                if binding.authority_id == marker.authority_id =>
+            {
+                if binding.destination_identity != marker.destination_identity {
+                    return Err(ReactError::Other(format!(
+                        "skill operation binding destination {:?} does not match ChangeLog \
+                         marker destination {:?}",
+                        binding.destination_identity, marker.destination_identity
+                    )));
+                }
+                if phase != MutationPhase::Settled {
+                    // A crash between the binding insert and its settlement is
+                    // benign: the row itself already is the binding fact.
+                    store.settle_binding(&binding.authority_id)?;
+                }
+                marker.authority_id
+            }
+            (Some((binding, _)), Some(marker)) => {
                 return Err(ReactError::Other(format!(
-                    "skill journal authority {journal_id} does not match ChangeLog authority {}",
-                    binding.authority_id
+                    "skill operation history authority {} does not match ChangeLog authority {}",
+                    binding.authority_id, marker.authority_id
                 )));
             }
             (Some(_), None) => {
                 return Err(ReactError::Other(
-                    "skill journal is bound but ChangeLog has no matching authority marker".into(),
+                    "skill operation history is bound but ChangeLog has no matching authority marker"
+                        .into(),
                 ));
             }
-            (None, Some(binding)) if history.operations.is_empty() => {
-                journal.bind(&binding.authority_id)?;
-                binding.authority_id
+            (None, Some(marker)) if batches.is_empty() => {
+                store.bind(&SkillAuditBinding {
+                    authority_id: marker.authority_id.clone(),
+                    destination_identity: destination_identity.clone(),
+                })?;
+                marker.authority_id
             }
             (None, Some(_)) => {
                 return Err(ReactError::Other(
-                    "unbound skill journal already contains operations".into(),
+                    "unbound skill operation history already contains operations".into(),
                 ));
             }
-            (None, None) if history.operations.is_empty() && change_log.is_empty() => {
+            (None, None)
+                if batches.is_empty()
+                    && change_log.query(&ChangeFilter::new())?.iter().all(|entry| {
+                        entry.entity_type != EntityType::Skill
+                            || entry.trigger == "skill_candidate_detector_authority"
+                            || entry.trigger == "skill_candidate_detector"
+                    }) =>
+            {
                 let created = uuid::Uuid::new_v4().to_string();
                 let binding = SkillAuditBinding {
                     authority_id: created.clone(),
@@ -490,7 +595,7 @@ impl SkillMutationAuthority {
                     ChangeType::Create,
                 )
                 .after(serde_json::to_value(&binding)?)
-                .reason("bind Skill lifecycle journal to one ChangeLog authority")
+                .reason("bind Skill lifecycle history to one ChangeLog authority")
                 .trigger("skill_mutation_authority_binding")
                 .build_with(format!("skill_authority_{created}"), Utc::now());
                 change_log.record_idempotent(marker)?;
@@ -506,12 +611,12 @@ impl SkillMutationAuthority {
                         "Skill ChangeLog destination changed during authority binding".into(),
                     ));
                 }
-                journal.bind(&created)?;
+                store.bind(&binding)?;
                 created
             }
             (None, None) => {
                 return Err(ReactError::Other(
-                    "unbound Skill authority has existing journal operations or ChangeLog records"
+                    "unbound Skill authority has existing operation history or ChangeLog records"
                         .into(),
                 ));
             }
@@ -519,7 +624,7 @@ impl SkillMutationAuthority {
         drop(_serial);
         Ok(Self {
             curator,
-            journal,
+            store,
             change_log,
             audit_authority_id,
             scanner: SecretScanner::new(),
@@ -530,6 +635,17 @@ impl SkillMutationAuthority {
             #[cfg(test)]
             after_files_hook: None,
         })
+    }
+
+    /// Retired file-journal constructor.
+    ///
+    /// Skill lifecycle operations are SQLite business rows now, so a caller
+    /// without an injected owner gets an explicit error. This deliberately never
+    /// creates `<state_dir>/evolution/curator-state.json.skill-operations.jsonl`
+    /// (or any other sidecar): Echo production must wire
+    /// [`Self::open_with_operations`].
+    pub fn open(_curator: Curator, _change_log: Arc<dyn ChangeLog>) -> Result<Self> {
+        Err(unavailable_error())
     }
 
     pub fn with_observer(mut self, observer: Arc<dyn SkillMutationObserver>) -> Self {
@@ -623,7 +739,7 @@ impl SkillMutationAuthority {
         request_id: impl Into<String>,
         target: &SkillRollbackTarget,
     ) -> Result<SkillRollbackPreviewOutcome> {
-        let _serial = self.journal.serial.lock().await;
+        let _serial = self.store.serial.lock().await;
         self.reconcile_locked()?;
         let request_id = request_id.into();
         if let SkillRollbackTarget::Rule(target) = target {
@@ -631,7 +747,7 @@ impl SkillMutationAuthority {
                 target: target.clone(),
             });
         }
-        let history = self.journal.history()?;
+        let history = self.store.history(&self.audit_authority_id)?;
         let Some(target_item) = resolve_target(target, &history, self.change_log.as_ref())? else {
             return Ok(SkillRollbackPreviewOutcome::HistoryUnavailable {
                 reason: "rollback target is not present in retained skill history".into(),
@@ -655,10 +771,10 @@ impl SkillMutationAuthority {
         target: SkillRollbackTarget,
         approval: SkillApprovalArtifact,
     ) -> Result<SkillMutationOutcome> {
-        let _serial = self.journal.serial.lock().await;
+        let _serial = self.store.serial.lock().await;
         self.reconcile_locked()?;
         let request_id = request_id.into();
-        let history = self.journal.history()?;
+        let history = self.store.history(&self.audit_authority_id)?;
         if let Some(existing) = history
             .iter()
             .find(|item| item.batch.request.request_id == request_id)
@@ -724,7 +840,7 @@ impl SkillMutationAuthority {
         request: SkillMutationRequest,
         approval: SkillApprovalArtifact,
     ) -> Result<SkillMutationOutcome> {
-        let _serial = self.journal.serial.lock().await;
+        let _serial = self.store.serial.lock().await;
         self.apply_locked(request, approval)
     }
 
@@ -734,7 +850,7 @@ impl SkillMutationAuthority {
         approval: SkillApprovalArtifact,
     ) -> Result<SkillMutationOutcome> {
         self.reconcile_locked()?;
-        let history = self.journal.history()?;
+        let history = self.store.history(&self.audit_authority_id)?;
         if let Some(existing) = history
             .iter()
             .find(|item| item.batch.request.request_id == request.request_id)
@@ -773,13 +889,13 @@ impl SkillMutationAuthority {
             audits,
             rollback_of,
         };
-        self.journal.prepare(batch.clone())?;
+        self.store.prepare(&self.audit_authority_id, &batch)?;
         #[cfg(test)]
         self.fail_if(SkillMutationFailPoint::Prepared)?;
         self.apply_batch(&batch)?;
         let item = self
-            .journal
-            .history()?
+            .store
+            .history(&self.audit_authority_id)?
             .into_iter()
             .find(|item| item.batch.id == batch.id)
             .ok_or_else(|| ReactError::Other("skill receipt batch disappeared".into()))?;
@@ -791,7 +907,7 @@ impl SkillMutationAuthority {
     }
 
     pub fn reconcile(&self) -> Result<()> {
-        let guard = self.journal.serial.try_lock().map_err(|_| {
+        let guard = self.store.serial.try_lock().map_err(|_| {
             ReactError::Other("skill mutation is active; retry reconciliation".into())
         })?;
         let result = self.reconcile_locked();
@@ -800,10 +916,18 @@ impl SkillMutationAuthority {
     }
 
     fn reconcile_locked(&self) -> Result<()> {
-        for item in self.journal.history()? {
-            if !item.settled {
-                self.apply_batch(&item.batch)?;
+        for record in self
+            .store
+            .operations()?
+            .pending(Some(SKILL_OPERATION_KIND))?
+        {
+            let operation = SkillOperationStore::decode(&record)?;
+            if operation.authority_id != self.audit_authority_id {
+                return Err(ReactError::Other(
+                    "pending skill operation belongs to another audit authority".into(),
+                ));
             }
+            self.apply_batch(&operation.batch)?;
         }
         Ok(())
     }
@@ -843,7 +967,7 @@ impl SkillMutationAuthority {
         }
         #[cfg(test)]
         self.fail_if(SkillMutationFailPoint::AuditRecorded)?;
-        self.journal.settle(&batch.id)
+        self.store.settle(&batch.id)
     }
 
     fn validate_request(&self, request: &SkillMutationRequest) -> Result<()> {
@@ -1286,19 +1410,22 @@ mod tests {
     use crate::evolution::audit::JsonlChangeLog;
     use crate::evolution::audit::{ChangeRecordOutcome, EntityType};
     use crate::evolution::curator::{CuratorConfig, SkillLifecycle, SkillMeta};
+    use crate::evolution::sqlite_audit::{SqliteChangeLog, SqliteMutationOperations};
+    use echo_state::sqlite::SqliteDatabase;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Test ChangeLog that wraps the real SQLite audit log and fails one append.
     struct FailOnceLog {
-        inner: JsonlChangeLog,
+        inner: Arc<SqliteChangeLog>,
         fail_next: std::sync::atomic::AtomicBool,
     }
 
     impl FailOnceLog {
-        fn new(path: PathBuf) -> Result<Self> {
-            Ok(Self {
-                inner: JsonlChangeLog::new(path)?,
+        fn new(inner: Arc<SqliteChangeLog>) -> Self {
+            Self {
+                inner,
                 fail_next: std::sync::atomic::AtomicBool::new(false),
-            })
+            }
         }
 
         fn fail_next(&self) {
@@ -1407,13 +1534,52 @@ mod tests {
         SkillApprovalArtifact::new(id, &preview.operation_digest, "reviewer", Utc::now())
     }
 
-    fn open_json_authority(
+    /// Real file-backed SQLite owner (workspace database with the evolution
+    /// business tables) that skill authorities are opened on in these tests.
+    ///
+    /// Skill lifecycle history lives in `echo_agent_mutation_operation`, so a
+    /// test that wants a fresh authority reopens the same database and scope.
+    fn sql_owner(dir: &Path) -> Result<(Arc<SqliteChangeLog>, Arc<SqliteMutationOperations>)> {
+        sql_owner_scoped(dir, "workspace-test")
+    }
+
+    fn sql_owner_scoped(
+        dir: &Path,
+        scope: &str,
+    ) -> Result<(Arc<SqliteChangeLog>, Arc<SqliteMutationOperations>)> {
+        let database = SqliteDatabase::open_workspace(
+            dir.join("state.sqlite"),
+            "test-generation",
+            "workspace-test",
+        )?;
+        let change_log = Arc::new(SqliteChangeLog::new(database.clone(), scope)?);
+        let operations = Arc::new(SqliteMutationOperations::new(database.clone(), scope)?);
+        Ok((change_log, operations))
+    }
+
+    fn open_authority(
         curator: Curator,
-        path: impl AsRef<Path>,
-    ) -> Result<(SkillMutationAuthority, Arc<JsonlChangeLog>)> {
-        let log = Arc::new(JsonlChangeLog::new(path.as_ref().to_path_buf())?);
-        let authority = SkillMutationAuthority::open(curator, log.clone())?;
-        Ok((authority, log))
+        dir: &Path,
+    ) -> Result<(
+        SkillMutationAuthority,
+        Arc<SqliteChangeLog>,
+        Arc<SqliteMutationOperations>,
+    )> {
+        let (change_log, operations) = sql_owner(dir)?;
+        let authority = SkillMutationAuthority::open_with_operations(
+            curator,
+            change_log.clone(),
+            operations.clone(),
+        )?;
+        Ok((authority, change_log, operations))
+    }
+
+    fn reopen_authority(
+        curator: Curator,
+        change_log: Arc<SqliteChangeLog>,
+        operations: Arc<SqliteMutationOperations>,
+    ) -> Result<SkillMutationAuthority> {
+        SkillMutationAuthority::open_with_operations(curator, change_log, operations)
     }
 
     #[tokio::test]
@@ -1423,8 +1589,7 @@ mod tests {
         let skill_path = dir.path().join("skills/a/SKILL.md");
         let curator = Curator::new(CuratorConfig::default(), &state_path);
         let observer = Arc::new(CountingObserver::default());
-        let (authority, _log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, ..) = open_authority(curator.clone(), dir.path())?;
         let authority = authority.with_observer(observer.clone());
         let before = curator.load_state()?;
         let mut after = before.clone();
@@ -1534,8 +1699,7 @@ mod tests {
     async fn approval_mismatch_replay_and_external_edit_fail_closed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let (authority, _log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, ..) = open_authority(curator.clone(), dir.path())?;
         let path = dir.path().join("SKILL.md");
         std::fs::write(&path, "old")?;
         let state = curator.load_state()?;
@@ -1576,8 +1740,7 @@ mod tests {
     fn security_rejection_happens_before_prepare() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let (authority, _log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, _log, operations) = open_authority(curator.clone(), dir.path())?;
         let state = curator.load_state()?;
         let request = SkillMutationRequest {
             request_id: "secret".into(),
@@ -1594,7 +1757,7 @@ mod tests {
             rollback_of: None,
         };
         assert!(authority.preview(&request).is_err());
-        assert!(authority.journal.history()?.is_empty());
+        assert!(operations.history(SKILL_OPERATION_KIND)?.is_empty());
         Ok(())
     }
 
@@ -1603,9 +1766,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let state_path = dir.path().join("curator.json");
         let skill_path = dir.path().join("malicious/SKILL.md");
-        let log_path = dir.path().join("changes.jsonl");
         let curator = Curator::new(CuratorConfig::default(), &state_path);
-        let (authority, log) = open_json_authority(curator.clone(), &log_path)?;
+        let (authority, log, operations) = open_authority(curator.clone(), dir.path())?;
         let state = curator.load_state()?;
         let request = SkillMutationRequest {
             request_id: "reserved-entity-key".into(),
@@ -1633,12 +1795,12 @@ mod tests {
             SkillMutationOutcome::Conflict { .. }
         ));
         assert!(!skill_path.exists());
-        assert!(authority.journal.history()?.is_empty());
+        assert!(operations.history(SKILL_OPERATION_KIND)?.is_empty());
         assert_eq!(log.len(), 1);
         drop(authority);
 
-        let reopened = SkillMutationAuthority::open(curator, log.clone())?;
-        assert!(reopened.journal.history()?.is_empty());
+        let _reopened = reopen_authority(curator, log.clone(), operations.clone())?;
+        assert!(operations.history(SKILL_OPERATION_KIND)?.is_empty());
         let markers = log
             .query(&ChangeFilter::new().with_key_prefix(SKILL_AUTHORITY_AUDIT_KEY))?
             .into_iter()
@@ -1661,8 +1823,7 @@ mod tests {
             .is_err()
         );
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let (authority, _log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, _log, operations) = open_authority(curator.clone(), dir.path())?;
         let state = curator.load_state()?;
         let invalid = SkillMutationRequest {
             request_id: "invalid-utf8".into(),
@@ -1721,7 +1882,7 @@ mod tests {
             };
             assert!(authority.preview(&duplicate).is_err());
         }
-        assert!(authority.journal.history()?.is_empty());
+        assert!(operations.history(SKILL_OPERATION_KIND)?.is_empty());
         Ok(())
     }
 
@@ -1732,8 +1893,7 @@ mod tests {
         let secret = "API_KEY='abcdefghijklmnop'\n";
         std::fs::write(&path, secret)?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let log_path = dir.path().join("changes.jsonl");
-        let (authority, _log) = open_json_authority(curator.clone(), &log_path)?;
+        let (authority, log, _operations) = open_authority(curator.clone(), dir.path())?;
         let state = curator.load_state()?;
         let request = SkillMutationRequest {
             request_id: "remove-secret".into(),
@@ -1757,7 +1917,9 @@ mod tests {
             SkillMutationOutcome::Applied(receipt) => receipt,
             other => return Err(ReactError::Other(format!("unexpected outcome: {other:?}"))),
         };
-        let audit = std::fs::read_to_string(&log_path)?;
+        // Every stored business audit payload is redacted. The exact bytes a
+        // private rollback needs live in the operation row, never in the audit.
+        let audit = serde_json::to_string(&log.query(&ChangeFilter::new())?)?;
         assert!(!audit.contains("abcdefghijklmnop"));
         assert!(audit.contains("[REDACTED"));
         let target = SkillRollbackTarget::BatchId(receipt.batch_id);
@@ -1775,7 +1937,9 @@ mod tests {
             )
             .await?;
         assert_eq!(std::fs::read_to_string(&path)?, secret);
-        assert!(!std::fs::read_to_string(log_path)?.contains("abcdefghijklmnop"));
+        assert!(
+            !serde_json::to_string(&log.query(&ChangeFilter::new())?)?.contains("abcdefghijklmnop")
+        );
         Ok(())
     }
 
@@ -1783,8 +1947,10 @@ mod tests {
     async fn business_audit_exposes_approval_and_rollback_lineage_without_payload() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
-        let authority = SkillMutationAuthority::open(curator.clone(), log.clone())?;
+        let (change_log, operations) = sql_owner(dir.path())?;
+        let log = change_log.clone();
+        let authority =
+            SkillMutationAuthority::open_with_operations(curator.clone(), log.clone(), operations)?;
         let mut receipts = Vec::new();
         for (index, kind) in [
             SkillMutationKind::Promote,
@@ -1957,9 +2123,14 @@ mod tests {
             curator_after: state,
             rollback_of: None,
         };
+        let (change_log, operations) = sql_owner(dir.path())?;
         {
-            let log = Arc::new(FailOnceLog::new(dir.path().join("changes-a.jsonl"))?);
-            let authority = SkillMutationAuthority::open(curator.clone(), log.clone())?;
+            let log = Arc::new(FailOnceLog::new(change_log.clone()));
+            let authority = SkillMutationAuthority::open_with_operations(
+                curator.clone(),
+                log.clone(),
+                operations.clone(),
+            )?;
             let preview = authority.preview(&request)?;
             log.fail_next();
             assert!(
@@ -1970,16 +2141,28 @@ mod tests {
             );
             assert_eq!(std::fs::read(&skill_path)?, b"durable skill");
         }
-        let log_b_path = dir.path().join("changes-b.jsonl");
-        let log_b = Arc::new(JsonlChangeLog::new(log_b_path.clone())?);
-        assert!(SkillMutationAuthority::open(curator.clone(), log_b).is_err());
-        assert_eq!(JsonlChangeLog::new(log_b_path)?.len(), 0);
+        // Another database is another destination: the authority history that
+        // already exists here cannot be adopted by it.
+        let other_database = SqliteDatabase::open_workspace(
+            dir.path().join("other.sqlite"),
+            "test-generation",
+            "workspace-test",
+        )?;
+        let log_b = Arc::new(SqliteChangeLog::new(other_database, "workspace-test")?);
+        assert!(
+            SkillMutationAuthority::open_with_operations(
+                curator.clone(),
+                log_b.clone(),
+                operations.clone()
+            )
+            .is_err()
+        );
+        assert_eq!(log_b.len(), 0);
 
-        let log_path = dir.path().join("changes-a.jsonl");
-        let (authority, _log) = open_json_authority(curator, &log_path)?;
+        let authority = reopen_authority(curator, change_log.clone(), operations)?;
         authority.reconcile()?;
         assert_eq!(std::fs::read(&skill_path)?, b"durable skill");
-        assert_eq!(JsonlChangeLog::new(log_path)?.len(), 2);
+        assert_eq!(change_log.len(), 2);
         Ok(())
     }
 
@@ -1994,7 +2177,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("SKILL.md");
             let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-            let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
+            let (log, operations) = sql_owner(dir.path())?;
             let before = curator.load_state()?;
             let mut after = before.clone();
             after.skills.insert(
@@ -2017,8 +2200,12 @@ mod tests {
             };
             let artifact;
             {
-                let authority = SkillMutationAuthority::open(curator.clone(), log.clone())?
-                    .with_fail_point(point);
+                let authority = SkillMutationAuthority::open_with_operations(
+                    curator.clone(),
+                    log.clone(),
+                    operations.clone(),
+                )?
+                .with_fail_point(point);
                 let preview = authority.preview(&request)?;
                 artifact = approval(&preview, "stage-approval");
                 assert!(
@@ -2028,7 +2215,7 @@ mod tests {
                         .is_err()
                 );
             }
-            let authority = SkillMutationAuthority::open(curator.clone(), log.clone())?;
+            let authority = reopen_authority(curator.clone(), log.clone(), operations.clone())?;
             assert!(matches!(
                 authority.apply(request, artifact).await?,
                 SkillMutationOutcome::AlreadyApplied(_)
@@ -2052,7 +2239,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("SKILL.md");
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
+        let (log, operations) = sql_owner(dir.path())?;
         let before = curator.load_state()?;
         let mut after = before.clone();
         after.skills.insert(
@@ -2074,11 +2261,12 @@ mod tests {
             rollback_of: None,
         };
         let hook_curator = curator.clone();
-        let authority = SkillMutationAuthority::open(curator.clone(), log)?.with_after_files_hook(
-            Arc::new(move || {
-                hook_curator.register_candidate_with_authority("candidate-b", "candidate-authority")
-            }),
-        );
+        let authority =
+            SkillMutationAuthority::open_with_operations(curator.clone(), log, operations)?
+                .with_after_files_hook(Arc::new(move || {
+                    hook_curator
+                        .register_candidate_with_authority("candidate-b", "candidate-authority")
+                }));
         let preview = authority.preview(&request)?;
         authority
             .apply(request, approval(&preview, "interleave-approval"))
@@ -2095,7 +2283,8 @@ mod tests {
         let path = dir.path().join("SKILL.md");
         std::fs::write(&path, "before")?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let log = Arc::new(FailOnceLog::new(dir.path().join("changes.jsonl"))?);
+        let (change_log, operations) = sql_owner(dir.path())?;
+        let log = Arc::new(FailOnceLog::new(change_log.clone()));
         let state = curator.load_state()?;
         let request = SkillMutationRequest {
             request_id: "forward".into(),
@@ -2115,7 +2304,11 @@ mod tests {
         let rollback_approval;
         let target;
         {
-            let authority = SkillMutationAuthority::open(curator.clone(), log.clone())?;
+            let authority = SkillMutationAuthority::open_with_operations(
+                curator.clone(),
+                log.clone(),
+                operations.clone(),
+            )?;
             let preview = authority.preview(&request)?;
             receipt = match authority
                 .apply(request, approval(&preview, "forward-approval"))
@@ -2140,7 +2333,7 @@ mod tests {
                     .is_err()
             );
         }
-        let authority = SkillMutationAuthority::open(curator, log.clone())?;
+        let authority = reopen_authority(curator, change_log, operations)?;
         assert!(matches!(
             authority
                 .rollback("inverse-request", target, rollback_approval)
@@ -2158,7 +2351,7 @@ mod tests {
         let path = dir.path().join("SKILL.md");
         std::fs::write(&path, "zero")?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
+        let (log, operations) = sql_owner(dir.path())?;
         let calls = Arc::new(AtomicUsize::new(0));
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -2183,7 +2376,8 @@ mod tests {
             Ok(())
         });
         let authority = Arc::new(
-            SkillMutationAuthority::open(curator.clone(), log)?.with_after_files_hook(hook),
+            SkillMutationAuthority::open_with_operations(curator.clone(), log, operations)?
+                .with_after_files_hook(hook),
         );
         let state = curator.load_state()?;
         let first = SkillMutationRequest {
@@ -2274,8 +2468,7 @@ mod tests {
         let path = dir.path().join("SKILL.md");
         std::fs::write(&path, "same")?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let (authority, _log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, ..) = open_authority(curator.clone(), dir.path())?;
         let state = curator.load_state()?;
         let first = SkillMutationRequest {
             request_id: "aba-1".into(),
@@ -2329,28 +2522,76 @@ mod tests {
         Ok(())
     }
 
+    /// Requirement (d): an authority that was never wired to the SQLite owner
+    /// fails explicitly and creates no file (no JSONL journal, no database).
     #[test]
-    fn same_stem_curator_paths_have_isolated_journals() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let json = Curator::new(CuratorConfig::default(), dir.path().join("state.json"));
-        let toml = Curator::new(CuratorConfig::default(), dir.path().join("state.toml"));
-        assert_ne!(
-            json.skill_operation_journal_path(),
-            toml.skill_operation_journal_path()
+    fn unwired_authority_fails_explicitly_and_creates_no_files() -> Result<()> {
+        let state_dir = tempfile::tempdir()?;
+        let log_dir = tempfile::tempdir()?;
+        let curator = Curator::new(
+            CuratorConfig::default(),
+            state_dir.path().join("curator.json"),
         );
-        let (_json, _) = open_json_authority(json, dir.path().join("json.jsonl"))?;
-        let (_toml, _) = open_json_authority(toml, dir.path().join("toml.jsonl"))?;
+        let log = Arc::new(JsonlChangeLog::new(log_dir.path().join("changes.jsonl"))?);
+        let error = SkillMutationAuthority::open(curator, log)
+            .err()
+            .ok_or_else(|| ReactError::Other("unwired authority opened".into()))?;
+        assert!(
+            error.to_string().contains("requires an injected"),
+            "explicit injection error expected, got: {error}"
+        );
+        assert_eq!(
+            std::fs::read_dir(state_dir.path())?.count(),
+            0,
+            "an unwired authority must not create a state file"
+        );
         Ok(())
     }
 
     #[test]
-    fn authorities_for_same_root_share_one_in_process_serial() -> Result<()> {
+    fn operation_history_isolation_follows_database_scope_not_curator_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let json = Curator::new(CuratorConfig::default(), dir.path().join("state.json"));
+        let toml = Curator::new(CuratorConfig::default(), dir.path().join("state.toml"));
+        let (log_a, operations_a) = sql_owner_scoped(dir.path(), "scope-a")?;
+        let (log_b, operations_b) = sql_owner_scoped(dir.path(), "scope-b")?;
+        let first = SkillMutationAuthority::open_with_operations(
+            json.clone(),
+            log_a.clone(),
+            operations_a.clone(),
+        )?;
+        let second = SkillMutationAuthority::open_with_operations(
+            toml.clone(),
+            log_a,
+            operations_a.clone(),
+        )?;
+        // One database scope is one authority: the curator state path no longer
+        // decides where skill history lives, so the two same-stem curators share
+        // one binding row and one in-process serial.
+        assert_eq!(first.audit_authority_id(), second.audit_authority_id());
+        assert!(Arc::ptr_eq(&first.store.serial, &second.store.serial));
+        assert_eq!(operations_a.history(SKILL_AUTHORITY_BINDING_KIND)?.len(), 1);
+        assert!(operations_a.history(SKILL_OPERATION_KIND)?.is_empty());
+        // Another scope in the same database is a different authority.
+        let third =
+            SkillMutationAuthority::open_with_operations(toml, log_b, operations_b.clone())?;
+        assert_ne!(first.audit_authority_id(), third.audit_authority_id());
+        assert_eq!(operations_b.history(SKILL_AUTHORITY_BINDING_KIND)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn authorities_for_same_owner_share_one_in_process_serial() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("state.json"));
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
-        let owner = SkillMutationAuthority::open(curator.clone(), log.clone())?;
-        let peer = SkillMutationAuthority::open(curator, log)?;
-        assert!(Arc::ptr_eq(&owner.journal.serial, &peer.journal.serial));
+        let (log, operations) = sql_owner(dir.path())?;
+        let owner = SkillMutationAuthority::open_with_operations(
+            curator.clone(),
+            log.clone(),
+            operations.clone(),
+        )?;
+        let peer = reopen_authority(curator, log, operations)?;
+        assert!(Arc::ptr_eq(&owner.store.serial, &peer.store.serial));
         Ok(())
     }
 
@@ -2359,25 +2600,32 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let state_path = dir.path().join("state.json");
         let curator = Curator::new(CuratorConfig::default(), &state_path);
-        let log_a = Arc::new(JsonlChangeLog::new(dir.path().join("a.jsonl"))?);
-        let log_b = Arc::new(JsonlChangeLog::new(dir.path().join("b.jsonl"))?);
+        let (log_a, operations) = sql_owner(dir.path())?;
+        let other_database = SqliteDatabase::open_workspace(
+            dir.path().join("other.sqlite"),
+            "test-generation",
+            "workspace-test",
+        )?;
+        let log_b = Arc::new(SqliteChangeLog::new(other_database, "workspace-test")?);
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let first = {
             let curator = curator.clone();
             let log = log_a.clone();
+            let operations = operations.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                SkillMutationAuthority::open(curator, log).is_ok()
+                SkillMutationAuthority::open_with_operations(curator, log, operations).is_ok()
             })
         };
         let second = {
             let curator = curator.clone();
             let log = log_b.clone();
+            let operations = operations.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                SkillMutationAuthority::open(curator, log).is_ok()
+                SkillMutationAuthority::open_with_operations(curator, log, operations).is_ok()
             })
         };
         barrier.wait();
@@ -2387,22 +2635,25 @@ mod tests {
         let second_ok = second
             .join()
             .map_err(|_| ReactError::Other("second authority open panicked".into()))?;
+        // One operation history can only ever be bound to one ChangeLog
+        // destination, exactly like the retired journal lease.
         assert_ne!(first_ok, second_ok);
         assert_eq!(log_a.len() + log_b.len(), 1);
 
         let same_dir = tempfile::tempdir()?;
         let same_curator =
             Curator::new(CuratorConfig::default(), same_dir.path().join("state.json"));
-        let same_log = Arc::new(JsonlChangeLog::new(same_dir.path().join("changes.jsonl"))?);
+        let (same_log, same_operations) = sql_owner(same_dir.path())?;
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let mut joins = Vec::new();
         for _ in 0..2 {
             let curator = same_curator.clone();
             let log = same_log.clone();
+            let operations = same_operations.clone();
             let barrier = barrier.clone();
             joins.push(std::thread::spawn(move || {
                 barrier.wait();
-                SkillMutationAuthority::open(curator, log).is_ok()
+                SkillMutationAuthority::open_with_operations(curator, log, operations).is_ok()
             }));
         }
         barrier.wait();
@@ -2417,15 +2668,46 @@ mod tests {
         }
         assert!(successes >= 1);
         assert_eq!(same_log.len(), 1);
-        let reopened = SkillMutationAuthority::open(same_curator.clone(), same_log.clone())?;
+        let reopened = reopen_authority(
+            same_curator.clone(),
+            same_log.clone(),
+            same_operations.clone(),
+        )?;
         assert!(!reopened.audit_authority_id().is_empty());
 
-        let copied_path = same_dir.path().join("copied.jsonl");
-        std::fs::copy(same_dir.path().join("changes.jsonl"), &copied_path)?;
-        let copied_log = Arc::new(JsonlChangeLog::new(copied_path)?);
-        let copied_result = SkillMutationAuthority::open(same_curator.clone(), copied_log);
-        assert!(matches!(copied_result, Err(ReactError::Other(_))));
-        let same_path_reopened = SkillMutationAuthority::open(same_curator, same_log)?;
+        // A consistent backup retains the logical database identity while its
+        // independent physical owner enforces transactions at the new path.
+        same_log
+            .database()
+            .backup_to(same_dir.path().join("backup.sqlite"))?;
+        let backup_database = SqliteDatabase::open_workspace(
+            same_dir.path().join("backup.sqlite"),
+            "test-generation",
+            "workspace-test",
+        )?;
+        assert_eq!(
+            backup_database.database_id(),
+            same_log.database().database_id()
+        );
+        assert!(!backup_database.same_owner(same_log.database()));
+        let backup_log = Arc::new(SqliteChangeLog::new(
+            backup_database.clone(),
+            "workspace-test",
+        )?);
+        let backup_operations = Arc::new(SqliteMutationOperations::new(
+            backup_database,
+            "workspace-test",
+        )?);
+        let backup_authority = SkillMutationAuthority::open_with_operations(
+            same_curator.clone(),
+            backup_log,
+            backup_operations,
+        )?;
+        assert_eq!(
+            backup_authority.audit_authority_id(),
+            reopened.audit_authority_id()
+        );
+        let same_path_reopened = reopen_authority(same_curator, same_log, same_operations)?;
         assert_eq!(
             same_path_reopened.audit_authority_id(),
             reopened.audit_authority_id()
@@ -2437,11 +2719,12 @@ mod tests {
     fn authority_rejects_changelog_without_durable_destination_identity() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("state.json"));
+        let (_change_log, operations) = sql_owner(dir.path())?;
         let log = Arc::new(UnsupportedIdentityLog::new(
             dir.path().join("changes.jsonl"),
         )?);
         assert!(matches!(
-            SkillMutationAuthority::open(curator, log),
+            SkillMutationAuthority::open_with_operations(curator, log, operations),
             Err(ReactError::Memory(error))
                 if matches!(error.as_ref(), MemoryError::Unsupported(_))
         ));
@@ -2452,7 +2735,7 @@ mod tests {
     fn authority_rejects_unmarked_existing_business_log() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("state.json"));
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
+        let (log, operations) = sql_owner(dir.path())?;
         log.record(
             ChangeEntryBuilder::new(EntityType::Skill, "existing", ChangeType::Update)
                 .reason("existing business record")
@@ -2460,48 +2743,9 @@ mod tests {
                 .build(log.as_ref()),
         )?;
         assert!(matches!(
-            SkillMutationAuthority::open(curator, log),
+            SkillMutationAuthority::open_with_operations(curator, log, operations),
             Err(ReactError::Other(_))
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn skill_journal_lease_child_probe() -> Result<()> {
-        let Some(path) = std::env::var_os("ECHO_TEST_SKILL_JOURNAL_STATE") else {
-            return Ok(());
-        };
-        let curator = Curator::new(CuratorConfig::default(), PathBuf::from(&path));
-        let log = Arc::new(JsonlChangeLog::new(
-            PathBuf::from(&path).with_extension("changes.jsonl"),
-        )?);
-        if SkillMutationAuthority::open(curator, log).is_ok() {
-            return Err(ReactError::Other(
-                "competing process opened the live skill journal".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn second_process_fails_closed_while_skill_authority_is_live() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let state_path = dir.path().join("state.json");
-        let curator = Curator::new(CuratorConfig::default(), &state_path);
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
-        let _owner = SkillMutationAuthority::open(curator, log)?;
-        let executable = std::env::current_exe()?;
-        let child = std::process::Command::new(executable)
-            .arg("--exact")
-            .arg("evolution::skill_mutation::tests::skill_journal_lease_child_probe")
-            .env("ECHO_TEST_SKILL_JOURNAL_STATE", state_path)
-            .output()?;
-        if !child.status.success() {
-            return Err(ReactError::Other(format!(
-                "competing skill journal process probe failed: {}",
-                String::from_utf8_lossy(&child.stdout)
-            )));
-        }
         Ok(())
     }
 
@@ -2509,8 +2753,7 @@ mod tests {
     async fn usage_handle_never_creates_unknown_and_audits_existing_skill() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let (authority, log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, log, _operations) = open_authority(curator.clone(), dir.path())?;
         let authority = Arc::new(authority);
         let usage = SkillUsageHandle::new(authority.clone());
         assert_eq!(
@@ -2566,8 +2809,7 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let (authority, log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, log, _operations) = open_authority(curator.clone(), dir.path())?;
         let authority = Arc::new(authority);
         let before = curator.load_state()?;
         let mut after = before.clone();
@@ -2609,8 +2851,7 @@ mod tests {
         let path = dir.path().join("SKILL.md");
         std::fs::write(&path, "one")?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let (authority, _log) =
-            open_json_authority(curator.clone(), dir.path().join("changes.jsonl"))?;
+        let (authority, ..) = open_authority(curator.clone(), dir.path())?;
         let state = curator.load_state()?;
         let first = SkillMutationRequest {
             request_id: "approval-request-1".into(),
@@ -2655,8 +2896,12 @@ mod tests {
     async fn cancellation_while_waiting_for_authority_prepares_nothing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
-        let log = Arc::new(JsonlChangeLog::new(dir.path().join("changes.jsonl"))?);
-        let authority = Arc::new(SkillMutationAuthority::open(curator.clone(), log)?);
+        let (log, operations) = sql_owner(dir.path())?;
+        let authority = Arc::new(SkillMutationAuthority::open_with_operations(
+            curator.clone(),
+            log,
+            operations.clone(),
+        )?);
         let state = curator.load_state()?;
         let request = SkillMutationRequest {
             request_id: "cancelled".into(),
@@ -2674,7 +2919,7 @@ mod tests {
         };
         let preview = authority.preview(&request)?;
         let artifact = approval(&preview, "cancelled-approval");
-        let held = authority.journal.serial.lock().await;
+        let held = authority.store.serial.lock().await;
         let task = {
             let authority = authority.clone();
             tokio::spawn(async move { authority.apply(request, artifact).await })
@@ -2683,7 +2928,205 @@ mod tests {
         task.abort();
         let _ = task.await;
         drop(held);
-        assert!(authority.journal.history()?.is_empty());
+        assert!(operations.history(SKILL_OPERATION_KIND)?.is_empty());
+        Ok(())
+    }
+
+    /// A restart must never apply a prepared file mutation over a target that no
+    /// longer matches the recorded before/after fingerprint.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn changed_skill_file_fingerprint_fails_closed_after_restart() -> Result<()> {
+        use crate::evolution::sqlite_audit::SqliteChangeLog;
+        use echo_state::sqlite::SqliteDatabase;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(&path, b"original content")?;
+        let curator = Curator::new(CuratorConfig::default(), dir.path().join("curator.json"));
+        let database = SqliteDatabase::open_workspace(
+            dir.path().join("workspace.db"),
+            "test-generation",
+            "workspace-test",
+        )?;
+        let change_log: Arc<SqliteChangeLog> =
+            Arc::new(SqliteChangeLog::new(database.clone(), "workspace-test")?);
+        let operations = Arc::new(SqliteMutationOperations::new(database, "workspace-test")?);
+        let before = curator.load_state()?;
+        let mut after = before.clone();
+        after.skills.insert(
+            "fingerprint".into(),
+            skill_meta("fingerprint", &path, SkillLifecycle::Draft),
+        );
+        let request = SkillMutationRequest {
+            request_id: "fingerprint-request".into(),
+            entity_key: "fingerprint".into(),
+            kind: SkillMutationKind::Draft,
+            reason: "prepare then external change".into(),
+            files: vec![SkillFileMutation::new(
+                &path,
+                Some(b"original content".to_vec()),
+                Some(b"prepared content".to_vec()),
+            )?],
+            curator_before: before,
+            curator_after: after,
+            rollback_of: None,
+        };
+        {
+            let authority = SkillMutationAuthority::open_with_operations(
+                curator.clone(),
+                change_log.clone(),
+                operations.clone(),
+            )?
+            .with_fail_point(SkillMutationFailPoint::Prepared);
+            let preview = authority.preview(&request)?;
+            assert!(
+                authority
+                    .apply(request, approval(&preview, "fingerprint-approval"))
+                    .await
+                    .is_err(),
+                "the injected crash must leave the operation prepared"
+            );
+            assert_eq!(std::fs::read(&path)?, b"original content");
+        }
+
+        // The original owner is gone; the target file changed underneath the
+        // prepared operation.
+        std::fs::write(&path, b"externally edited")?;
+
+        let reopened =
+            SkillMutationAuthority::open_with_operations(curator, change_log, operations)?;
+        let error = reopened
+            .reconcile()
+            .err()
+            .ok_or_else(|| ReactError::Other("stale file fingerprint was accepted".into()))?;
+        // `apply_batch` fails closed in `validate_current_or_after` before it
+        // touches any file, so the message names the mismatched target instead
+        // of the later per-file guard. Assert that guard and the exact path
+        // rather than a different, unreachable wording.
+        let message = error.to_string();
+        assert!(
+            message.contains("has an external edit")
+                && message.contains(&path.display().to_string()),
+            "reconciliation must fail closed on the changed fingerprint and name \
+             the target file: {message}"
+        );
+        assert_eq!(std::fs::read(&path)?, b"externally edited");
+        // The operation stays unsettled for the original owner, not silently
+        // completed or dropped.
+        assert!(reopened.reconcile().is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn consistent_backup_preserves_skill_authority_request_approval_and_receipt() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let database = SqliteDatabase::open_workspace_core(
+            root.path().join("source.sqlite"),
+            "backup-generation",
+            "backup-workspace",
+        )?;
+        let scope = "backup-workspace";
+        let log = Arc::new(SqliteChangeLog::new(database.clone(), scope)?);
+        let operations = Arc::new(SqliteMutationOperations::new(database.clone(), scope)?);
+        let curator = Curator::with_store(
+            CuratorConfig::default(),
+            Arc::new(crate::evolution::SqliteCuratorStateStore::new(
+                database.clone(),
+                scope,
+            )?),
+        );
+        let authority =
+            SkillMutationAuthority::open_with_operations(curator.clone(), log.clone(), operations)?;
+        let before = curator.load_state()?;
+        let skill_path = root.path().join("skills/backup-skill/SKILL.md");
+        let mut after = before.clone();
+        after.skills.insert(
+            "backup-skill".into(),
+            skill_meta("backup-skill", &skill_path, SkillLifecycle::Draft),
+        );
+        let request = SkillMutationRequest {
+            request_id: "backup-request".into(),
+            entity_key: "backup-skill".into(),
+            kind: SkillMutationKind::Draft,
+            reason: "backup identity regression".into(),
+            files: vec![SkillFileMutation::new(
+                &skill_path,
+                None,
+                Some(b"---\nname: backup-skill\n---\nbody\n".to_vec()),
+            )?],
+            curator_before: before,
+            curator_after: after,
+            rollback_of: None,
+        };
+        let preview = authority.preview(&request)?;
+        let approval = approval(&preview, "backup-approval");
+        let receipt = match authority.apply(request.clone(), approval.clone()).await? {
+            SkillMutationOutcome::Applied(receipt) => receipt,
+            other => {
+                return Err(ReactError::Other(format!(
+                    "unexpected backup preparation: {other:?}"
+                )));
+            }
+        };
+        let destination = root.path().join("relocated/backup.sqlite");
+        std::fs::create_dir_all(
+            destination
+                .parent()
+                .ok_or_else(|| ReactError::Other("backup parent missing".into()))?,
+        )?;
+        database.backup_to(&destination)?;
+        let backup = SqliteDatabase::open_workspace_core(
+            &destination,
+            "backup-generation",
+            "backup-workspace",
+        )?;
+        assert_eq!(backup.database_id(), database.database_id());
+        assert!(!backup.same_owner(&database));
+        let backup_log = Arc::new(SqliteChangeLog::new(backup.clone(), scope)?);
+        let backup_operations = Arc::new(SqliteMutationOperations::new(backup.clone(), scope)?);
+        let backup_curator = Curator::with_store(
+            CuratorConfig::default(),
+            Arc::new(crate::evolution::SqliteCuratorStateStore::new(
+                backup.clone(),
+                scope,
+            )?),
+        );
+        let restored = SkillMutationAuthority::open_with_operations(
+            backup_curator,
+            backup_log.clone(),
+            backup_operations.clone(),
+        )?;
+        assert_eq!(
+            restored.audit_authority_id(),
+            authority.audit_authority_id()
+        );
+        let replay = match restored.apply(request, approval).await? {
+            SkillMutationOutcome::AlreadyApplied(receipt) => receipt,
+            other => {
+                return Err(ReactError::Other(format!(
+                    "backup lost request/approval identity: {other:?}"
+                )));
+            }
+        };
+        assert_eq!(replay.batch_id, receipt.batch_id);
+        assert_eq!(replay.approval_id, receipt.approval_id);
+        assert_eq!(replay.request_id, receipt.request_id);
+        let foreign = SqliteDatabase::open_workspace_core(
+            root.path().join("unrelated.sqlite"),
+            "backup-generation",
+            "backup-workspace",
+        )?;
+        assert_ne!(foreign.database_id(), backup.database_id());
+        let foreign_log = Arc::new(SqliteChangeLog::new(foreign, scope)?);
+        assert!(
+            SkillMutationAuthority::open_with_operations(
+                restored.curator().clone(),
+                foreign_log,
+                backup_operations
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -23,7 +23,7 @@ POLARS = [
     {"name": "polars-parquet", "version": "0.55.2", "checksum": "d33a17979d2afa0309437478662cf996361a6e1768bf467db82bd4f4a9443064", "manifest": "vendor/polars-parquet-0.55.2/Cargo.toml"},
 ]
 MEDIA = [spec for spec in SPECS if spec["name"] not in {p["name"] for p in POLARS}]
-FIVE_SPECS = MEDIA + POLARS
+LEGACY_SPECS = MEDIA + POLARS
 
 def lock_text(source=None, specs=None):
     source_line = f"source = {json.dumps(source)}\n" if source else ""
@@ -45,7 +45,7 @@ def change_parent(text, mutation):
     return "".join(result)
 
 class RegistryOriginGuards(unittest.TestCase):
-    def test_all_five_declarations_are_required_even_for_media_consumers(self):
+    def test_current_declarations_are_required_even_for_media_consumers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for spec in SPECS:
@@ -56,28 +56,36 @@ class RegistryOriginGuards(unittest.TestCase):
             original = (ROOT / "vendor/registry-origins.toml").read_text()
             path.write_text(original)
             self.assertEqual(MODULE["load_origins"](root), SPECS)
-            for broken in [original.rsplit("[[package]]", 1)[0], original.replace('name = "polars-parquet"', 'name = "undeclared-parent"')]:
+            for broken in [original.rsplit("[[package]]", 1)[0], original.replace('name = "docx-rs"', 'name = "undeclared-parent"')]:
                 path.write_text(broken)
                 with self.assertRaises(ValueError):
                     MODULE["load_origins"](root)
 
+    def test_published_parents_are_never_rewritten(self):
+        current = lock_text(GIT)
+        for name, version in [("polars-arrow", "0.55.2"), ("polars-parquet", "0.55.2"),
+                              ("calamine", "0.40.0"), ("rust_xlsxwriter", "0.104.0")]:
+            current += f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{REGISTRY}"\nchecksum = "' + '3' * 64 + '"\n'
+        self.assertEqual([s["name"] for s in SPECS], ["docx-rs"])
+        self.assertEqual(blocks(MODULE["registry_origin_view"](current, SPECS))[-4:], blocks(current)[-4:])
+
     def test_duplicate_unselected_polars_declaration_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate origin"):
-            MODULE["registry_origin_view"](lock_text(None, MEDIA), FIVE_SPECS + [POLARS[0]])
+            MODULE["registry_origin_view"](lock_text(None, MEDIA), LEGACY_SPECS + [POLARS[0]])
 
     def test_selected_polars_duplicate_version_and_source_errors_are_rejected(self):
         for spec in POLARS:
-            original = lock_text(GIT, FIVE_SPECS)
+            original = lock_text(GIT, LEGACY_SPECS)
             parent = next(block for block in blocks(original) if any(p.get("name") == spec["name"] for p in tomllib.loads(block).get("package", [])))
             for bad in [original + parent, original.replace(parent, parent.replace('version = "0.55.2"', 'version = "0.54.0"')), original.replace(parent, parent.replace(GIT, GIT + "other"))]:
                 with self.subTest(package=spec["name"]), self.assertRaises(ValueError):
-                    MODULE["registry_origin_view"](bad, FIVE_SPECS)
+                    MODULE["registry_origin_view"](bad, LEGACY_SPECS)
 
-    def test_media_only_consumer_accepts_five_declarations_without_creating_polars(self):
+    def test_media_only_consumer_accepts_legacy_declarations_without_creating_polars(self):
         for source in [None, GIT]:
             with self.subTest(source=source):
                 original = lock_text(source, MEDIA)
-                view = MODULE["registry_origin_view"](original, FIVE_SPECS)
+                view = MODULE["registry_origin_view"](original, LEGACY_SPECS)
                 projected = tomllib.loads(view)["package"]
                 self.assertFalse(any(p["name"].startswith("polars-") for p in projected))
                 for spec in MEDIA:
@@ -88,7 +96,7 @@ class RegistryOriginGuards(unittest.TestCase):
 
     def test_arrow_only_consumer_uses_the_same_origin_selection(self):
         original = lock_text(GIT, MEDIA + [POLARS[0]])
-        view = MODULE["registry_origin_view"](original, FIVE_SPECS)
+        view = MODULE["registry_origin_view"](original, LEGACY_SPECS)
         packages = tomllib.loads(view)["package"]
         arrow = next(p for p in packages if p["name"] == "polars-arrow")
         self.assertEqual(arrow["source"], REGISTRY)
@@ -96,23 +104,23 @@ class RegistryOriginGuards(unittest.TestCase):
 
     def test_referenced_missing_polars_cannot_be_treated_as_unselected(self):
         for missing in POLARS:
-            original = lock_text(GIT, [spec for spec in FIVE_SPECS if spec != missing])
+            original = lock_text(GIT, [spec for spec in LEGACY_SPECS if spec != missing])
             original = original.replace('name = "echo_tools"\nversion = "0.2.0"', 'name = "echo_tools"\nversion = "0.2.0"\ndependencies = [' + json.dumps(missing["name"]) + ']')
             with self.subTest(missing=missing["name"]), self.assertRaisesRegex(ValueError, "missing, duplicate"):
-                MODULE["registry_origin_view"](original, FIVE_SPECS)
+                MODULE["registry_origin_view"](original, LEGACY_SPECS)
 
     def test_origin_dependency_reference_must_match_declared_version(self):
-        original = lock_text(GIT, FIVE_SPECS)
+        original = lock_text(GIT, LEGACY_SPECS)
         original = original.replace('name = "echo_tools"\nversion = "0.2.0"', 'name = "echo_tools"\nversion = "0.2.0"\ndependencies = ["polars-arrow 0.54.0"]')
         with self.assertRaisesRegex(ValueError, "dependency.*version"):
-            MODULE["registry_origin_view"](original, FIVE_SPECS)
+            MODULE["registry_origin_view"](original, LEGACY_SPECS)
 
     def test_origin_dependency_reference_cannot_point_to_another_source(self):
-        original = lock_text(GIT, FIVE_SPECS)
+        original = lock_text(GIT, LEGACY_SPECS)
         reference = "polars-arrow 0.55.2 (git+https://unrelated.invalid/other#" + "2" * 40 + ")"
         original = original.replace('name = "echo_tools"\nversion = "0.2.0"', 'name = "echo_tools"\nversion = "0.2.0"\ndependencies = [' + json.dumps(reference) + ']')
         with self.assertRaisesRegex(ValueError, "dependency.*source"):
-            MODULE["registry_origin_view"](original, FIVE_SPECS)
+            MODULE["registry_origin_view"](original, LEGACY_SPECS)
 
     def test_path_and_git_preserve_every_other_package_field_and_edge(self):
         for source in [None, GIT]:

@@ -7,7 +7,7 @@ use super::*;
 use crate::agent::{Agent, AgentInvocationContext, CancellationToken, ReactAgentBuilder};
 use crate::error::{ReactError, Result};
 use crate::llm::types::{FunctionCall, Message, ToolCall};
-use crate::memory::PersistenceCallContext;
+use crate::memory::{ConversationStore, PersistenceCallContext};
 use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -65,10 +65,10 @@ async fn completed_tool_ids_can_be_reused_in_current_history_and_original_model_
             ));
         }
         let mut checkpoint = AgentCheckpoint::new("current-reused-id-runtime");
-        checkpoint.messages_json = AgentCheckpoint::serialize_payload(history.clone(), None)?;
-        let original_payload = checkpoint.messages_json.clone();
+        checkpoint.payload = AgentCheckpoint::prepare_payload(history.clone(), None)?;
+        let original_payload = checkpoint.payload.clone();
         let restored = checkpoint.restore_runtime_payload()?;
-        assert_eq!(checkpoint.messages_json, original_payload);
+        assert_eq!(checkpoint.payload, original_payload);
         assert_eq!(
             serde_json::to_value(&restored.messages)?,
             serde_json::to_value(&history)?
@@ -194,7 +194,7 @@ fn current_checkpoint(messages: Vec<Message>) -> Result<AgentCheckpoint> {
         context_only: Some(Vec::new()),
     };
     let mut checkpoint = AgentCheckpoint::new(RUNTIME);
-    checkpoint.messages_json = AgentCheckpoint::serialize_payload(messages, Some(cursor))?;
+    checkpoint.payload = AgentCheckpoint::prepare_payload(messages, Some(cursor))?;
     checkpoint.restore_runtime_payload()?;
     Ok(checkpoint)
 }
@@ -242,18 +242,17 @@ fn current_unpaired_tool_cannot_bypass_strict_restore_or_become_final() -> Resul
         },
     };
     let mut checkpoint = AgentCheckpoint::new(RUNTIME);
-    checkpoint.messages_json = AgentCheckpoint::serialize_payload(
-        vec![
-            Message::user("当前请求".to_string()),
-            Message::assistant_with_tools(vec![call]),
-        ],
-        None,
-    )?;
-    let original = checkpoint.messages_json.clone();
+    let unpaired = vec![
+        Message::user("当前请求".to_string()),
+        Message::assistant_with_tools(vec![call]),
+    ];
+    assert!(AgentCheckpoint::prepare_payload(unpaired.clone(), None).is_err());
+    checkpoint.payload.messages = unpaired;
+    let original = checkpoint.payload.clone();
     assert!(checkpoint.restore_managed_runtime_payload().is_err());
     assert!(checkpoint.restore_runtime_payload().is_err());
     assert_eq!(
-        checkpoint.messages_json, original,
+        checkpoint.payload, original,
         "严格恢复不补结果、不改历史、更不执行副作用"
     );
     Ok(())
@@ -307,11 +306,9 @@ async fn current_managed_cursor_corruption_is_rejected_without_owner_rewrite() -
     let checkpoint = owner
         .get_mut("checkpoint")
         .ok_or_else(|| fixture_error("checkpoint missing"))?;
-    let encoded = checkpoint
-        .get("messages_json")
-        .and_then(serde_json::Value::as_str)
+    let payload = checkpoint
+        .get_mut("payload")
         .ok_or_else(|| fixture_error("payload missing"))?;
-    let mut payload: serde_json::Value = serde_json::from_str(encoded)?;
     let digest = payload
         .get_mut("transcript_projection")
         .and_then(|cursor| cursor.get_mut("projected"))
@@ -320,10 +317,6 @@ async fn current_managed_cursor_corruption_is_rejected_without_owner_rewrite() -
         .and_then(|fact| fact.get_mut("digest"))
         .ok_or_else(|| fixture_error("digest missing"))?;
     *digest = serde_json::json!("0".repeat(64));
-    let encoded = checkpoint
-        .get_mut("messages_json")
-        .ok_or_else(|| fixture_error("payload missing"))?;
-    *encoded = serde_json::json!(payload.to_string());
     let corrupted = serde_json::to_vec(&owner)?;
     std::fs::write(&path, &corrupted)?;
     assert!(store.load_runtime_state(SCOPE, RUNTIME).await.is_err());
@@ -344,7 +337,7 @@ async fn current_cas_replay_and_stale_hydration_preserve_revision_and_epoch() ->
             .llm_client(Arc::new(crate::testing::MockLlmClient::new()))
             .build()?;
         agent
-            .resume_from_state_store_scope(SCOPE, RUNTIME, None)
+            .resume_from_state_store_scope(SCOPE, RUNTIME, None, true)
             .await?;
         let snapshot = crate::agent::snapshot::AgentRunSnapshot::from_agent_with_invocation(
             &agent,
@@ -416,11 +409,28 @@ struct CurrentStateGateStore {
     release: std::sync::Arc<tokio::sync::Notify>,
     completed: std::sync::Arc<tokio::sync::Notify>,
     normal_gate: Option<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// transcript ACK 的可重复闸：按剩余次数逐个拦截首调与重放，避免单次
+    /// AtomicBool 只能拦住第一次而让重放静默穿透。
+    ack_gate: Option<std::sync::Arc<AtomicUsize>>,
+    /// true 表示先真实写入再压住返回（迟到提交），false 表示写入前拦截（持续不可观测）。
+    ack_gate_delays_return: bool,
+    ack_calls: std::sync::Arc<AtomicUsize>,
 }
 impl CurrentStateGateStore {
     fn gate(&self, phase: &str) -> bool {
         self.normal_gate.as_ref().is_some_and(|(selected, armed)| {
             *selected == phase && armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+    fn take_ack_gate(&self) -> bool {
+        self.ack_gate.as_ref().is_some_and(|remaining| {
+            remaining
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |value| value.checked_sub(1),
+                )
+                .is_ok()
         })
     }
     fn await_gate<T: Send + 'static>(
@@ -438,6 +448,28 @@ impl CurrentStateGateStore {
                 result
             });
             entered.notify_one();
+            task.await
+                .map_err(|error| fixture_error(error.to_string()))?
+        })
+    }
+    /// 用于 ACK 迟到提交：先执行真实 Store 写入，再压住返回值直到释放。
+    /// 调用方仅观察到 effect 预算到期，而后端其实已经提交，正是重放需要
+    /// 恢复的“已提交但未确认”状态。
+    fn await_gate_after<T: Send + 'static>(
+        &self,
+        operation: impl std::future::Future<Output = crate::error::Result<T>> + Send + 'static,
+    ) -> BoxFuture<'static, crate::error::Result<T>> {
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        let completed = self.completed.clone();
+        Box::pin(async move {
+            let task = tokio::spawn(async move {
+                entered.notify_one();
+                let result = operation.await;
+                release.notified().await;
+                completed.notify_one();
+                result
+            });
             task.await
                 .map_err(|error| fixture_error(error.to_string()))?
         })
@@ -527,6 +559,7 @@ impl RuntimeStateStore for CurrentStateGateStore {
         &'a self,
         request: crate::state::RuntimeTranscriptAckRequest,
     ) -> BoxFuture<'a, crate::error::Result<crate::state::RuntimeCheckpointCasReceipt>> {
+        self.ack_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.acknowledge_transcript_projection(request)
     }
     fn acknowledge_transcript_projection_with_context<'a>(
@@ -534,8 +567,23 @@ impl RuntimeStateStore for CurrentStateGateStore {
         context: PersistenceCallContext,
         request: crate::state::RuntimeTranscriptAckRequest,
     ) -> BoxFuture<'a, crate::error::Result<crate::state::RuntimeCheckpointCasReceipt>> {
-        self.inner
-            .acknowledge_transcript_projection_with_context(context, request)
+        self.ack_calls.fetch_add(1, Ordering::SeqCst);
+        if self.take_ack_gate() {
+            let inner = self.inner.clone();
+            let operation = async move {
+                inner
+                    .acknowledge_transcript_projection_with_context(context, request)
+                    .await
+            };
+            if self.ack_gate_delays_return {
+                self.await_gate_after(operation)
+            } else {
+                self.await_gate(operation)
+            }
+        } else {
+            self.inner
+                .acknowledge_transcript_projection_with_context(context, request)
+        }
     }
     fn get_checkpoint<'a>(
         &'a self,
@@ -607,6 +655,9 @@ async fn runtime_only_deadline_waits_for_actual_scope_load_runtime_load_and_cas_
             release: release.clone(),
             completed: Arc::new(tokio::sync::Notify::new()),
             normal_gate: Some((phase, armed.clone())),
+            ack_gate: None,
+            ack_gate_delays_return: false,
+            ack_calls: Arc::new(AtomicUsize::new(0)),
         });
         let agent = ReactAgentBuilder::new()
             .conversation_id(SCOPE)
@@ -616,7 +667,7 @@ async fn runtime_only_deadline_waits_for_actual_scope_load_runtime_load_and_cas_
             .build()?;
         assert!(
             agent
-                .resume_from_state_store_scope(SCOPE, RUNTIME, None)
+                .resume_from_state_store_scope(SCOPE, RUNTIME, None, true)
                 .await?
                 .is_some()
         );
@@ -680,10 +731,302 @@ async fn runtime_only_deadline_waits_for_actual_scope_load_runtime_load_and_cas_
     Ok(())
 }
 
+/// 构造带 durable pending transcript 标记的 runtime owner；base revision 固定为 1，
+/// 与首次 Absent CAS 之后的权威 revision 对齐，好让重放精确命中同一 operation。
+fn transcript_pending_checkpoint(epoch: u64) -> Result<AgentCheckpoint> {
+    let fact = Message::user("待确认的投影事实".to_string());
+    let batch = crate::memory::TranscriptProjectionBatch::prepare(
+        SCOPE,
+        epoch,
+        RUNTIME,
+        0,
+        vec![crate::memory::project_message(SCOPE, &fact)?],
+    )?;
+    let item = batch
+        .items
+        .first()
+        .ok_or_else(|| fixture_error("prepared transcript batch is empty"))?;
+    let cursor_before = TranscriptProjectionCheckpoint {
+        generation_id: RUNTIME.to_string(),
+        next_ordinal: 0,
+        projected: Vec::new(),
+        context_only: None,
+    };
+    let cursor_after = TranscriptProjectionCheckpoint {
+        generation_id: RUNTIME.to_string(),
+        next_ordinal: 1,
+        projected: vec![TranscriptProjectionMessage {
+            ordinal: item.ordinal,
+            digest: crate::memory::transcript_projection_message_digest(&item.message)?,
+        }],
+        context_only: None,
+    };
+    let pending = PendingTranscriptProjection {
+        batch,
+        cursor_before: cursor_before.clone(),
+        cursor_after,
+        base_runtime_revision: 1,
+        prepared_at: Utc::now(),
+        attempt: 1,
+        last_attempt_class: None,
+        last_error: None,
+    };
+    let mut checkpoint = AgentCheckpoint::new(RUNTIME);
+    checkpoint.payload =
+        AgentCheckpoint::prepare_managed_payload(vec![fact], Some(cursor_before), Some(pending))?;
+    Ok(checkpoint)
+}
+
+/// 准备一对当前 File Store：会话侧已取得 projection epoch，运行侧已持久化 pending。
+async fn transcript_pending_stores(
+    root: &Path,
+) -> Result<(
+    Arc<crate::memory::FileConversationStore>,
+    FileRuntimeStateStore,
+)> {
+    let conversations = Arc::new(crate::memory::FileConversationStore::new(root)?);
+    let inner = FileRuntimeStateStore::new(root)?;
+    let acquired = conversations
+        .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+            conversation: crate::memory::NewConversation {
+                conversation_id: SCOPE.to_string(),
+                user_id: "default".to_string(),
+                agent_type: None,
+                title: None,
+            },
+            expected_tombstone_epoch: None,
+        })
+        .await?;
+    let epoch = acquired.authority.epoch;
+    let prepared = inner
+        .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+            managed_import: None,
+            scope_id: SCOPE.to_string(),
+            runtime_state_id: RUNTIME.to_string(),
+            conversation_epoch: Some(epoch),
+            expected_scope_revision: 0,
+            expected_state_version: RuntimeStateExpectedVersion::Absent,
+            checkpoint: transcript_pending_checkpoint(epoch)?,
+        })
+        .await?;
+    assert_eq!(prepared.status, RuntimeCheckpointCasStatus::Applied);
+    Ok((conversations, inner))
+}
+
+/// 总预算 2.6s、失败分类预留 2s，因此 effect 窗口只有 600ms；测试以此跨越首调
+/// 超时，重放窗口约为剩余的 1s。
+const TRANSCRIPT_ACK_BUDGET: Duration = Duration::from_millis(2_600);
+const TRANSCRIPT_ACK_EFFECT_WINDOW_MARGIN: Duration = Duration::from_millis(900);
+
+#[tokio::test]
+async fn transcript_ack_replays_same_request_after_effect_deadline_and_settles() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (conversations, inner) = transcript_pending_stores(root.path()).await?;
+    // 闸只作用于 ACK：首调真实提交后压住返回，调用方仅观察到 effect 预算到期。
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let ack_calls = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(CurrentStateGateStore {
+        inner: inner.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        completed: completed.clone(),
+        normal_gate: None,
+        ack_gate: Some(Arc::new(AtomicUsize::new(1))),
+        ack_gate_delays_return: true,
+        ack_calls: ack_calls.clone(),
+    });
+    let baseline = conversations
+        .get_projection_authority(SCOPE)
+        .await?
+        .ok_or_else(|| fixture_error("baseline conversation authority missing"))?
+        .revision;
+    let state = inner
+        .load_runtime_state(SCOPE, RUNTIME)
+        .await?
+        .ok_or_else(|| fixture_error("pending runtime owner missing"))?;
+    let context = PersistenceCallContext::with_timeout(TRANSCRIPT_ACK_BUDGET)?;
+    let conversations_for_settle = conversations.clone();
+    let store_for_settle = store.clone();
+    let mut settling = tokio::spawn(async move {
+        settle_loaded_pending_transcript_projection(
+            conversations_for_settle.as_ref(),
+            store_for_settle.as_ref(),
+            SCOPE,
+            RUNTIME,
+            state,
+            TranscriptProjectionDispatch::RetryDurablePending,
+            context,
+        )
+        .await
+    });
+    at_barrier(&entered).await?;
+    tokio::time::sleep(TRANSCRIPT_ACK_EFFECT_WINDOW_MARGIN).await;
+    let joined = tokio::time::timeout(Duration::from_secs(5), &mut settling)
+        .await
+        .map_err(|error| fixture_error(format!("重放未在预算内结束: {error}")))?
+        .map_err(|error| fixture_error(error.to_string()))?;
+    let outcome = joined?;
+    let settlement = &outcome.settlement;
+    assert_eq!(
+        settlement.status,
+        crate::memory::TranscriptProjectionSettlementStatus::Settled,
+        "后端已提交时重放必须把迟到 ACK 收敛为 Settled"
+    );
+    assert_eq!(
+        ack_calls.load(Ordering::SeqCst),
+        2,
+        "effect 到期后必须且只能重放一次"
+    );
+    // 释放被压住的迟到返回；它早已提交，因此这里只结束任务，不再产生新写入。
+    release.notify_one();
+    at_barrier(&completed).await?;
+    let durable = inner
+        .load_runtime_state(SCOPE, RUNTIME)
+        .await?
+        .ok_or_else(|| fixture_error("settled runtime owner missing"))?;
+    assert_eq!(
+        durable.version,
+        RuntimeStateVersion::Managed { revision: 3 },
+        "revision 1 起步，加一次 retry 准备与一次 ACK；重放不得再推进"
+    );
+    assert_eq!(durable.scope.revision, 3);
+    assert_eq!(
+        outcome.committed_version,
+        Some(RuntimeStateVersion::Managed { revision: 3 }),
+        "成功处理必须回传已提交 revision"
+    );
+    assert!(
+        outcome.settled_cursor.is_some(),
+        "成功处理必须回传已结算 cursor"
+    );
+    let payload = durable
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| fixture_error("settled runtime checkpoint missing"))?
+        .restore_managed_runtime_payload()?
+        .clone();
+    assert!(
+        payload.pending_transcript_projection.is_none(),
+        "成功 ACK 必须清除 pending marker"
+    );
+    let authority = conversations
+        .get_projection_authority(SCOPE)
+        .await?
+        .ok_or_else(|| fixture_error("settled conversation authority missing"))?;
+    assert_eq!(
+        authority.revision,
+        baseline + 1,
+        "重放不重新 apply，会话投影相对基线只推进一次"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn transcript_ack_replay_timeout_stays_deferred_and_records_durable_failure() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (conversations, inner) = transcript_pending_stores(root.path()).await?;
+    // 闸在真实写入之前拦住，且可重复两次：首调与重放都超时，后端始终不可观测。
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let ack_calls = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(CurrentStateGateStore {
+        inner: inner.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        completed: completed.clone(),
+        normal_gate: None,
+        ack_gate: Some(Arc::new(AtomicUsize::new(2))),
+        ack_gate_delays_return: false,
+        ack_calls: ack_calls.clone(),
+    });
+    let baseline = conversations
+        .get_projection_authority(SCOPE)
+        .await?
+        .ok_or_else(|| fixture_error("baseline conversation authority missing"))?
+        .revision;
+    let state = inner
+        .load_runtime_state(SCOPE, RUNTIME)
+        .await?
+        .ok_or_else(|| fixture_error("pending runtime owner missing"))?;
+    let context = PersistenceCallContext::with_timeout(TRANSCRIPT_ACK_BUDGET)?;
+    let conversations_for_settle = conversations.clone();
+    let store_for_settle = store.clone();
+    let mut settling = tokio::spawn(async move {
+        settle_loaded_pending_transcript_projection(
+            conversations_for_settle.as_ref(),
+            store_for_settle.as_ref(),
+            SCOPE,
+            RUNTIME,
+            state,
+            TranscriptProjectionDispatch::RetryDurablePending,
+            context,
+        )
+        .await
+    });
+    at_barrier(&entered).await?;
+    // 第二次进入闸即 effect 到期后的重放；两次都卡在真实写入之前。
+    at_barrier(&entered).await?;
+    let joined = tokio::time::timeout(Duration::from_secs(5), &mut settling)
+        .await
+        .map_err(|error| fixture_error(format!("失败分类未在预算内结束: {error}")))?
+        .map_err(|error| fixture_error(error.to_string()))?;
+    let outcome = joined?;
+    assert_eq!(
+        outcome.settlement.status,
+        crate::memory::TranscriptProjectionSettlementStatus::Deferred
+    );
+    assert!(outcome.committed_version.is_none());
+    assert_eq!(
+        outcome.settlement.error_class,
+        Some(crate::memory::TranscriptProjectionErrorClass::DeadlineExceeded),
+        "detail: {:?}",
+        outcome.settlement.detail
+    );
+    assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
+    let durable = inner
+        .load_runtime_state(SCOPE, RUNTIME)
+        .await?
+        .ok_or_else(|| fixture_error("deferred runtime owner missing"))?;
+    assert_eq!(
+        durable.version,
+        RuntimeStateVersion::Managed { revision: 3 },
+        "revision 1 起步，加一次 retry 准备与一次失败分类；超时 ACK 不得提交"
+    );
+    let payload = durable
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| fixture_error("deferred runtime checkpoint missing"))?
+        .restore_managed_runtime_payload()?
+        .clone();
+    let pending = payload
+        .pending_transcript_projection
+        .ok_or_else(|| fixture_error("deferred pending marker was cleared"))?;
+    assert_eq!(pending.attempt, 2);
+    assert_eq!(
+        pending.last_attempt_class,
+        Some(TranscriptProjectionAttemptClass::DeadlineExceeded),
+        "失败分类必须落盘，重放超时不能被当成成功"
+    );
+    let authority = conversations
+        .get_projection_authority(SCOPE)
+        .await?
+        .ok_or_else(|| fixture_error("deferred conversation authority missing"))?;
+    assert_eq!(
+        authority.revision,
+        baseline + 1,
+        "ACK 未提交，会话投影相对基线只被首轮 apply 推进一次"
+    );
+    Ok(())
+}
+
 struct UnknownCurrentStore {
     inner: FileRuntimeStateStore,
     loads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     normal_unknown: bool,
+    scope_loads: Arc<AtomicUsize>,
 }
 impl RuntimeStateStore for UnknownCurrentStore {
     fn runtime_state_capability(&self) -> crate::state::RuntimeStateCapability {
@@ -722,6 +1065,7 @@ impl RuntimeStateStore for UnknownCurrentStore {
         context: PersistenceCallContext,
         scope: &'a str,
     ) -> BoxFuture<'a, Result<Option<RuntimeScopeAuthority>>> {
+        self.scope_loads.fetch_add(1, Ordering::SeqCst);
         self.inner.load_scope_authority_with_context(context, scope)
     }
     fn get_checkpoint<'a>(
@@ -789,6 +1133,7 @@ async fn current_normal_load_unknown_keeps_exact_owner_and_resources_without_fal
             inner,
             loads: loads.clone(),
             normal_unknown: true,
+            scope_loads: Arc::new(AtomicUsize::new(0)),
         }))
         .llm_client(model.clone())
         .build()?;
@@ -896,6 +1241,9 @@ async fn dropped_admitted_current_load_keeps_original_owner_until_physical_obser
         release: release.clone(),
         completed: completed.clone(),
         normal_gate: Some(("runtime_load", armed)),
+        ack_gate: None,
+        ack_gate_delays_return: false,
+        ack_calls: Arc::new(AtomicUsize::new(0)),
     };
     let agent = Arc::new(
         ReactAgentBuilder::new()
@@ -1004,6 +1352,7 @@ async fn original_critic_failure_keeps_owner_through_metadata_save_and_late_canc
     ] {
         let root = tempfile::tempdir()?;
         let metadata = ProviderResponseMetadata {
+            replay: Default::default(),
             protocol: crate::llm::LlmApiProtocol::ChatCompletions,
             provider: "r04-critic-fixture".into(),
             request_id: Some("r04-critic-response".into()),
@@ -1041,6 +1390,9 @@ async fn original_critic_failure_keeps_owner_through_metadata_save_and_late_canc
             release: save_release.clone(),
             completed: save_completed.clone(),
             normal_gate: Some(("normal_cas", armed.clone())),
+            ack_gate: None,
+            ack_gate_delays_return: false,
+            ack_calls: Arc::new(AtomicUsize::new(0)),
         });
         let conversations = Arc::new(crate::memory::FileConversationStore::new(root.path())?);
         let run_store = Arc::new(crate::trace::InMemoryRunStore::new());
@@ -1284,5 +1636,99 @@ async fn original_critic_failure_keeps_owner_through_metadata_save_and_late_canc
             Some(&metadata)
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_resume_reuses_one_validated_runtime_load() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let conversations = Arc::new(crate::memory::FileConversationStore::new(root.path())?);
+    let epoch = conversations
+        .ensure_projection_epoch(crate::memory::EnsureConversationProjectionRequest {
+            conversation: crate::memory::NewConversation {
+                conversation_id: id.clone(),
+                user_id: "test".into(),
+                agent_type: None,
+                title: None,
+            },
+            expected_tombstone_epoch: None,
+        })
+        .await?
+        .authority
+        .epoch;
+    let inner = FileRuntimeStateStore::new(root.path())?;
+    let mut checkpoint = AgentCheckpoint::new(&id);
+    checkpoint.payload = AgentCheckpoint::prepare_payload(
+        vec![
+            Message::user("原现场 🧭".into()),
+            Message::assistant("原回答".into()),
+        ],
+        None,
+    )?;
+    let saved = inner
+        .compare_and_save_checkpoint(RuntimeCheckpointCasRequest {
+            managed_import: None,
+            scope_id: id.clone(),
+            runtime_state_id: id.clone(),
+            conversation_epoch: Some(epoch),
+            expected_scope_revision: 0,
+            expected_state_version: RuntimeStateExpectedVersion::Absent,
+            checkpoint,
+        })
+        .await?;
+    assert_eq!(saved.status, RuntimeCheckpointCasStatus::Applied);
+    // 预热真实 File owner 验证；观察窗口只包括公开 resume。
+    inner.load_runtime_state(&id, &id).await?;
+    let loads = Arc::new(AtomicUsize::new(0));
+    let scope_loads = Arc::new(AtomicUsize::new(0));
+    let agent = ReactAgentBuilder::new()
+        .conversation_id(&id)
+        .conversation_store(conversations)
+        .state_store(Arc::new(UnknownCurrentStore {
+            inner,
+            loads: loads.clone(),
+            scope_loads: scope_loads.clone(),
+            normal_unknown: false,
+        }))
+        .llm_client(Arc::new(crate::testing::MockLlmClient::new()))
+        .auto_project_rules(false)
+        .build()?;
+    let before =
+        managed_payload_restore_counts_for_test(|counts| counts.get(&id).copied().unwrap_or(0));
+    let restored = agent.resume_from_state_store().await?;
+    let parses =
+        managed_payload_restore_counts_for_test(|counts| counts.get(&id).copied().unwrap_or(0))
+            - before;
+    assert!(restored.is_some());
+    assert_eq!(
+        agent
+            .get_messages()
+            .await
+            .into_iter()
+            .filter(|message| message.role != crate::llm::types::Role::System)
+            .count(),
+        2
+    );
+    eprintln!(
+        "RECOVERY_COUNTS loads={} scope_loads={} parses={}",
+        loads.load(Ordering::SeqCst),
+        scope_loads.load(Ordering::SeqCst),
+        parses
+    );
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "一次公开恢复不应重复加载 owner"
+    );
+    assert_eq!(
+        scope_loads.load(Ordering::SeqCst),
+        0,
+        "已加载 snapshot 携带原 scope authority"
+    );
+    assert!(
+        parses <= 2,
+        "File owner 验证与恢复各解析一次，实际 {parses}"
+    );
     Ok(())
 }

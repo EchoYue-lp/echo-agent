@@ -42,6 +42,21 @@ impl ProtocolState {
         }
     }
 
+    /// 绑定已获授权的本地协议身份；退出后的清理不需要保留凭据或网络操作。
+    pub(crate) fn for_generation(
+        store: Arc<dyn Store>,
+        account_id: &str,
+        generation: &str,
+    ) -> Result<Self> {
+        super::auth::validate_identifier(account_id)?;
+        super::auth::validate_identifier(generation)?;
+        Ok(Self {
+            store,
+            account: account_id.to_string(),
+            generation: generation.to_string(),
+        })
+    }
+
     fn namespace(&self) -> [String; 3] {
         [
             "weixin-protocol-v1".into(),

@@ -8,7 +8,7 @@
 //! subagents).
 
 use echo_core::tools::cell::CommandCellRegistry;
-use echo_core::tools::{Tool, ToolParameters, ToolResult, ToolRiskLevel};
+use echo_core::tools::{Tool, ToolContext, ToolParameters, ToolResult, ToolRiskLevel};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -65,12 +65,13 @@ impl Tool for WaitCellTool {
         })
     }
 
-    fn execute(
-        &self,
+    fn execute_with_context<'a>(
+        &'a self,
         parameters: ToolParameters,
-    ) -> BoxFuture<'_, crate::error::Result<ToolResult>> {
+        context: &'a ToolContext,
+    ) -> BoxFuture<'a, crate::error::Result<ToolResult>> {
         let registry = self.registry.clone();
-        Box::pin(async move {
+        let operation: BoxFuture<'a, _> = Box::pin(async move {
             let cell_id = parameters
                 .get("cell_id")
                 .and_then(|v| v.as_str())
@@ -92,7 +93,11 @@ impl Tool for WaitCellTool {
                 Ok(delta) => Ok(ToolResult::success_json(json!(delta))),
                 Err(error) => Ok(ToolResult::error(error.to_string())),
             }
-        })
+        });
+        match context.tool_execution_scope.as_ref() {
+            Some(scope) => scope.scope(context, operation),
+            None => operation,
+        }
     }
 
     /// Hour-scale long-polls are the whole point of this tool: opt out of the
@@ -137,12 +142,13 @@ impl Tool for StopCellTool {
         })
     }
 
-    fn execute(
-        &self,
+    fn execute_with_context<'a>(
+        &'a self,
         parameters: ToolParameters,
-    ) -> BoxFuture<'_, crate::error::Result<ToolResult>> {
+        context: &'a ToolContext,
+    ) -> BoxFuture<'a, crate::error::Result<ToolResult>> {
         let registry = self.registry.clone();
-        Box::pin(async move {
+        let operation: BoxFuture<'a, _> = Box::pin(async move {
             let cell_id = parameters
                 .get("cell_id")
                 .and_then(|v| v.as_str())
@@ -159,7 +165,11 @@ impl Tool for StopCellTool {
                     "cell '{cell_id}' not found (it may have been pruned from terminal history)"
                 )))
             }
-        })
+        });
+        match context.tool_execution_scope.as_ref() {
+            Some(scope) => scope.scope(context, operation),
+            None => operation,
+        }
     }
 }
 
@@ -187,6 +197,10 @@ impl Tool for ListCellsTool {
         ToolRiskLevel::ReadOnly
     }
 
+    fn cache_read_result(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -194,12 +208,13 @@ impl Tool for ListCellsTool {
         })
     }
 
-    fn execute(
-        &self,
+    fn execute_with_context<'a>(
+        &'a self,
         _parameters: ToolParameters,
-    ) -> BoxFuture<'_, crate::error::Result<ToolResult>> {
+        context: &'a ToolContext,
+    ) -> BoxFuture<'a, crate::error::Result<ToolResult>> {
         let registry = self.registry.clone();
-        Box::pin(async move {
+        let operation: BoxFuture<'a, _> = Box::pin(async move {
             let cells = registry.list().await;
             if cells.is_empty() {
                 return Ok(ToolResult::success("No background command cells."));
@@ -231,7 +246,11 @@ impl Tool for ListCellsTool {
                 ));
             }
             Ok(ToolResult::success(lines.join("\n")))
-        })
+        });
+        match context.tool_execution_scope.as_ref() {
+            Some(scope) => scope.scope(context, operation),
+            None => operation,
+        }
     }
 }
 

@@ -107,12 +107,24 @@
 
 pub mod file;
 pub mod segmented;
+/// SQLite event-journal and checkpoint stores (feature `sqlite`).
+///
+/// The module is the durable multi-fact backend: one explicit SQLite
+/// transaction covers batch rows, event payloads, the original digest receipt
+/// and the stream head. It also implements [`JointCheckpointJournal`] so a
+/// reducer checkpoint can join that same transaction inside a savepoint.
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 pub use file::{FileCheckpointStore, FileEventJournal};
 pub use segmented::{
     JournalPhysicalCleanupStatus, JournalPhysicalSegmentMetadata, JournalPruneCommitStatus,
     JournalPruneReceipt, JournalRetentionMetadata, JournalSegmentMetadata,
     SegmentedFileEventJournal,
+};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{
+    SqliteCheckpointStore, SqliteEventJournal, SqlitePruneReceipt, SqliteRetentionPin,
 };
 
 use echo_core::error::{ReactError, Result};
@@ -489,6 +501,19 @@ pub struct JournalBatchPrepareError {
 }
 
 impl JournalBatchPrepareError {
+    /// Report a pre-mutation preflight failure that retains the batch identity.
+    ///
+    /// Adapters use this when preparation fails before any journal authority is
+    /// touched (for example, a projection state that cannot be encoded for a
+    /// joint commit). The retained identity keeps receipts and retries bound to
+    /// the same value.
+    pub fn from_preflight(batch_id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            batch_id: batch_id.into(),
+            error: error.into(),
+        }
+    }
+
     /// Stable identity allocated to the batch whose preflight failed.
     pub fn batch_id(&self) -> &str {
         &self.batch_id
@@ -1561,6 +1586,12 @@ pub struct CheckpointFrame<S> {
 }
 
 /// Storage for Journal-bound [`CheckpointFrame`]s written by [`CheckpointedReducer`].
+///
+/// A plain [`save`](Self::save) is its own physical commit. It never forms a
+/// joint atomic commit with a journal append; only implementations of
+/// [`JointCheckpointJournal`] (through
+/// [`CheckpointedReducer::apply_batch_joint`]) make the facts and the derived
+/// checkpoint visible together.
 pub trait CheckpointStore<S>: Send + Sync {
     fn save(
         &self,
@@ -1570,6 +1601,109 @@ pub trait CheckpointStore<S>: Send + Sync {
     ) -> Result<()>;
 
     fn load(&self) -> Result<Option<CheckpointFrame<S>>>;
+}
+
+/// Projection snapshot a joint journal commit may persist with its facts.
+///
+/// The state is carried as JSON because every [`EventReducer`] is already
+/// `Serialize + DeserializeOwned` and checkpoint backends store the encoded
+/// form. Reducers never construct this: [`CheckpointedReducer::apply_batch_joint`]
+/// derives it from the folded state, and a [`JointCheckpointJournal`]
+/// implementation persists what it is given.
+#[derive(Debug, Clone)]
+pub struct ProjectionCheckpoint {
+    state: serde_json::Value,
+    through_sequence: u64,
+}
+
+impl ProjectionCheckpoint {
+    /// Pair an encoded reducer state with the exact journal sequence it covers.
+    pub fn new(state: serde_json::Value, through_sequence: u64) -> Self {
+        Self {
+            state,
+            through_sequence,
+        }
+    }
+
+    /// Encoded reducer state at [`Self::through_sequence`].
+    pub fn state(&self) -> &serde_json::Value {
+        &self.state
+    }
+
+    /// Last journal sequence folded into this state.
+    pub fn through_sequence(&self) -> u64 {
+        self.through_sequence
+    }
+}
+
+/// Receipt for one joint journal-and-checkpoint commit.
+#[derive(Debug)]
+pub struct JointAppendReceipt<E> {
+    receipt: JournalBatchAppendReceipt<E>,
+    checkpoint: CheckpointApplyStatus,
+}
+
+impl<E> JointAppendReceipt<E> {
+    /// Assemble the authoritative receipt and the derived checkpoint outcome.
+    pub fn from_parts(
+        receipt: JournalBatchAppendReceipt<E>,
+        checkpoint: CheckpointApplyStatus,
+    ) -> Self {
+        Self {
+            receipt,
+            checkpoint,
+        }
+    }
+
+    /// Authoritative journal receipt committed with this call.
+    pub fn receipt(&self) -> &JournalBatchAppendReceipt<E> {
+        &self.receipt
+    }
+
+    /// Outcome of the derived checkpoint stage.
+    pub fn checkpoint(&self) -> &CheckpointApplyStatus {
+        &self.checkpoint
+    }
+
+    /// Split into the journal receipt and the derived checkpoint outcome.
+    pub fn into_parts(self) -> (JournalBatchAppendReceipt<E>, CheckpointApplyStatus) {
+        (self.receipt, self.checkpoint)
+    }
+}
+
+/// Journal authority that can commit a batch and its derived checkpoint as one
+/// physical transaction.
+///
+/// # Contract
+///
+/// - The batch frame, assigned sequences, original digest receipt and stream
+///   head commit together. No observer ever sees a committed prefix.
+/// - `projection` is invoked exactly once, inside that transaction, after the
+///   batch rows are staged. It receives a receipt whose durability is not yet
+///   known ([`JournalDurabilityStatus::Unconfirmed`]); it must not rely on it.
+/// - Returning `Err` from `projection` aborts a new batch transaction. Its
+///   facts are not recorded, so invalid reducer input never becomes a normal
+///   fact, and the error is [`JournalBatchAppendError::NotCommitted`]. On an
+///   already committed identity, rejection only abandons this projection
+///   attempt: the original facts remain committed and the joint receipt
+///   reports [`CheckpointApplyStatus::Degraded`]. A reducer unable to fold
+///   those original facts reports its existing committed-invariant error.
+/// - Returning `Some` persists that projection in a savepoint: a projection
+///   write failure keeps the committed facts and reports
+///   [`CheckpointApplyStatus::Degraded`]. Only an outer commit failure leaves
+///   the batch uncommitted or unknown.
+/// - Idempotent resolution of an already committed identity still invokes
+///   `projection`, so a lagging checkpoint can catch up in the same
+///   transaction without writing a second frame.
+pub trait JointCheckpointJournal<E: JournalEvent>: Send + Sync {
+    /// Append `batch` and optionally persist the projection it derives.
+    fn append_batch_with_projection(
+        &self,
+        batch: PreparedJournalBatch<E>,
+        projection: &mut dyn FnMut(
+            &JournalBatchAppendReceipt<E>,
+        ) -> Result<Option<ProjectionCheckpoint>>,
+    ) -> std::result::Result<JointAppendReceipt<E>, JournalBatchAppendError<E>>;
 }
 
 #[derive(Debug)]
@@ -1654,6 +1788,15 @@ struct ReducerInner<R> {
     since_checkpoint: u64,
 }
 
+/// Outcome of validating and folding one committed receipt.
+struct FoldSummary {
+    batch_id: String,
+    first_sequence: u64,
+    last_sequence: u64,
+    record_count: u64,
+    checkpoint_due: bool,
+}
+
 /// Maximum records materialized by one recovery replay operation.
 const RECOVER_BATCH: usize = 512;
 
@@ -1735,6 +1878,46 @@ where
         expected: &PreparedJournalBatch<R::Event>,
         appended: JournalBatchAppendReceipt<R::Event>,
     ) -> std::result::Result<ApplyBatchReceipt, CheckpointedApplyError<R::Event>> {
+        let folded = self.validate_and_fold(inner, expected, &appended)?;
+        let checkpoint = if folded.checkpoint_due {
+            match self.checkpoints.save(
+                self.journal.journal_identity(),
+                &inner.state,
+                inner.last_applied,
+            ) {
+                Ok(()) => {
+                    inner.since_checkpoint = 0;
+                    CheckpointApplyStatus::Saved
+                }
+                Err(error) => CheckpointApplyStatus::Degraded {
+                    error: error.to_string(),
+                },
+            }
+        } else {
+            CheckpointApplyStatus::NotDue
+        };
+        Ok(ApplyBatchReceipt {
+            batch_id: folded.batch_id,
+            first_sequence: folded.first_sequence,
+            last_sequence: folded.last_sequence,
+            record_count: folded.record_count,
+            journal: appended.durability().clone(),
+            commit: appended.commit_status(),
+            checkpoint,
+        })
+    }
+
+    /// Validate a committed receipt and fold its not-yet-applied suffix.
+    ///
+    /// Storage-free: it only mutates the supplied projection. A joint commit
+    /// runs it against a working copy so a failed outer transaction cannot
+    /// advance the live projection past the authoritative journal.
+    fn validate_and_fold(
+        &self,
+        inner: &mut ReducerInner<R>,
+        expected: &PreparedJournalBatch<R::Event>,
+        appended: &JournalBatchAppendReceipt<R::Event>,
+    ) -> std::result::Result<FoldSummary, CheckpointedApplyError<R::Event>> {
         let batch_id = appended.batch_id().to_string();
         if appended.journal_identity() != self.journal.journal_identity() {
             return Err(CheckpointedApplyError::CommittedInvariant {
@@ -1746,7 +1929,7 @@ where
                 ),
             });
         }
-        let receipt_matches = expected.matches_receipt(&appended).map_err(|error| {
+        let receipt_matches = expected.matches_receipt(appended).map_err(|error| {
             CheckpointedApplyError::CommittedInvariant {
                 batch_id: batch_id.clone(),
                 error: error.to_string(),
@@ -1855,35 +2038,118 @@ where
             }
         };
         inner.since_checkpoint = inner.since_checkpoint.saturating_add(folded_count);
-        let checkpoint = if folded_count != 0
+        let checkpoint_due = folded_count != 0
             && self.checkpoint_every != 0
-            && inner.since_checkpoint >= self.checkpoint_every
-        {
-            match self.checkpoints.save(
-                self.journal.journal_identity(),
-                &inner.state,
-                inner.last_applied,
-            ) {
-                Ok(()) => {
-                    inner.since_checkpoint = 0;
-                    CheckpointApplyStatus::Saved
-                }
-                Err(error) => CheckpointApplyStatus::Degraded {
-                    error: error.to_string(),
-                },
-            }
-        } else {
-            CheckpointApplyStatus::NotDue
-        };
-        Ok(ApplyBatchReceipt {
+            && inner.since_checkpoint >= self.checkpoint_every;
+        Ok(FoldSummary {
             batch_id,
             first_sequence,
             last_sequence,
             record_count,
-            journal: appended.durability().clone(),
-            commit: appended.commit_status(),
-            checkpoint,
+            checkpoint_due,
         })
+    }
+
+    /// Apply a batch so its facts and a due checkpoint commit as one physical
+    /// transaction.
+    ///
+    /// Only journals implementing [`JointCheckpointJournal`] provide this
+    /// boundary (`SqliteEventJournal` does). The projection is folded into a
+    /// serialized working copy first, so an uncommitted outer transaction never
+    /// advances the live state; the working copy is adopted only after the
+    /// journal reports a committed range. That copy costs one state
+    /// encode/decode per joint batch, which is the price of never publishing a
+    /// projection ahead of its facts.
+    ///
+    /// A checkpoint write failure inside the transaction yields
+    /// [`CheckpointApplyStatus::Degraded`] while the facts stay committed. A
+    /// projection invariant violation aborts the callback, so the journal
+    /// reports its retry-safe outcome instead of recording the fact.
+    pub fn apply_batch_joint(
+        &self,
+        batch: PreparedJournalBatch<R::Event>,
+    ) -> std::result::Result<ApplyBatchReceipt, CheckpointedApplyError<R::Event>>
+    where
+        J: JointCheckpointJournal<R::Event>,
+    {
+        let expected = batch.clone();
+        // Same lock order as every other projection path: projection -> journal.
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let batch_id = expected.batch_id().to_string();
+        let preflight = |error: serde_json::Error| {
+            CheckpointedApplyError::Prepare(JournalBatchPrepareError::from_preflight(
+                batch_id.clone(),
+                format!("projection state cannot be staged for a joint commit: {error}"),
+            ))
+        };
+        let snapshot = serde_json::to_value(&inner.state).map_err(preflight)?;
+        let working_state = serde_json::from_value(snapshot).map_err(preflight)?;
+        let mut working = ReducerInner {
+            state: working_state,
+            last_applied: inner.last_applied,
+            since_checkpoint: inner.since_checkpoint,
+        };
+        let mut folded: Option<FoldSummary> = None;
+        let outcome = self
+            .journal
+            .append_batch_with_projection(batch, &mut |receipt| {
+                let summary = match self.validate_and_fold(&mut working, &expected, receipt) {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        // Aborting the callback rolls the outer transaction
+                        // back, so invalid reducer input is never recorded
+                        // as a normal fact.
+                        return Err(ReactError::Other(error.to_string()));
+                    }
+                };
+                let projection = if summary.checkpoint_due {
+                    let state = serde_json::to_value(&working.state).map_err(|error| {
+                        ReactError::Other(format!(
+                            "projection state cannot be encoded in the joint commit: {error}"
+                        ))
+                    })?;
+                    Some(ProjectionCheckpoint::new(state, working.last_applied))
+                } else {
+                    None
+                };
+                folded = Some(summary);
+                Ok(projection)
+            });
+        match outcome {
+            Ok(joint) => {
+                let summary = folded.ok_or_else(|| CheckpointedApplyError::CommittedInvariant {
+                    batch_id: batch_id.clone(),
+                    error: "joint journal commit completed without folding the projection"
+                        .to_string(),
+                })?;
+                let receipt = joint.receipt();
+                if receipt.batch_id() != summary.batch_id
+                    || u64::try_from(receipt.records().len()).ok() != Some(summary.record_count)
+                {
+                    return Err(CheckpointedApplyError::CommittedInvariant {
+                        batch_id: summary.batch_id,
+                        error: "joint journal receipt does not match the folded batch".to_string(),
+                    });
+                }
+                let checkpoint = joint.checkpoint().clone();
+                if matches!(checkpoint, CheckpointApplyStatus::Saved) {
+                    working.since_checkpoint = 0;
+                }
+                inner.state = working.state;
+                inner.last_applied = working.last_applied;
+                inner.since_checkpoint = working.since_checkpoint;
+                Ok(ApplyBatchReceipt {
+                    batch_id: summary.batch_id,
+                    first_sequence: summary.first_sequence,
+                    last_sequence: summary.last_sequence,
+                    record_count: summary.record_count,
+                    journal: receipt.durability().clone(),
+                    commit: receipt.commit_status(),
+                    checkpoint,
+                })
+            }
+            Err(error) => Err(CheckpointedApplyError::Journal(error)),
+        }
     }
 
     /// Append one event through the batch authority, fold it, and maybe

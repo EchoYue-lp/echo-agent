@@ -18,6 +18,7 @@ pub(crate) mod direct;
 pub(crate) mod phases;
 /// Tool execution pipeline — composable 13-stage middleware for tool calls.
 pub mod pipeline;
+pub(crate) mod preview;
 pub(crate) mod processor;
 pub(crate) mod react_loop;
 pub(crate) mod retry;
@@ -34,9 +35,6 @@ mod consumer_test_artifacts;
 
 #[cfg(test)]
 mod json_object_runtime_gate_tests;
-
-#[cfg(test)]
-mod deepseek_tool_result_default_tests;
 
 #[cfg(test)]
 mod root_history_provenance_tests;

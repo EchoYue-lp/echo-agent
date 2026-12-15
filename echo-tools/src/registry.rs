@@ -189,9 +189,14 @@ impl ToolPack for StandardToolPack {
 
         #[cfg(feature = "database")]
         {
-            use crate::database::{DescribeTableTool, ListTablesTool, SqlQueryTool};
+            use crate::database::{
+                DatabaseSandboxTool, DescribeTableTool, ListTablesTool, SqlExecuteTool,
+                SqlQueryTool,
+            };
             tools.extend([
                 ToolPackEntry::new(Box::new(SqlQueryTool)),
+                ToolPackEntry::new(Box::new(SqlExecuteTool)),
+                ToolPackEntry::new(Box::new(DatabaseSandboxTool)),
                 ToolPackEntry::read_only(Box::new(ListTablesTool)),
                 ToolPackEntry::read_only(Box::new(DescribeTableTool)),
             ]);
@@ -345,6 +350,17 @@ mod tests {
         assert!(collector.0.contains(&"sql_query".to_string()));
         assert!(collector.0.contains(&"list_tables".to_string()));
         assert!(collector.0.contains(&"describe_table".to_string()));
+        assert!(!collector.0.contains(&"sql_execute".to_string()));
+        assert!(!collector.0.contains(&"database_sandbox".to_string()));
+    }
+
+    #[test]
+    #[cfg(feature = "database")]
+    fn database_pack_contains_development_tools() {
+        let mut collector = Collector::default();
+        register_all_tools(&mut collector);
+        assert!(collector.0.contains(&"sql_execute".to_string()));
+        assert!(collector.0.contains(&"database_sandbox".to_string()));
     }
 
     #[test]

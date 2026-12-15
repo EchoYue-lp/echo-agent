@@ -12,12 +12,11 @@ ignore = [
     { id = "RUSTSEC-2026-0194", reason = "unreachable Polars object-store XML path; upstream version constraint" },
     { id = "RUSTSEC-2026-0195", reason = "unreachable Polars object-store XML path; upstream version constraint" },
 
-    # SQLx 0.8 uses rsa for MySQL authentication encryption with a server
-    # public key. The advisory concerns observable timing of private-key
-    # operations; echo-agent and SQLx never load an RSA private key on this
-    # path. No patched rsa release exists. Remove when SQLx migrates.
-    # Owner: echo-agent maintainers. Review by 2026-11-16.
-    { id = "RUSTSEC-2023-0071", reason = "SQLx MySQL public-key encryption path; no private-key operation or patched release" },
+    # 2026-12-15. Only these three maintenance notices on the reviewed Cargo.lock.
+    # Keep the exact lock and source checks in scripts/check-cargo-deny-baseline.py.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono 0.4.45, exact reviewed lock only" },
+    { id = "RUSTSEC-2026-0555", reason = "unmaintained chrono-tz 0.10.4, exact reviewed lock only" },
+    { id = "RUSTSEC-2026-0542", reason = "unmaintained humantime 2.4.0, exact reviewed lock only" },
 
     # Polars 0.53 uses bincode internally and upstream has not migrated to a
     # maintained serializer. This is a maintenance-status advisory, not a

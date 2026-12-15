@@ -20,27 +20,48 @@ use chrono::{DateTime, Utc};
 use echo_core::error::ReactError;
 use echo_core::memory::store::StoreCompareAndPutOutcome;
 use echo_core::memory::types::{MemorySource, MemoryType, TypedMemoryValue};
-use echo_core::utils::fs::FileDurability;
-use echo_state::journal::file::FileEventJournal;
-use echo_state::journal::{EventJournal, JournalDurabilityStatus, PreparedJournalBatch};
 use echo_state::memory::typed_store::{MemoryFilter, TypedMemoryEntry, TypedMemoryStore};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::{Mutex as RegistryMutex, OnceLock, Weak};
 
 use super::audit::{ChangeEntryBuilder, ChangeFilter, ChangeLog, ChangeType, EntityType};
 use super::curator::Curator;
 use super::layer::EvolutionObserver;
+use super::operation_store::{
+    MutationOperationRecord, MutationOperationStore, MutationPhase, mutation_payload_digest,
+};
+#[cfg(all(test, feature = "sqlite"))]
+use super::sqlite_audit::SqliteMutationOperations;
 use crate::error::Result;
 
 // ── Constants ──────────────────────────────────────────────────────────
 
 /// Namespace for skill candidate proposals in the Store.
 pub const CANDIDATE_NAMESPACE: &[&str] = &["agent", "skill_candidates"];
-const CANDIDATE_AUTHORITY_NAMESPACE: &[&str] = &["agent", "skill_candidate_authority"];
-const CANDIDATE_AUTHORITY_KEY: &str = "binding";
-const CANDIDATE_AUTHORITY_AUDIT_KEY: &str = "__skill_candidate_authority_binding__";
+pub(super) const CANDIDATE_AUTHORITY_NAMESPACE: &[&str] = &["agent", "skill_candidate_authority"];
+pub(super) const CANDIDATE_AUTHORITY_KEY: &str = "binding";
+pub(super) const CANDIDATE_AUTHORITY_AUDIT_KEY: &str = "__skill_candidate_authority_binding__";
+
+/// One immutable first-binding intent shared by the marker, audit and owner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CandidateAuthorityBinding {
+    pub authority_id: String,
+    pub marker_value: serde_json::Value,
+    pub audit: super::audit::ChangeEntry,
+}
+
+/// Optional same-owner transaction for candidate authority initialization.
+/// The handles name the Store, audit and operation owner participating in that
+/// transaction. Independent backends can keep the ordinary explicit injection
+/// path; this interface promises atomicity only within its own business owner.
+pub trait CandidateBindingCommitter: Send + Sync {
+    fn store(&self) -> Arc<dyn echo_core::memory::store::Store>;
+    fn change_log(&self) -> Arc<dyn ChangeLog>;
+    fn operations(&self) -> Arc<dyn MutationOperationStore>;
+    fn bind_candidate_authority(&self, binding: &CandidateAuthorityBinding) -> Result<()>;
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CandidateOperation {
@@ -53,70 +74,167 @@ struct CandidateOperation {
     audit: super::audit::ChangeEntry,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-enum CandidateOperationEvent {
-    Bound { authority_id: String },
-    Prepared(Box<CandidateOperation>),
-    Settled { id: String },
+/// Mutation kind of every skill candidate operation row.
+const CANDIDATE_OPERATION_KIND: &str = "candidate_operation";
+
+/// Mutation kind of the single row that binds this history to one candidate
+/// authority (Store marker + ChangeLog marker).
+pub(super) const CANDIDATE_AUTHORITY_BINDING_KIND: &str = "candidate_authority_binding";
+
+fn unavailable_error() -> ReactError {
+    ReactError::Other(
+        "skill candidate detection requires an injected SqliteMutationOperations owner over the \
+         evolution business tables; the retired candidate-operations.jsonl journal no longer \
+         exists"
+            .to_string(),
+    )
 }
 
-struct CandidateOperationJournal {
-    journal: Arc<FileEventJournal<CandidateOperationEvent>>,
-    serial: Arc<tokio::sync::Mutex<()>>,
+/// Store handle for a detector that was never wired to a SQLite owner.
+fn unwired_operations() -> CandidateOperationStore {
+    static SERIAL: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
+    CandidateOperationStore {
+        owner: None,
+        serial: Arc::clone(SERIAL.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))),
+    }
 }
 
 struct CandidateJournalHistory {
-    authority_id: Option<String>,
-    operations: Vec<(CandidateOperation, bool)>,
+    /// Operations in stable insert order with their `(settled, generation)`.
+    operations: Vec<(CandidateOperation, bool, u64)>,
 }
 
-impl CandidateOperationJournal {
-    fn open(path: &Path) -> Result<Self> {
-        let journal = Arc::new(FileEventJournal::open(path, FileDurability::SyncData)?);
-        static SERIALS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+/// Current-state candidate operations of one detector.
+///
+/// Everything the retired private journal provided (one durable row per
+/// operation, Settled marking, binding to one authority, oldest-first replay
+/// order) is derived from `echo_agent_mutation_operation` rows of
+/// [`CANDIDATE_OPERATION_KIND`].
+struct CandidateOperationStore {
+    owner: Option<Arc<dyn MutationOperationStore>>,
+    serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CandidateOperationStore {
+    fn open(owner: Arc<dyn MutationOperationStore>) -> Result<Self> {
+        let identity = owner.durable_destination_identity();
+        static SERIALS: OnceLock<RegistryMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
             OnceLock::new();
         let mut serials = SERIALS
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| RegistryMutex::new(HashMap::new()))
             .lock()
             .map_err(|error| {
                 ReactError::Other(format!(
                     "candidate operation lock registry is poisoned: {error}"
                 ))
             })?;
-        let serial = match serials.get(journal.path()).and_then(Weak::upgrade) {
+        let serial = match serials.get(&identity).and_then(Weak::upgrade) {
             Some(existing) => existing,
             None => {
                 let created = Arc::new(tokio::sync::Mutex::new(()));
-                serials.insert(journal.path().to_path_buf(), Arc::downgrade(&created));
+                serials.insert(identity, Arc::downgrade(&created));
                 created
             }
         };
-        Ok(Self { journal, serial })
+        Ok(Self {
+            owner: Some(owner),
+            serial,
+        })
+    }
+
+    fn operations(&self) -> Result<&dyn MutationOperationStore> {
+        self.owner.as_deref().ok_or_else(unavailable_error)
     }
 
     fn serial(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.serial)
     }
 
-    fn append_confirmed(&self, event: CandidateOperationEvent) -> Result<()> {
-        let batch = PreparedJournalBatch::new(vec![event])
-            .map_err(|error| ReactError::Other(error.to_string()))?;
-        let receipt = self
-            .journal
-            .append_batch(batch)
-            .map_err(|error| ReactError::Other(error.to_string()))?;
-        match receipt.durability() {
-            JournalDurabilityStatus::Confirmed => Ok(()),
-            JournalDurabilityStatus::Degraded { .. } => self.journal.sync_data(),
-            JournalDurabilityStatus::Unconfirmed => Err(ReactError::Other(
-                "candidate operation journal append has unconfirmed durability".into(),
-            )),
+    fn decode(record: &MutationOperationRecord) -> Result<CandidateOperation> {
+        let operation: CandidateOperation = serde_json::from_value(record.payload.clone())
+            .map_err(|error| {
+                ReactError::Other(format!(
+                    "invalid stored candidate operation {} payload: {error}",
+                    record.operation_id
+                ))
+            })?;
+        validate_operation(&operation)?;
+        if operation.id != record.operation_id
+            || operation.key != record.target_key
+            || record.request_digest != mutation_payload_digest(&record.payload)?
+        {
+            return Err(ReactError::Other(format!(
+                "candidate operation {} payload disagrees with its row identity or target",
+                record.operation_id
+            )));
+        }
+        Ok(operation)
+    }
+
+    fn prepare(&self, operation: &CandidateOperation) -> Result<()> {
+        validate_operation(operation)?;
+        let payload = serde_json::to_value(operation)?;
+        let digest = mutation_payload_digest(&payload)?;
+        let inserted = self.operations()?.prepare(
+            &operation.id,
+            CANDIDATE_OPERATION_KIND,
+            &operation.key,
+            digest,
+            &payload,
+        )?;
+        if !inserted {
+            return Err(ReactError::Other(format!(
+                "candidate operation {} was already prepared",
+                operation.id
+            )));
+        }
+        Ok(())
+    }
+
+    fn settle(&self, id: &str) -> Result<()> {
+        if self.operations()?.complete(id)? {
+            Ok(())
+        } else {
+            Err(ReactError::Other(format!(
+                "candidate operation {id} was already settled"
+            )))
         }
     }
 
-    fn prepare(&self, operation: CandidateOperation) -> Result<()> {
-        Self::validate_operation(&operation)?;
-        self.append_confirmed(CandidateOperationEvent::Prepared(Box::new(operation)))
+    fn read_binding(&self) -> Result<Option<String>> {
+        let records = self
+            .operations()?
+            .history(CANDIDATE_AUTHORITY_BINDING_KIND)?;
+        match records.as_slice() {
+            [] => Ok(None),
+            [record] => {
+                if record.phase != MutationPhase::Settled
+                    || record.target_key != CANDIDATE_AUTHORITY_KEY
+                    || record.request_digest != mutation_payload_digest(&record.payload)?
+                {
+                    return Err(ReactError::Other(
+                        "candidate authority binding phase, target or digest is invalid".into(),
+                    ));
+                }
+                let authority_id = record
+                    .payload
+                    .get("authority_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ReactError::Other("candidate authority binding row is invalid".into())
+                    })?;
+                if authority_id != record.operation_id {
+                    return Err(ReactError::Other(
+                        "candidate authority binding row disagrees with its identity".into(),
+                    ));
+                }
+                Ok(Some(authority_id.to_string()))
+            }
+            _ => Err(ReactError::Other(
+                "candidate operation history has duplicate authority bindings".into(),
+            )),
+        }
     }
 
     fn bind(&self, authority_id: &str) -> Result<()> {
@@ -125,116 +243,77 @@ impl CandidateOperationJournal {
                 "candidate authority identity must not be empty".into(),
             ));
         }
-        let history = self.history()?;
-        match history.authority_id {
+        let existing = self.read_binding()?;
+        match existing {
             Some(existing) if existing == authority_id => Ok(()),
             Some(existing) => Err(ReactError::Other(format!(
-                "candidate journal is bound to authority {existing}, not {authority_id}"
+                "candidate operation history is bound to authority {existing}, not {authority_id}"
             ))),
-            None if history.operations.is_empty() => {
-                self.append_confirmed(CandidateOperationEvent::Bound {
-                    authority_id: authority_id.to_string(),
-                })
+            None if self.history()?.operations.is_empty() => {
+                let payload = serde_json::json!({ "authority_id": authority_id });
+                let digest = mutation_payload_digest(&payload)?;
+                let owner = self.operations()?;
+                owner.prepare(
+                    authority_id,
+                    CANDIDATE_AUTHORITY_BINDING_KIND,
+                    CANDIDATE_AUTHORITY_KEY,
+                    digest,
+                    &payload,
+                )?;
+                owner.complete(authority_id)?;
+                Ok(())
             }
             None => Err(ReactError::Other(
-                "candidate journal has operations without an authority binding".into(),
+                "candidate operation history has operations without an authority binding".into(),
             )),
         }
     }
 
-    fn validate_operation(operation: &CandidateOperation) -> Result<()> {
-        let shape_is_valid = matches!(
-            (
-                operation.register_candidate,
-                operation.before.is_none(),
-                operation.audit.change_type,
-            ),
-            (true, true, ChangeType::Create) | (false, false, ChangeType::Update)
-        );
-        if operation.id.is_empty()
-            || operation.authority_id.is_empty()
-            || operation.key.is_empty()
-            || operation.id != operation.audit.change_id
-            || operation.key != operation.audit.entity_key
-            || operation.audit.entity_type != EntityType::Skill
-            || !shape_is_valid
-        {
-            return Err(ReactError::Other(format!(
-                "candidate operation {} has an invalid audit identity or mutation shape",
-                operation.id
-            )));
-        }
-        Ok(())
-    }
-
-    fn settle(&self, id: &str) -> Result<()> {
-        self.append_confirmed(CandidateOperationEvent::Settled { id: id.to_owned() })
-    }
-
     fn history(&self) -> Result<CandidateJournalHistory> {
-        self.journal.sync_data()?;
-        let mut authority_id = None;
-        let mut pending = HashMap::<String, usize>::new();
-        let mut known = HashSet::<String>::new();
-        let mut history = Vec::<(CandidateOperation, bool)>::new();
-        let mut sequence = 0_u64;
-        loop {
-            let records = self.journal.replay_after(sequence, 512)?;
-            if records.is_empty() {
-                break;
-            }
-            for record in &records {
-                match record.event.as_ref() {
-                    CandidateOperationEvent::Bound {
-                        authority_id: observed,
-                    } => {
-                        if observed.is_empty() || authority_id.is_some() || !history.is_empty() {
-                            return Err(ReactError::Other(
-                                "candidate journal has an invalid authority binding".into(),
-                            ));
-                        }
-                        authority_id = Some(observed.clone());
-                    }
-                    CandidateOperationEvent::Prepared(operation) => {
-                        Self::validate_operation(operation)?;
-                        if authority_id.as_ref() != Some(&operation.authority_id) {
-                            return Err(ReactError::Other(format!(
-                                "candidate operation {} does not match the journal authority",
-                                operation.id
-                            )));
-                        }
-                        if !known.insert(operation.id.clone()) {
-                            return Err(ReactError::Other(format!(
-                                "candidate operation {} has an invalid or duplicate prepare fact",
-                                operation.id
-                            )));
-                        }
-                        let index = history.len();
-                        pending.insert(operation.id.clone(), index);
-                        history.push((operation.as_ref().clone(), false));
-                    }
-                    CandidateOperationEvent::Settled { id } => {
-                        let Some(index) = pending.remove(id) else {
-                            return Err(ReactError::Other(format!(
-                                "candidate operation {id} has no pending prepare fact"
-                            )));
-                        };
-                        let Some((_, settled)) = history.get_mut(index) else {
-                            return Err(ReactError::Other(format!(
-                                "candidate operation {id} history index is invalid"
-                            )));
-                        };
-                        *settled = true;
-                    }
+        self.read_binding()?;
+        let mut operations = Vec::new();
+        for record in self.operations()?.history(CANDIDATE_OPERATION_KIND)? {
+            let operation = Self::decode(&record)?;
+            let settled = match record.phase {
+                MutationPhase::Prepared => false,
+                MutationPhase::Settled => true,
+                other => {
+                    return Err(ReactError::Other(format!(
+                        "candidate operation {} has an invalid phase {}",
+                        record.operation_id,
+                        other.as_str()
+                    )));
                 }
-                sequence = record.sequence;
-            }
+            };
+            operations.push((operation, settled, record.sequence));
         }
-        Ok(CandidateJournalHistory {
-            authority_id,
-            operations: history,
-        })
+        Ok(CandidateJournalHistory { operations })
     }
+}
+
+fn validate_operation(operation: &CandidateOperation) -> Result<()> {
+    let shape_is_valid = matches!(
+        (
+            operation.register_candidate,
+            operation.before.is_none(),
+            operation.audit.change_type,
+        ),
+        (true, true, ChangeType::Create) | (false, false, ChangeType::Update)
+    );
+    if operation.id.is_empty()
+        || operation.authority_id.is_empty()
+        || operation.key.is_empty()
+        || operation.id != operation.audit.change_id
+        || operation.key != operation.audit.entity_key
+        || operation.audit.entity_type != EntityType::Skill
+        || !shape_is_valid
+    {
+        return Err(ReactError::Other(format!(
+            "candidate operation {} has an invalid audit identity or mutation shape",
+            operation.id
+        )));
+    }
+    Ok(())
 }
 
 // ── SkillCandidate ─────────────────────────────────────────────────────
@@ -343,16 +422,24 @@ pub struct SkillCandidateDetector {
     /// Maximum candidates to propose per scan. Default: 5.
     pub max_candidates_per_scan: usize,
     curator: Curator,
+    operations: CandidateOperationStore,
+    binding_committer: Option<Arc<dyn CandidateBindingCommitter>>,
     observer: Option<Arc<dyn EvolutionObserver>>,
 }
 
 impl SkillCandidateDetector {
     /// Create a detector with explicit lifecycle persistence.
+    ///
+    /// Candidate operations are SQLite business rows; without
+    /// [`Self::with_operations`] the detector reports an explicit error and
+    /// creates no file (there is no `candidate-operations.jsonl` fallback).
     pub fn new(curator: Curator) -> Self {
         Self {
             min_observations: 3,
             max_candidates_per_scan: 5,
             curator,
+            operations: unwired_operations(),
+            binding_committer: None,
             observer: None,
         }
     }
@@ -367,8 +454,42 @@ impl SkillCandidateDetector {
             min_observations,
             max_candidates_per_scan,
             curator,
+            operations: unwired_operations(),
+            binding_committer: None,
             observer: None,
         }
+    }
+
+    /// Inject the shared SQLite operation owner (same database and scope as the
+    /// change audit).
+    pub fn with_operations(mut self, operations: Arc<dyn MutationOperationStore>) -> Self {
+        match CandidateOperationStore::open(operations) {
+            Ok(store) => self.operations = store,
+            Err(error) => {
+                tracing::error!(%error, "candidate operation owner could not be bound");
+                self.operations = unwired_operations();
+            }
+        }
+        self
+    }
+
+    /// Select one business owner for atomic first binding and candidate reads.
+    /// [`Self::detect_with_binding_committer`] uses these exact handles, so a
+    /// transaction cannot commit markers in a different Store than it reads.
+    pub fn with_binding_committer(mut self, committer: Arc<dyn CandidateBindingCommitter>) -> Self {
+        self = self.with_operations(committer.operations());
+        self.binding_committer = Some(committer);
+        self
+    }
+
+    /// Detect using the handles owned by the injected first-binding authority.
+    pub async fn detect_with_binding_committer(&self) -> Result<CandidateReport> {
+        let committer = self.binding_committer.as_ref().ok_or_else(|| {
+            ReactError::Other("candidate detection has no binding committer".into())
+        })?;
+        let typed_store = TypedMemoryStore::new(committer.store());
+        let change_log = committer.change_log();
+        self.detect(&typed_store, change_log.as_ref()).await
     }
 
     /// Use a consumer-supplied curator state file.
@@ -397,14 +518,28 @@ impl SkillCandidateDetector {
         typed_store: &TypedMemoryStore,
         change_log: &dyn ChangeLog,
     ) -> Result<CandidateReport> {
-        let journal =
-            CandidateOperationJournal::open(&self.curator.candidate_operation_journal_path())?;
-        let serial = journal.serial();
+        if let Some(committer) = &self.binding_committer {
+            let audit = committer.change_log();
+            let operations = committer.operations();
+            if !Arc::ptr_eq(typed_store.inner(), &committer.store())
+                || !std::ptr::addr_eq(change_log, audit.as_ref())
+                || !self
+                    .operations
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &operations))
+            {
+                return Err(ReactError::Other(
+                    "candidate binding inputs do not belong to the injected business owner".into(),
+                ));
+            }
+        }
+        let serial = self.operations.serial();
         let _serial_guard = serial.lock().await;
         let mut authority_id = self
-            .validate_candidate_authorities(typed_store, change_log, &journal)
+            .validate_candidate_authorities(typed_store, change_log, &self.operations)
             .await?;
-        self.reconcile_candidate_operations(typed_store, change_log, &journal)
+        self.reconcile_candidate_operations(typed_store, change_log, &self.operations)
             .await?;
         let mut report = CandidateReport::default();
 
@@ -475,7 +610,7 @@ impl SkillCandidateDetector {
                             .ensure_candidate_authority(
                                 typed_store,
                                 change_log,
-                                &journal,
+                                &self.operations,
                                 &mut authority_id,
                             )
                             .await?;
@@ -505,7 +640,7 @@ impl SkillCandidateDetector {
                         self.commit_candidate_operation(
                             typed_store,
                             change_log,
-                            &journal,
+                            &self.operations,
                             CandidateOperation {
                                 id,
                                 authority_id: operation_authority,
@@ -525,7 +660,7 @@ impl SkillCandidateDetector {
                     .ensure_candidate_authority(
                         typed_store,
                         change_log,
-                        &journal,
+                        &self.operations,
                         &mut authority_id,
                     )
                     .await?;
@@ -544,7 +679,7 @@ impl SkillCandidateDetector {
                 self.commit_candidate_operation(
                     typed_store,
                     change_log,
-                    &journal,
+                    &self.operations,
                     CandidateOperation {
                         id,
                         authority_id: operation_authority,
@@ -572,26 +707,31 @@ impl SkillCandidateDetector {
         &self,
         typed_store: &TypedMemoryStore,
         change_log: &dyn ChangeLog,
-        journal: &CandidateOperationJournal,
+        store: &CandidateOperationStore,
     ) -> Result<Option<String>> {
-        let journal_history = journal.history()?;
+        let history_authority = store.read_binding()?;
         let store_authority = self.store_authority_id(typed_store).await?;
         let audit_authority = Self::audit_authority_id(change_log)?;
-        match journal_history.authority_id {
-            Some(journal_authority) => {
-                if store_authority.as_ref() != Some(&journal_authority)
-                    || audit_authority.as_ref() != Some(&journal_authority)
+        match history_authority {
+            Some(history_authority) => {
+                if store_authority.as_ref() != Some(&history_authority)
+                    || audit_authority.as_ref() != Some(&history_authority)
                 {
                     return Err(ReactError::Other(
-                        "candidate journal authority does not match Store and ChangeLog markers"
+                        "candidate operation history authority does not match Store and ChangeLog \
+                         markers"
                             .into(),
                     ));
                 }
-                Ok(Some(journal_authority))
+                Ok(Some(history_authority))
             }
             None => match (store_authority, audit_authority) {
                 (None, None) => Ok(None),
-                (Some(store), Some(audit)) if store == audit => Ok(Some(store)),
+                (Some(store), Some(audit))
+                    if store == audit && self.binding_committer.is_none() =>
+                {
+                    Ok(Some(store))
+                }
                 _ => Err(ReactError::Other(
                     "candidate authority markers are incomplete or disagree".into(),
                 )),
@@ -603,11 +743,11 @@ impl SkillCandidateDetector {
         &self,
         typed_store: &TypedMemoryStore,
         change_log: &dyn ChangeLog,
-        journal: &CandidateOperationJournal,
+        store: &CandidateOperationStore,
         authority_id: &mut Option<String>,
     ) -> Result<String> {
         if let Some(existing) = authority_id.as_ref() {
-            journal.bind(existing)?;
+            store.bind(existing)?;
             return Ok(existing.clone());
         }
 
@@ -617,13 +757,42 @@ impl SkillCandidateDetector {
             MemorySource::AutoExtracted,
             "skill_candidate_authority",
         );
+        let marker = ChangeEntryBuilder::new(
+            EntityType::Skill,
+            CANDIDATE_AUTHORITY_AUDIT_KEY,
+            ChangeType::Create,
+        )
+        .after(serde_json::json!({ "authority_id": created.clone() }))
+        .reason("bind candidate operation history to Store and ChangeLog authorities")
+        .trigger("skill_candidate_detector_authority".to_string())
+        .build_with(format!("candidate_authority_{created}"), Utc::now());
+        let marker_value = TypedMemoryValue::new(&created, marker_meta).to_value()?;
+        if let Some(committer) = &self.binding_committer {
+            committer.bind_candidate_authority(&CandidateAuthorityBinding {
+                authority_id: created.clone(),
+                marker_value,
+                audit: marker,
+            })?;
+            if store.read_binding()?.as_ref() != Some(&created)
+                || self.store_authority_id(typed_store).await?.as_ref() != Some(&created)
+                || Self::audit_authority_id(change_log)?.as_ref() != Some(&created)
+            {
+                return Err(ReactError::Other(
+                    "atomic candidate authority binding was not durably observable".into(),
+                ));
+            }
+            *authority_id = Some(created.clone());
+            return Ok(created);
+        }
+        // Independent stores retain their real external-effect boundary. A
+        // partially written marker is never accepted as a completed binding.
         let outcome = typed_store
-            .compare_and_put_typed(
+            .inner()
+            .compare_and_put(
                 CANDIDATE_AUTHORITY_NAMESPACE,
                 CANDIDATE_AUTHORITY_KEY,
                 None,
-                &created,
-                marker_meta,
+                marker_value,
             )
             .await?;
         if outcome != StoreCompareAndPutOutcome::Applied {
@@ -631,15 +800,6 @@ impl SkillCandidateDetector {
                 "candidate Store authority marker changed during first binding".into(),
             ));
         }
-        let marker = ChangeEntryBuilder::new(
-            EntityType::Skill,
-            CANDIDATE_AUTHORITY_AUDIT_KEY,
-            ChangeType::Create,
-        )
-        .after(serde_json::json!({ "authority_id": created.clone() }))
-        .reason("bind candidate journal to Store and ChangeLog authorities")
-        .trigger("skill_candidate_detector_authority".to_string())
-        .build_with(format!("candidate_authority_{created}"), Utc::now());
         change_log.record_idempotent(marker)?;
         if self.store_authority_id(typed_store).await?.as_ref() != Some(&created)
             || Self::audit_authority_id(change_log)?.as_ref() != Some(&created)
@@ -648,7 +808,7 @@ impl SkillCandidateDetector {
                 "candidate authority markers were not durably observable after binding".into(),
             ));
         }
-        journal.bind(&created)?;
+        store.bind(&created)?;
         *authority_id = Some(created.clone());
         Ok(created)
     }
@@ -702,7 +862,7 @@ impl SkillCandidateDetector {
         &self,
         typed_store: &TypedMemoryStore,
         change_log: &dyn ChangeLog,
-        journal: &CandidateOperationJournal,
+        store: &CandidateOperationStore,
         operation: CandidateOperation,
     ) -> Result<()> {
         let current = typed_store
@@ -716,7 +876,7 @@ impl SkillCandidateDetector {
                 operation.id, operation.key
             )));
         }
-        journal.prepare(operation.clone())?;
+        store.prepare(&operation)?;
         self.project_candidate_operation(typed_store, &operation, std::slice::from_ref(&operation))
             .await?;
         if operation.register_candidate {
@@ -724,41 +884,32 @@ impl SkillCandidateDetector {
                 .register_candidate_with_authority(&operation.key, &operation.authority_id)?;
         }
         change_log.record_idempotent(operation.audit.clone())?;
-        journal.settle(&operation.id)
+        store.settle(&operation.id)
     }
 
     async fn reconcile_candidate_operations(
         &self,
         typed_store: &TypedMemoryStore,
         change_log: &dyn ChangeLog,
-        journal: &CandidateOperationJournal,
+        store: &CandidateOperationStore,
     ) -> Result<()> {
-        let history = journal.history()?.operations;
-        let mut by_key = BTreeMap::<String, Vec<CandidateOperation>>::new();
-        for (operation, _) in &history {
-            by_key
-                .entry(operation.key.clone())
-                .or_default()
-                .push(operation.clone());
-        }
-        for operations in by_key.values() {
-            let Some(latest) = operations.last() else {
-                return Err(ReactError::Other(
-                    "candidate operation history has an empty key series".into(),
-                ));
-            };
-            self.project_candidate_operation(typed_store, latest, operations)
-                .await?;
-        }
-        for (operation, settled) in history {
+        for record in store
+            .operations()?
+            .pending(Some(CANDIDATE_OPERATION_KIND))?
+        {
+            let operation = CandidateOperationStore::decode(&record)?;
+            self.project_candidate_operation(
+                typed_store,
+                &operation,
+                std::slice::from_ref(&operation),
+            )
+            .await?;
             if operation.register_candidate {
                 self.curator
                     .register_candidate_with_authority(&operation.key, &operation.authority_id)?;
             }
             change_log.record_idempotent(operation.audit.clone())?;
-            if !settled {
-                journal.settle(&operation.id)?;
-            }
+            store.settle(&operation.id)?;
         }
         Ok(())
     }
@@ -934,8 +1085,10 @@ mod tests {
     use echo_core::memory::store::{Store, StoreItem};
     use echo_core::memory::types::MemorySource;
     use echo_state::memory::store::InMemoryStore;
+    use echo_state::sqlite::{DatabaseKind, SqliteDatabase};
     use futures::future::BoxFuture;
     use serde_json::Value;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1257,12 +1410,50 @@ mod tests {
         .with_confidence(0.80)
     }
 
-    fn test_detector() -> SkillCandidateDetector {
+    /// One isolated SQLite operation owner per test (its own in-memory
+    /// database), so a candidate history can never leak between tests.
+    fn test_operations() -> Result<Arc<SqliteMutationOperations>> {
+        let database = SqliteDatabase::open_in_memory(
+            DatabaseKind::Workspace,
+            "test-generation",
+            Some("workspace-test"),
+        )?;
+        Ok(Arc::new(SqliteMutationOperations::new(
+            database,
+            "workspace-test",
+        )?))
+    }
+
+    /// Wire a detector to a private SQLite owner.
+    ///
+    /// `SkillCandidateDetector::new` intentionally stays unwired (it is the
+    /// "no injected owner" failure mode), so every detection test opts in here.
+    trait TestDetector {
+        fn test_wired(self) -> Result<SkillCandidateDetector>;
+    }
+
+    impl TestDetector for SkillCandidateDetector {
+        fn test_wired(self) -> Result<SkillCandidateDetector> {
+            Ok(self.with_operations(test_operations()?))
+        }
+    }
+
+    /// The SQLite owner behind a wired detector, so a simulated restart can
+    /// reopen the *same* candidate operation history.
+    fn operations_of(detector: &SkillCandidateDetector) -> Result<Arc<dyn MutationOperationStore>> {
+        detector
+            .operations
+            .owner
+            .clone()
+            .ok_or_else(|| ReactError::Other("detector was not wired to a SQLite owner".into()))
+    }
+
+    fn test_detector() -> Result<SkillCandidateDetector> {
         let path = std::env::temp_dir().join(format!(
             "echo-agent-candidate-{}.json",
             uuid::Uuid::new_v4()
         ));
-        SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), path))
+        SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), path)).test_wired()
     }
 
     async fn put_workflow_observations(
@@ -1283,8 +1474,119 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn test_candidate_from_repeated_workflow() {
+    async fn first_authority_audit_failure_rolls_back_and_retries_cleanly() -> Result<()> {
+        use super::super::curator::SqliteCuratorStateStore;
+        use super::super::memory_commit::SqliteMemoryMutationCommitter;
+        let database = SqliteDatabase::open_in_memory_core(
+            DatabaseKind::Workspace,
+            "test-generation",
+            Some("candidate-binding-test"),
+        )?;
+        let committer = Arc::new(SqliteMemoryMutationCommitter::new(
+            database.clone(),
+            "candidate-test",
+        )?);
+        let typed = TypedMemoryStore::new(CandidateBindingCommitter::store(committer.as_ref()));
+        let audit = CandidateBindingCommitter::change_log(committer.as_ref());
+        let operations = CandidateBindingCommitter::operations(committer.as_ref());
+        let curator = Curator::with_store(
+            CuratorConfig::default(),
+            Arc::new(SqliteCuratorStateStore::new(
+                database.clone(),
+                "candidate-test",
+            )?),
+        );
+        let detector =
+            SkillCandidateDetector::new(curator.clone()).with_binding_committer(committer);
+        put_workflow_observations(&typed, 0, 3).await?;
+        database.transaction_blocking(None, |transaction| {
+            transaction.execute_batch("CREATE TRIGGER reject_candidate_authority_audit BEFORE INSERT ON echo_agent_change_entry WHEN NEW.target_key='__skill_candidate_authority_binding__' BEGIN SELECT RAISE(ABORT,'injected first authority audit failure'); END")
+                .map_err(|error| ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        assert!(detector.detect_with_binding_committer().await.is_err());
+        assert!(
+            typed
+                .get_typed(CANDIDATE_AUTHORITY_NAMESPACE, CANDIDATE_AUTHORITY_KEY)
+                .await?
+                .is_none()
+        );
+        assert_eq!(audit.len(), 0);
+        assert!(
+            operations
+                .history(CANDIDATE_AUTHORITY_BINDING_KIND)?
+                .is_empty()
+        );
+        assert!(operations.history(CANDIDATE_OPERATION_KIND)?.is_empty());
+        assert!(curator.load_state()?.skills.is_empty());
+        database.transaction_blocking(None, |transaction| {
+            transaction
+                .execute_batch("DROP TRIGGER reject_candidate_authority_audit")
+                .map_err(|error| ReactError::Other(error.to_string()))?;
+            Ok(())
+        })?;
+        let report = detector.detect_with_binding_committer().await?;
+        assert_eq!(report.new_candidates.len(), 1);
+        assert_eq!(audit.len(), 2);
+        assert_eq!(
+            operations.history(CANDIDATE_AUTHORITY_BINDING_KIND)?.len(),
+            1
+        );
+        assert_eq!(curator.status()?.candidate, 1);
+        let retry = detector.detect_with_binding_committer().await?;
+        assert!(retry.new_candidates.is_empty());
+        assert!(retry.reinforced.is_empty());
+        assert_eq!(audit.len(), 2);
+        assert_eq!(
+            operations.history(CANDIDATE_AUTHORITY_BINDING_KIND)?.len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn binding_committer_rejects_foreign_input_handles_before_writing() -> Result<()> {
+        use super::super::curator::InMemoryCuratorStateStore;
+        use super::super::memory_commit::SqliteMemoryMutationCommitter;
+        let database = SqliteDatabase::open_in_memory_core(
+            DatabaseKind::Workspace,
+            "test-generation",
+            Some("candidate-binding-test"),
+        )?;
+        let committer = Arc::new(SqliteMemoryMutationCommitter::new(
+            database,
+            "candidate-test",
+        )?);
+        let operations = CandidateBindingCommitter::operations(committer.as_ref());
+        let detector = SkillCandidateDetector::new(Curator::with_store(
+            CuratorConfig::default(),
+            Arc::new(InMemoryCuratorStateStore::default()),
+        ))
+        .with_binding_committer(committer);
+        let foreign = TypedMemoryStore::new(Arc::new(InMemoryStore::new()));
+        let audit = NullChangeLog::default();
+        put_workflow_observations(&foreign, 0, 3).await?;
+        assert!(detector.detect(&foreign, &audit).await.is_err());
+        assert!(
+            foreign
+                .get_typed(CANDIDATE_AUTHORITY_NAMESPACE, CANDIDATE_AUTHORITY_KEY)
+                .await?
+                .is_none()
+        );
+        assert!(
+            operations
+                .history(CANDIDATE_AUTHORITY_BINDING_KIND)?
+                .is_empty()
+        );
+        assert_eq!(audit.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_candidate_from_repeated_workflow() -> Result<()> {
         let store = Arc::new(InMemoryStore::new());
         let typed = TypedMemoryStore::new(store);
         let log = NullChangeLog::default();
@@ -1301,15 +1603,14 @@ mod tests {
                     ),
                     wf_meta("cargo-build"),
                 )
-                .await
-                .unwrap();
+                .await?;
         }
 
         let observed_names = Arc::new(Mutex::new(Vec::new()));
-        let detector = test_detector().with_evolution_observer(Arc::new(CandidateObserver {
+        let detector = test_detector()?.with_evolution_observer(Arc::new(CandidateObserver {
             names: observed_names.clone(),
         }));
-        let report = detector.detect(&typed, &log).await.unwrap();
+        let report = detector.detect(&typed, &log).await?;
 
         assert_eq!(report.new_candidates.len(), 1);
         assert_eq!(report.new_candidates[0].topic, "cargo-build");
@@ -1324,10 +1625,11 @@ mod tests {
                 .unwrap_or_else(|error| error.into_inner()),
             vec!["cargo-build".to_string()]
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_no_candidate_below_threshold() {
+    async fn test_no_candidate_below_threshold() -> Result<()> {
         let store = Arc::new(InMemoryStore::new());
         let typed = TypedMemoryStore::new(store);
         let log = NullChangeLog::default();
@@ -1341,18 +1643,18 @@ mod tests {
                     "Some workflow",
                     wf_meta("build"),
                 )
-                .await
-                .unwrap();
+                .await?;
         }
 
-        let detector = test_detector();
-        let report = detector.detect(&typed, &log).await.unwrap();
+        let detector = test_detector()?;
+        let report = detector.detect(&typed, &log).await?;
 
         assert!(report.new_candidates.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_no_duplicate_candidates() {
+    async fn test_no_duplicate_candidates() -> Result<()> {
         let store = Arc::new(InMemoryStore::new());
         let typed = TypedMemoryStore::new(store);
         let log = NullChangeLog::default();
@@ -1366,18 +1668,18 @@ mod tests {
                     "Build pattern",
                     wf_meta("build"),
                 )
-                .await
-                .unwrap();
+                .await?;
         }
 
-        let detector = test_detector();
+        let detector = test_detector()?;
         // First detection: should create candidate.
-        let report1 = detector.detect(&typed, &log).await.unwrap();
+        let report1 = detector.detect(&typed, &log).await?;
         assert_eq!(report1.new_candidates.len(), 1);
 
         // Second detection: should NOT create duplicate.
-        let report2 = detector.detect(&typed, &log).await.unwrap();
+        let report2 = detector.detect(&typed, &log).await?;
         assert!(report2.new_candidates.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1390,7 +1692,8 @@ mod tests {
         let detector = SkillCandidateDetector::new(Curator::new(
             CuratorConfig::default(),
             curator_path.clone(),
-        ));
+        ))
+        .test_wired()?;
 
         for index in 0..3 {
             typed
@@ -1446,11 +1749,8 @@ mod tests {
             .get(CANDIDATE_NAMESPACE, "build")
             .await?
             .ok_or_else(|| ReactError::Other("candidate projection is missing".into()))?;
-        let mut journal_path = curator_path.as_os_str().to_os_string();
-        journal_path.push(".candidate-operations.jsonl");
-        let journal_path = PathBuf::from(journal_path);
-        let journal_len = std::fs::metadata(&journal_path)?.len();
-        let audit_len = std::fs::metadata(&log_path)?.len();
+        let operations_before = detector.operations.history()?.operations.len();
+        let audit_before = log.len();
 
         let no_growth = detector.detect(&typed, &log).await?;
         assert!(no_growth.reinforced.is_empty());
@@ -1462,8 +1762,12 @@ mod tests {
             .ok_or_else(|| ReactError::Other("candidate projection is missing".into()))?;
         assert_eq!(candidate_after.value, candidate_before.value);
         assert_eq!(candidate_after.updated_at, candidate_before.updated_at);
-        assert_eq!(std::fs::metadata(journal_path)?.len(), journal_len);
-        assert_eq!(std::fs::metadata(log_path)?.len(), audit_len);
+        // No growth means no new operation row and no new audit entry.
+        assert_eq!(
+            detector.operations.history()?.operations.len(),
+            operations_before
+        );
+        assert_eq!(log.len(), audit_before);
         Ok(())
     }
 
@@ -1480,6 +1784,7 @@ mod tests {
             CuratorConfig::default(),
             curator_path.clone(),
         ))
+        .test_wired()?
         .with_evolution_observer(Arc::new(CandidateObserver {
             names: Arc::clone(&observed_names),
         }));
@@ -1493,12 +1798,14 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(failing.len(), 1);
+        let operations = operations_of(&detector)?;
         drop(failing);
         drop(detector);
 
         let recovered_log = JsonlChangeLog::new(log_path)?;
         let recovered_curator = Curator::new(CuratorConfig::default(), curator_path);
         let recovered = SkillCandidateDetector::new(recovered_curator.clone())
+            .with_operations(operations.clone())
             .detect(&typed, &recovered_log)
             .await?;
         assert!(recovered.new_candidates.is_empty());
@@ -1507,6 +1814,7 @@ mod tests {
         assert!(recovered_curator.skill("build")?.is_some());
 
         let repeated = SkillCandidateDetector::new(recovered_curator)
+            .with_operations(operations)
             .detect(&typed, &recovered_log)
             .await?;
         assert!(repeated.new_candidates.is_empty());
@@ -1525,6 +1833,7 @@ mod tests {
 
         let created_log = JsonlChangeLog::new(log_path.clone())?;
         SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path.clone()))
+            .test_wired()?
             .detect(&typed, &created_log)
             .await?;
         assert_eq!(created_log.len(), 2);
@@ -1536,7 +1845,8 @@ mod tests {
         let detector = SkillCandidateDetector::new(Curator::new(
             CuratorConfig::default(),
             curator_path.clone(),
-        ));
+        ))
+        .test_wired()?;
         assert!(detector.detect(&typed, &failing).await.is_err());
         assert_eq!(failing.len(), 2);
         let projected = typed
@@ -1544,12 +1854,14 @@ mod tests {
             .await?
             .ok_or_else(|| ReactError::Other("candidate projection is missing".into()))?;
         assert_eq!(parse_candidate(&projected)?.sample_count, 4);
+        let operations = operations_of(&detector)?;
         drop(failing);
         drop(detector);
 
         let recovered_log = JsonlChangeLog::new(log_path)?;
         let recovered =
-            SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path));
+            SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path))
+                .with_operations(operations);
         let report = recovered.detect(&typed, &recovered_log).await?;
         assert!(report.reinforced.is_empty());
         assert_eq!(recovered_log.len(), 3);
@@ -1567,10 +1879,15 @@ mod tests {
         put_workflow_observations(&typed, 0, 3).await?;
 
         let created_log = JsonlChangeLog::new(log_path.clone())?;
-        SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path.clone()))
-            .detect(&typed, &created_log)
-            .await?;
+        let created_detector = SkillCandidateDetector::new(Curator::new(
+            CuratorConfig::default(),
+            curator_path.clone(),
+        ))
+        .test_wired()?;
+        created_detector.detect(&typed, &created_log).await?;
+        let operations = operations_of(&created_detector)?;
         drop(created_log);
+        drop(created_detector);
 
         put_workflow_observations(&typed, 3, 4).await?;
         let failing =
@@ -1578,7 +1895,8 @@ mod tests {
         let detector = SkillCandidateDetector::new(Curator::new(
             CuratorConfig::default(),
             curator_path.clone(),
-        ));
+        ))
+        .with_operations(operations.clone());
         assert!(detector.detect(&typed, &failing).await.is_err());
         drop(failing);
         drop(detector);
@@ -1601,7 +1919,8 @@ mod tests {
 
         let recovered_log = JsonlChangeLog::new(log_path)?;
         let recovered =
-            SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path));
+            SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path))
+                .with_operations(operations);
         assert!(recovered.detect(&typed, &recovered_log).await.is_err());
         assert_eq!(recovered_log.len(), 2);
         let preserved = typed
@@ -1609,6 +1928,98 @@ mod tests {
             .await?
             .ok_or_else(|| ReactError::Other("external candidate is missing".into()))?;
         assert_eq!(parse_candidate(&preserved)?.sample_count, 99);
+        Ok(())
+    }
+
+    /// Requirement (d): a detector that was never wired to the SQLite owner
+    /// fails explicitly and creates no file (no JSONL journal, no curator state).
+    /// Requirement (b): every candidate interaction stays its own durable row
+    /// with a strictly increasing generation, oldest first.
+    #[tokio::test]
+    async fn candidate_operation_history_keeps_each_interaction_and_monotonic_generation()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let curator = Curator::new(
+            CuratorConfig::default(),
+            directory.path().join("curator.json"),
+        );
+        let typed = TypedMemoryStore::new(Arc::new(InMemoryStore::new()));
+        let log = JsonlChangeLog::new(directory.path().join("changes.jsonl"))?;
+        let detector = SkillCandidateDetector::new(curator.clone()).test_wired()?;
+
+        // create (3 observations) → reinforce (4) → reinforce (5).
+        put_workflow_observations(&typed, 0, 3).await?;
+        detector.detect(&typed, &log).await?;
+        put_workflow_observations(&typed, 3, 4).await?;
+        let reinforced = detector.detect(&typed, &log).await?;
+        assert_eq!(reinforced.reinforced, vec!["build".to_string()]);
+        put_workflow_observations(&typed, 4, 5).await?;
+        detector.detect(&typed, &log).await?;
+
+        let history = detector.operations.history()?;
+        let authority = detector
+            .operations
+            .read_binding()?
+            .ok_or_else(|| ReactError::Other("candidate authority binding is missing".into()))?;
+        assert!(
+            history
+                .operations
+                .iter()
+                .all(|(operation, _, _)| operation.authority_id == authority)
+        );
+        assert_eq!(history.operations.len(), 3);
+        let mut previous = 0_u64;
+        for (operation, settled, generation) in &history.operations {
+            assert_eq!(operation.key, "build");
+            assert_eq!(operation.id, operation.audit.change_id);
+            assert!(*settled, "each projected candidate interaction is settled");
+            assert!(
+                *generation > previous,
+                "candidate generation must be strictly increasing"
+            );
+            previous = *generation;
+        }
+        // Every interaction has its own audit entry: nothing is collapsed.
+        assert_eq!(
+            log.query(
+                &ChangeFilter::new()
+                    .with_entity_type(EntityType::Skill)
+                    .with_key_prefix("build"),
+            )?
+            .len(),
+            3
+        );
+        assert_eq!(
+            curator.skill("build")?.map(|meta| meta.lifecycle),
+            Some(super::super::curator::SkillLifecycle::Candidate)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unwired_detector_fails_explicitly_and_creates_no_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let typed = TypedMemoryStore::new(Arc::new(InMemoryStore::new()));
+        put_workflow_observations(&typed, 0, 3).await?;
+        let log = NullChangeLog::default();
+        let detector = SkillCandidateDetector::new(Curator::new(
+            CuratorConfig::default(),
+            directory.path().join("curator.json"),
+        ));
+        let error = detector
+            .detect(&typed, &log)
+            .await
+            .err()
+            .ok_or_else(|| ReactError::Other("unwired detector ran a detection pass".into()))?;
+        assert!(
+            error.to_string().contains("requires an injected"),
+            "explicit injection error expected, got: {error}"
+        );
+        assert_eq!(
+            std::fs::read_dir(directory.path())?.count(),
+            0,
+            "an unwired detector must not create a journal, database or curator state"
+        );
         Ok(())
     }
 
@@ -1623,7 +2034,8 @@ mod tests {
         put_workflow_observations(&typed_a, 0, 3).await?;
         put_workflow_observations(&typed_b, 0, 3).await?;
         let detector =
-            SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path));
+            SkillCandidateDetector::new(Curator::new(CuratorConfig::default(), curator_path))
+                .test_wired()?;
 
         detector.detect(&typed_a, &log_a).await?;
         assert!(detector.detect(&typed_b, &log_b).await.is_err());
@@ -1652,23 +2064,26 @@ mod tests {
         put_workflow_observations(&json_typed, 0, 3).await?;
         put_workflow_observations(&toml_typed, 0, 3).await?;
 
-        SkillCandidateDetector::new(json_curator.clone())
-            .detect(&json_typed, &json_log)
-            .await?;
-        SkillCandidateDetector::new(toml_curator.clone())
-            .detect(&toml_typed, &toml_log)
-            .await?;
+        let json_detector = SkillCandidateDetector::new(json_curator.clone()).test_wired()?;
+        let toml_detector = SkillCandidateDetector::new(toml_curator.clone()).test_wired()?;
+        json_detector.detect(&json_typed, &json_log).await?;
+        toml_detector.detect(&toml_typed, &toml_log).await?;
 
         assert_ne!(
             json_curator.candidate_authority("build")?,
             toml_curator.candidate_authority("build")?
         );
-        assert_ne!(
-            json_curator.candidate_operation_journal_path(),
-            toml_curator.candidate_operation_journal_path()
-        );
-        assert!(json_curator.candidate_operation_journal_path().exists());
-        assert!(toml_curator.candidate_operation_journal_path().exists());
+        // Each detector owns a separate SQLite operation history: the retired
+        // per-stem JSONL sidecar cannot alias two curators.
+        let json_history = json_detector.operations.history()?;
+        let toml_history = toml_detector.operations.history()?;
+        assert_eq!(json_history.operations.len(), 1);
+        assert_eq!(toml_history.operations.len(), 1);
+        let json_authority = json_detector.operations.read_binding()?;
+        let toml_authority = toml_detector.operations.read_binding()?;
+        assert!(json_authority.is_some());
+        assert!(toml_authority.is_some());
+        assert_ne!(json_authority, toml_authority);
         let mut json_lock = json_path.as_os_str().to_os_string();
         json_lock.push(".lock");
         let mut toml_lock = toml_path.as_os_str().to_os_string();
@@ -1692,8 +2107,8 @@ mod tests {
         let toml_log = JsonlChangeLog::new(directory.path().join("parallel-toml.jsonl"))?;
         put_workflow_observations(&json_typed, 0, 3).await?;
         put_workflow_observations(&toml_typed, 0, 3).await?;
-        let json_detector = SkillCandidateDetector::new(json_curator.clone());
-        let toml_detector = SkillCandidateDetector::new(toml_curator.clone());
+        let json_detector = SkillCandidateDetector::new(json_curator.clone()).test_wired()?;
+        let toml_detector = SkillCandidateDetector::new(toml_curator.clone()).test_wired()?;
 
         let (json_result, toml_result) = tokio::join!(
             json_detector.detect(&json_typed, &json_log),
@@ -1707,9 +2122,12 @@ mod tests {
             json_curator.candidate_authority("build")?,
             toml_curator.candidate_authority("build")?
         );
+        // Two concurrent detectors keep two independent operation histories.
+        assert_eq!(json_detector.operations.history()?.operations.len(), 1);
+        assert_eq!(toml_detector.operations.history()?.operations.len(), 1);
         assert_ne!(
-            json_curator.candidate_operation_journal_path(),
-            toml_curator.candidate_operation_journal_path()
+            json_detector.operations.read_binding()?,
+            toml_detector.operations.read_binding()?
         );
         Ok(())
     }
@@ -1725,7 +2143,8 @@ mod tests {
         let detector = SkillCandidateDetector::new(Curator::new(
             CuratorConfig::default(),
             directory.path().join("curator.json"),
-        ));
+        ))
+        .test_wired()?;
 
         assert!(detector.detect(&typed, &log).await.is_err());
         assert!(
@@ -1748,7 +2167,8 @@ mod tests {
         let detector = SkillCandidateDetector::new(Curator::new(
             CuratorConfig::default(),
             directory.path().join("curator.json"),
-        ));
+        ))
+        .test_wired()?;
         put_workflow_observations(&typed, 0, 3).await?;
         detector.detect(&typed, &log).await?;
 
@@ -1785,26 +2205,34 @@ mod tests {
     async fn reconciliation_restores_missing_curator_lineage() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let curator_path = directory.path().join("curator.json");
+        let log_path = directory.path().join("changes.jsonl");
         let curator = Curator::new(CuratorConfig::default(), curator_path);
         let typed = TypedMemoryStore::new(Arc::new(InMemoryStore::new()));
-        let log = JsonlChangeLog::new(directory.path().join("changes.jsonl"))?;
         put_workflow_observations(&typed, 0, 3).await?;
-        SkillCandidateDetector::new(curator.clone())
-            .detect(&typed, &log)
-            .await?;
+        let detector = SkillCandidateDetector::new(curator.clone()).test_wired()?;
+        // Fail after the Store/Curator effect, before audit and settlement.
+        // Only this unfinished intent may restore its interrupted lineage.
+        let failing =
+            FailChangeTypeLog::new(JsonlChangeLog::new(log_path.clone())?, ChangeType::Create);
+        assert!(detector.detect(&typed, &failing).await.is_err());
+        let operations = operations_of(&detector)?;
+        assert_eq!(operations.pending(Some(CANDIDATE_OPERATION_KIND))?.len(), 1);
         let authority = curator
             .candidate_authority("build")?
             .ok_or_else(|| ReactError::Other("candidate lineage is missing".into()))?;
         let mut state = curator.load_state()?;
         state.skills.remove("build");
         curator.save_state(&state)?;
-
+        drop(failing);
+        drop(detector);
+        let log = JsonlChangeLog::new(log_path)?;
         SkillCandidateDetector::new(curator.clone())
+            .with_operations(operations.clone())
             .detect(&typed, &log)
             .await?;
-        let restored = curator
-            .skill("build")?
-            .ok_or_else(|| ReactError::Other("candidate lifecycle was not restored".into()))?;
+        let restored = curator.skill("build")?.ok_or_else(|| {
+            ReactError::Other("pending candidate lifecycle was not restored".into())
+        })?;
         assert_eq!(
             restored.lifecycle,
             super::super::curator::SkillLifecycle::Candidate
@@ -1813,6 +2241,44 @@ mod tests {
             curator.candidate_authority("build")?.as_deref(),
             Some(authority.as_str())
         );
+        assert!(
+            operations
+                .pending(Some(CANDIDATE_OPERATION_KIND))?
+                .is_empty()
+        );
+        assert_eq!(log.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settled_candidate_history_does_not_recreate_removed_current_lifecycle() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let curator = Curator::new(
+            CuratorConfig::default(),
+            directory.path().join("curator.json"),
+        );
+        let typed = TypedMemoryStore::new(Arc::new(InMemoryStore::new()));
+        let log = JsonlChangeLog::new(directory.path().join("changes.jsonl"))?;
+        put_workflow_observations(&typed, 0, 3).await?;
+        let detector = SkillCandidateDetector::new(curator.clone()).test_wired()?;
+        detector.detect(&typed, &log).await?;
+        let operations = operations_of(&detector)?;
+        assert!(
+            operations
+                .pending(Some(CANDIDATE_OPERATION_KIND))?
+                .is_empty()
+        );
+        let before = log.len();
+        let mut state = curator.load_state()?;
+        state.skills.remove("build");
+        curator.save_state(&state)?;
+        drop(detector);
+        let restarted = SkillCandidateDetector::new(curator.clone()).with_operations(operations);
+        let report = restarted.detect(&typed, &log).await?;
+        assert!(report.new_candidates.is_empty());
+        assert!(report.reinforced.is_empty());
+        assert!(curator.skill("build")?.is_none());
+        assert_eq!(log.len(), before);
         Ok(())
     }
 
@@ -1826,7 +2292,7 @@ mod tests {
         let typed = TypedMemoryStore::new(Arc::new(InMemoryStore::new()));
         let log = JsonlChangeLog::new(directory.path().join("changes.jsonl"))?;
         put_workflow_observations(&typed, 0, 3).await?;
-        let detector = SkillCandidateDetector::new(curator.clone());
+        let detector = SkillCandidateDetector::new(curator.clone()).test_wired()?;
         detector.detect(&typed, &log).await?;
         assert!(curator.promote_to_draft("build")?);
 
@@ -1862,6 +2328,7 @@ mod tests {
 
         assert!(
             SkillCandidateDetector::new(curator.clone())
+                .test_wired()?
                 .detect(&typed, &log)
                 .await
                 .is_err()
@@ -1882,7 +2349,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_candidate_with_debugging_lesson() {
+    async fn test_candidate_with_debugging_lesson() -> Result<()> {
         let store = Arc::new(InMemoryStore::new());
         let typed = TypedMemoryStore::new(store);
         let log = NullChangeLog::default();
@@ -1899,12 +2366,11 @@ mod tests {
                     ),
                     dl_meta("cargo-check"),
                 )
-                .await
-                .unwrap();
+                .await?;
         }
 
-        let detector = test_detector();
-        let report = detector.detect(&typed, &log).await.unwrap();
+        let detector = test_detector()?;
+        let report = detector.detect(&typed, &log).await?;
 
         assert_eq!(report.new_candidates.len(), 1);
         assert_eq!(
@@ -1912,6 +2378,7 @@ mod tests {
             MemoryType::DebuggingLesson
         );
         assert_eq!(report.new_candidates[0].topic, "cargo-check");
+        Ok(())
     }
 
     #[test]

@@ -40,6 +40,52 @@ fn reject_cancelled(ctx: &ToolContext, tool_name: &str) -> Result<()> {
     }
 }
 
+async fn admit_host_tool_effect(
+    context: &ToolContext,
+    tool: &dyn Tool,
+    parameters: &ToolParameters,
+    admission: Option<&ToolAdmissionFn<'_>>,
+) -> Result<()> {
+    reject_cancelled(context, tool.name())?;
+    if let Some(check) = admission {
+        check(tool)?;
+    }
+    if let Some(scope) = context.tool_execution_scope.as_ref() {
+        let args = serde_json::to_value(parameters)?;
+        let direct;
+        let invocation = if let Some(invocation) = context.canonical_invocation.as_deref() {
+            if invocation.name != tool.name() || invocation.args != args {
+                return Err(ToolError::AccessDenied {
+                    path: tool.name().to_string(),
+                    reason: "Final tool invocation differs from the selected physical attempt"
+                        .into(),
+                }
+                .into());
+            }
+            invocation
+        } else {
+            // Direct standalone ToolManager consumers have no pipeline
+            // rewrites; their actual selected name/parameters are canonical.
+            direct = echo_core::agent::ToolInvocation {
+                requested_name: tool.name().to_string(),
+                requested_args: args.clone(),
+                name: tool.name().to_string(),
+                args,
+                rewrites: Vec::new(),
+            };
+            &direct
+        };
+        scope.before_effect(context, invocation).await?;
+        // The asynchronous host operation may outlive a cancellation or
+        // policy change. Recheck both before the lazy tool future is polled.
+        reject_cancelled(context, tool.name())?;
+        if let Some(check) = admission {
+            check(tool)?;
+        }
+    }
+    reject_cancelled(context, tool.name())
+}
+
 async fn acquire_permit(
     semaphore: &Arc<Semaphore>,
     ctx: &ToolContext,
@@ -139,6 +185,34 @@ async fn await_started_execution(
                 _ => Err(ToolError::Timeout(tool_name.to_string()).into()),
             }
         }
+    }
+}
+
+async fn scope_tool_execution<'a>(
+    ctx: &'a ToolContext,
+    future: impl std::future::Future<Output = Result<ToolResult>> + Send + 'a,
+) -> Result<ToolResult> {
+    let Some(scope) = ctx.delegation_scope.as_ref() else {
+        return future.await;
+    };
+    let runtime = ctx.external_run_context();
+    let mut result = None;
+    let scoped = scope
+        .scope_execution(
+            &runtime,
+            Box::pin(async {
+                result = Some(future.await);
+                Ok(())
+            }),
+        )
+        .await;
+    match (result, scoped) {
+        (Some(Err(original)), _) => Err(original),
+        (Some(Ok(value)), Ok(())) => Ok(value),
+        (_, Err(error)) => Err(error),
+        (None, Ok(())) => Err(ReactError::Other(
+            "host tool scope did not poll the original execution".into(),
+        )),
     }
 }
 
@@ -355,12 +429,13 @@ pub struct ToolManager {
     // and invocation guards on typed unknown/unwind, with no second limit.
     started_resources: Arc<echo_core::agent::admission::KeyedExecutionAdmission>,
     tools: DashMap<String, Arc<dyn Tool>>,
+    shared_catalog: Option<SharedToolCatalog>,
     registration_lock: parking_lot::Mutex<()>,
     #[cfg(test)]
     registration_observer: Option<Arc<dyn Fn(RegistrationObservation) + Send + Sync>>,
     config: ToolExecutionConfig,
     native_execution_admission:
-        RwLock<Option<Arc<dyn echo_core::tools::NativeExecutionResourceAdmission>>>,
+        Arc<RwLock<Option<Arc<dyn echo_core::tools::NativeExecutionResourceAdmission>>>>,
     /// Write/execute semaphore (limits concurrent write/execute tools).
     semaphore: Option<Arc<Semaphore>>,
     /// Read semaphore (higher limit for concurrent read-only tools).
@@ -373,11 +448,27 @@ pub struct ToolManager {
     /// version is bumped so that the next read rebuilds from the live tool set.
     definitions_version: AtomicU64,
     /// Context-scoped cache for successful read-only tool results.
-    result_cache: RwLock<HashMap<ToolResultCacheKey, (ToolResult, std::time::Instant)>>,
+    result_cache: Arc<RwLock<HashMap<ToolResultCacheKey, (ToolResult, std::time::Instant)>>>,
     /// Every non-read call invalidates at entry and exit. A read may publish
     /// its result only if this epoch is unchanged since its cache lookup.
-    result_cache_epoch: AtomicU64,
-    budget_metrics: ToolBudgetMetrics,
+    result_cache_epoch: Arc<AtomicU64>,
+    budget_metrics: Arc<ToolBudgetMetrics>,
+}
+
+struct SharedToolCatalog {
+    manager: Arc<ToolManager>,
+    original: std::sync::Weak<dyn Tool>,
+    local: Arc<dyn Tool>,
+}
+
+impl SharedToolCatalog {
+    fn select(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+        if self.original.ptr_eq(&Arc::downgrade(&tool)) {
+            self.local.clone()
+        } else {
+            tool
+        }
+    }
 }
 
 #[cfg(test)]
@@ -623,9 +714,10 @@ impl Tool for ToolSearchTool {
 
 impl ToolManager {
     pub fn get_openai_tools(&self) -> Vec<ToolDefinition> {
-        let current_version = self.definitions_version.load(Ordering::Acquire);
-        let dynamic_version = self.tools.iter().fold(0_u64, |revision, entry| {
-            revision.wrapping_add(entry.value().schema_revision())
+        let catalog = self.catalog_owner();
+        let current_version = catalog.definitions_version.load(Ordering::Acquire);
+        let dynamic_version = catalog.tools.iter().fold(0_u64, |revision, entry| {
+            revision.wrapping_add(self.select_tool(entry.value().clone()).schema_revision())
         });
         let cache_key = (current_version, dynamic_version);
         if let Some(ref cached) = *self.cached_definitions.read()
@@ -634,16 +726,7 @@ impl ToolManager {
             return cached.1.clone();
         }
         // Version mismatch or cache empty — rebuild.
-        let mut definitions: Vec<ToolDefinition> = self
-            .tools
-            .iter()
-            .map(|entry| ToolDefinition::from_tool(&**entry.value()))
-            .collect();
-        // Sort by tool name to ensure deterministic order for prefix caching.
-        // This enables LLM provider-side prefix caching (OpenAI, DeepSeek, Anthropic)
-        // because consecutive requests with the same tool definitions share a stable
-        // cacheable prefix: system prompt → sorted tool definitions → conversation history.
-        definitions.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+        let definitions = self.get_tool_definitions();
         *self.cached_definitions.write() = Some((cache_key, definitions.clone()));
         definitions
     }
@@ -816,6 +899,10 @@ impl ToolManager {
     }
 
     fn invalidate_cache(&self) {
+        if let Some(shared) = self.shared_catalog.as_ref() {
+            shared.manager.invalidate_cache();
+            return;
+        }
         self.definitions_version.fetch_add(1, Ordering::Release);
         self.invalidate_result_cache();
         // No need to clear cached_definitions — version mismatch will trigger
@@ -844,18 +931,19 @@ impl ToolManager {
                 echo_core::agent::admission::KeyedExecutionAdmission::default(),
             ),
             tools: DashMap::new(),
+            shared_catalog: None,
             registration_lock: parking_lot::Mutex::new(()),
             #[cfg(test)]
             registration_observer: None,
             semaphore: None,
             read_semaphore: None,
             config: ToolExecutionConfig::default(),
-            native_execution_admission: RwLock::new(None),
+            native_execution_admission: Arc::new(RwLock::new(None)),
             cached_definitions: RwLock::new(None),
             definitions_version: AtomicU64::new(0),
-            result_cache: RwLock::new(HashMap::new()),
-            result_cache_epoch: AtomicU64::new(0),
-            budget_metrics: ToolBudgetMetrics::default(),
+            result_cache: Arc::new(RwLock::new(HashMap::new())),
+            result_cache_epoch: Arc::new(AtomicU64::new(0)),
+            budget_metrics: Arc::new(ToolBudgetMetrics::default()),
         }
     }
 
@@ -871,18 +959,79 @@ impl ToolManager {
                 echo_core::agent::admission::KeyedExecutionAdmission::default(),
             ),
             tools: DashMap::new(),
+            shared_catalog: None,
             registration_lock: parking_lot::Mutex::new(()),
             #[cfg(test)]
             registration_observer: None,
             semaphore,
             read_semaphore,
             config,
-            native_execution_admission: RwLock::new(None),
+            native_execution_admission: Arc::new(RwLock::new(None)),
             cached_definitions: RwLock::new(None),
             definitions_version: AtomicU64::new(0),
-            result_cache: RwLock::new(HashMap::new()),
-            result_cache_epoch: AtomicU64::new(0),
-            budget_metrics: ToolBudgetMetrics::default(),
+            result_cache: Arc::new(RwLock::new(HashMap::new())),
+            result_cache_epoch: Arc::new(AtomicU64::new(0)),
+            budget_metrics: Arc::new(ToolBudgetMetrics::default()),
+        }
+    }
+
+    /// 捕获同一执行 owner 的工具视图。注册表可局部重绑上下文工具；物理
+    /// 配额、UNKNOWN保活、原生准入与缓存失效权威仍与原 manager 共用。
+    pub fn fork_execution_view(&self) -> Self {
+        let catalog = self.catalog_owner();
+        let _registration = catalog.registration_lock.lock();
+        let mut view = Self::new_with_config(self.config.clone());
+        for tool in catalog.tools.iter() {
+            view.tools.insert(
+                tool.key().clone(),
+                self.select_tool(Arc::clone(tool.value())),
+            );
+        }
+        view.started_resources = Arc::clone(&self.started_resources);
+        view.semaphore = self.semaphore.clone();
+        view.read_semaphore = self.read_semaphore.clone();
+        *view.native_execution_admission.write() = self.native_execution_admission.read().clone();
+        view.result_cache = Arc::clone(&self.result_cache);
+        view.result_cache_epoch = Arc::clone(&self.result_cache_epoch);
+        view.budget_metrics = Arc::clone(&self.budget_metrics);
+        view
+    }
+
+    /// Share live registrations and execution limits, with one Agent-owned
+    /// implementation selected only while the exact shared registration is live.
+    #[doc(hidden)]
+    pub fn with_local_registration(
+        self: &Arc<Self>,
+        original: Arc<dyn Tool>,
+        local: Arc<dyn Tool>,
+    ) -> Self {
+        let mut view = Self::new_with_config(self.config.clone());
+        view.started_resources = self.started_resources.clone();
+        view.semaphore = self.semaphore.clone();
+        view.read_semaphore = self.read_semaphore.clone();
+        view.native_execution_admission = self.native_execution_admission.clone();
+        view.result_cache = self.result_cache.clone();
+        view.result_cache_epoch = self.result_cache_epoch.clone();
+        view.budget_metrics = self.budget_metrics.clone();
+        view.shared_catalog = Some(SharedToolCatalog {
+            manager: self.clone(),
+            original: Arc::downgrade(&original),
+            local,
+        });
+        view
+    }
+
+    fn catalog_owner(&self) -> &Self {
+        match self.shared_catalog.as_ref() {
+            Some(shared) => shared.manager.catalog_owner(),
+            None => self,
+        }
+    }
+
+    fn select_tool(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+        match self.shared_catalog.as_ref() {
+            Some(shared) => shared.select(shared.manager.select_tool(tool)),
+            None => tool,
         }
     }
 
@@ -925,6 +1074,9 @@ impl ToolManager {
 
     /// Register one tool without replacing an existing canonical name.
     pub fn try_register(&self, tool: Box<dyn Tool>) -> Result<()> {
+        if let Some(shared) = self.shared_catalog.as_ref() {
+            return shared.manager.try_register(tool);
+        }
         validate_schema(tool.as_ref())?;
         let _registration = self.registration_lock.lock();
         let name = tool.name().to_string();
@@ -944,6 +1096,9 @@ impl ToolManager {
 
     /// Atomically register a batch, rejecting internal or existing collisions.
     pub fn try_register_tools(&self, tools: Vec<Box<dyn Tool>>) -> Result<()> {
+        if let Some(shared) = self.shared_catalog.as_ref() {
+            return shared.manager.try_register_tools(tools);
+        }
         let _registration = self.registration_lock.lock();
         let mut names = std::collections::HashSet::with_capacity(tools.len());
         for tool in &tools {
@@ -973,6 +1128,9 @@ impl ToolManager {
 
     /// Explicitly replace a tool and return the displaced implementation.
     pub fn replace(&self, tool: Box<dyn Tool>) -> Option<Arc<dyn Tool>> {
+        if let Some(shared) = self.shared_catalog.as_ref() {
+            return shared.manager.replace(tool).map(|tool| shared.select(tool));
+        }
         let _registration = self.registration_lock.lock();
         let old = self.tools.insert(tool.name().to_string(), Arc::from(tool));
         #[cfg(test)]
@@ -982,6 +1140,12 @@ impl ToolManager {
     }
 
     pub fn unregister(&self, tool_name: &str) -> Option<Arc<dyn Tool>> {
+        if let Some(shared) = self.shared_catalog.as_ref() {
+            return shared
+                .manager
+                .unregister(tool_name)
+                .map(|tool| shared.select(tool));
+        }
         let _registration = self.registration_lock.lock();
         let tool = self.tools.remove(tool_name).map(|(_, v)| v);
         if tool.is_some() {
@@ -991,7 +1155,12 @@ impl ToolManager {
     }
 
     pub fn list_tools(&self) -> Vec<String> {
-        let mut tools: Vec<String> = self.tools.iter().map(|e| e.key().clone()).collect();
+        let mut tools: Vec<String> = self
+            .catalog_owner()
+            .tools
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
         tools.sort();
         tools
     }
@@ -1005,7 +1174,7 @@ impl ToolManager {
     ///
     /// Called by the agent builder at setup time after selecting a sandbox manager.
     pub fn apply_sandbox(&self, sandbox: Arc<dyn SandboxExecutor>) {
-        for entry in &self.tools {
+        for entry in &self.catalog_owner().tools {
             entry.value().set_sandbox(sandbox.clone());
         }
     }
@@ -1015,7 +1184,7 @@ impl ToolManager {
         &self,
         resolver: Arc<dyn ScriptExecutionProfileResolver>,
     ) {
-        for entry in &self.tools {
+        for entry in &self.catalog_owner().tools {
             entry
                 .value()
                 .set_script_execution_profile_resolver(resolver.clone());
@@ -1027,9 +1196,10 @@ impl ToolManager {
     /// The DashMap reference is released before this method returns, so callers
     /// may hold the handle across `.await` without blocking registry mutation.
     pub fn get_tool(&self, tool_name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools
+        self.catalog_owner()
+            .tools
             .get(tool_name)
-            .map(|entry| Arc::clone(entry.value()))
+            .map(|entry| self.select_tool(Arc::clone(entry.value())))
     }
 
     #[cfg(test)]
@@ -1042,6 +1212,10 @@ impl ToolManager {
     // 与所有registry mutation共用原锁，避免工具已发布但cache epoch尚未更新。
     // owned Arc和epoch只在此同步配对；返回前释放锁，任何validator/permit/执行均在锁外。
     fn get_tool_with_cache_epoch(&self, tool_name: &str) -> Result<(Arc<dyn Tool>, u64)> {
+        if let Some(shared) = self.shared_catalog.as_ref() {
+            let (tool, epoch) = shared.manager.get_tool_with_cache_epoch(tool_name)?;
+            return Ok((shared.select(tool), epoch));
+        }
         #[cfg(test)]
         if self.registration_lock.is_locked() {
             self.observe_registration(RegistrationObservation::Selection { contended: true });
@@ -1056,9 +1230,12 @@ impl ToolManager {
 
     pub fn get_tool_definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions: Vec<ToolDefinition> = self
+            .catalog_owner()
             .tools
             .iter()
-            .map(|entry| ToolDefinition::from_tool(&**entry.value()))
+            .map(|entry| {
+                ToolDefinition::from_tool(self.select_tool(entry.value().clone()).as_ref())
+            })
             .collect();
         definitions.sort_by(|a, b| a.function.name.cmp(&b.function.name));
         definitions
@@ -1069,11 +1246,12 @@ impl ToolManager {
         &self,
         available: &[echo_core::llm::ModelInputModality],
     ) -> std::collections::HashSet<String> {
-        self.tools
+        self.catalog_owner()
+            .tools
             .iter()
             .filter(|entry| {
-                !entry
-                    .value()
+                !self
+                    .select_tool(entry.value().clone())
                     .required_input_modalities_owned()
                     .iter()
                     .all(|required| available.contains(required))
@@ -1197,7 +1375,9 @@ impl ToolManager {
         // fails: tools may have partially applied an external side effect.
         let (cache_key, read_cache_epoch, _write_cache_guard) = if is_read {
             (
-                result_cache_key(tool_name, &parameters, ctx),
+                tool.cache_read_result()
+                    .then(|| result_cache_key(tool_name, &parameters, ctx))
+                    .flatten(),
                 Some(observed_result_cache_epoch),
                 None,
             )
@@ -1211,7 +1391,9 @@ impl ToolManager {
             return Ok(result);
         }
 
-        let _permit = if is_read {
+        let _permit = if tool.is_execution_supervisor() {
+            None
+        } else if is_read {
             if let Some(sem) = &self.read_semaphore {
                 Some(acquire_permit(sem, ctx, tool_name).await?)
             } else {
@@ -1255,9 +1437,8 @@ impl ToolManager {
             }
             let attempt_context = &attempt_context;
             let execution = async {
-                if let Some(check) = admission {
-                    check(tool.as_ref())?;
-                }
+                admit_host_tool_effect(attempt_context, tool.as_ref(), &parameters, admission)
+                    .await?;
                 physical.unsettled = drain_started;
                 if drain_started {
                     let timeout = (self.config.timeout_ms > 0 && !tool.manages_own_timeout())
@@ -1286,7 +1467,10 @@ impl ToolManager {
                         .await
                 }
             };
-            let result = cancel_aware(execution, ctx, tool_name, drain_started).await;
+            let result = scope_tool_execution(attempt_context, async {
+                cancel_aware(execution, ctx, tool_name, drain_started).await
+            })
+            .await;
             physical.unsettled =
                 drain_started && matches!(&result, Err(ReactError::ExecutionNotSettled { .. }));
 
@@ -1443,7 +1627,9 @@ impl ToolManager {
 
         let (cache_key, read_cache_epoch, _write_cache_guard) = if is_read {
             (
-                result_cache_key(tool_name, &parameters, ctx),
+                tool.cache_read_result()
+                    .then(|| result_cache_key(tool_name, &parameters, ctx))
+                    .flatten(),
                 Some(observed_result_cache_epoch),
                 None,
             )
@@ -1457,7 +1643,9 @@ impl ToolManager {
             return Ok(result);
         }
 
-        let _permit = if is_read {
+        let _permit = if tool.is_execution_supervisor() {
+            None
+        } else if is_read {
             if let Some(sem) = &self.read_semaphore {
                 Some(acquire_permit(sem, ctx, tool_name).await?)
             } else {
@@ -1504,9 +1692,8 @@ impl ToolManager {
             let consume_stream = async {
                 use futures::StreamExt;
 
-                if let Some(check) = admission {
-                    check(tool.as_ref())?;
-                }
+                admit_host_tool_effect(attempt_context, tool.as_ref(), &parameters, admission)
+                    .await?;
                 physical.unsettled = drain_started;
 
                 let mut stream = tool
@@ -1526,11 +1713,25 @@ impl ToolManager {
                             terminal_result = Some(result);
                             completed.store(true, Ordering::Release);
                         }
-                        event @ ToolStreamEvent::Output { .. } => {
+                        ToolStreamEvent::Output { channel, chunk } => {
                             output_forwarded = true;
+                            if let Some(scope) = attempt_context.tool_execution_scope.as_ref()
+                                && let Err(error) =
+                                    scope.stream_output(attempt_context, channel, &chunk).await
+                            {
+                                tracing::warn!(
+                                    tool = %tool_name,
+                                    call_id = ?attempt_context.call_id,
+                                    error = %error,
+                                    "tool output persistence observer failed; continuing the physical stream"
+                                );
+                            }
                             if let Some(tx) = event_tx.as_ref()
                                 && delivery_failure.is_none()
-                                && tx.send(event).await.is_err()
+                                && tx
+                                    .send(ToolStreamEvent::Output { channel, chunk })
+                                    .await
+                                    .is_err()
                             {
                                 let error: ReactError = ToolError::ExecutionFailed {
                                     tool: tool_name.to_string(),
@@ -1608,7 +1809,10 @@ impl ToolManager {
                     consume_stream.await
                 }
             };
-            let result = cancel_aware(execution, ctx, tool_name, drain_started).await;
+            let result = scope_tool_execution(attempt_context, async {
+                cancel_aware(execution, ctx, tool_name, drain_started).await
+            })
+            .await;
             physical.unsettled =
                 drain_started && matches!(&result, Err(ReactError::ExecutionNotSettled { .. }));
 
@@ -1682,7 +1886,14 @@ impl ToolManager {
             return None;
         }
         cache.retain(|_, (_, created)| created.elapsed() < TOOL_RESULT_CACHE_TTL);
-        cache.get(key).map(|(result, _)| result.clone())
+        cache.get(key).map(|(result, _)| {
+            let mut cached = result.clone();
+            cached.metadata.insert(
+                "framework_result_source".to_string(),
+                "read_cache".to_string(),
+            );
+            cached
+        })
     }
 
     fn store_cached_result(
@@ -5007,3 +5218,136 @@ mod remote_failure_retry_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod execution_view_tests {
+    use super::*;
+    #[test]
+    fn execution_view_reuses_physical_quota_and_cache_invalidation_owner() {
+        let original = ToolManager::new_with_config(ToolExecutionConfig {
+            max_concurrency: Some(1),
+            max_read_concurrency: Some(2),
+            ..Default::default()
+        });
+        let view = original.fork_execution_view();
+        assert!(
+            original
+                .semaphore
+                .as_ref()
+                .zip(view.semaphore.as_ref())
+                .is_some_and(|(original, view)| Arc::ptr_eq(original, view))
+        );
+        assert!(
+            original
+                .read_semaphore
+                .as_ref()
+                .zip(view.read_semaphore.as_ref())
+                .is_some_and(|(original, view)| Arc::ptr_eq(original, view))
+        );
+        assert!(Arc::ptr_eq(
+            &original.started_resources,
+            &view.started_resources
+        ));
+        assert!(Arc::ptr_eq(&original.result_cache, &view.result_cache));
+        original.result_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(view.result_cache_epoch.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod invocation_scope_tests {
+    use super::*;
+    use echo_core::tools::{DelegationScope, ExternalRunContext};
+    use futures::future::BoxFuture;
+    tokio::task_local! { static ACTUAL_TOOL_SCOPE: (); }
+    struct Scope;
+    impl DelegationScope for Scope {
+        fn admit<'a>(
+            &'a self,
+            _: &'a Value,
+            _: &'a ExternalRunContext,
+        ) -> BoxFuture<'a, Result<Arc<dyn DelegationScope>>> {
+            Box::pin(async { Ok(Arc::new(Self) as Arc<dyn DelegationScope>) })
+        }
+        fn scope_execution<'a>(
+            &'a self,
+            _: &'a ExternalRunContext,
+            future: BoxFuture<'a, Result<()>>,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { ACTUAL_TOOL_SCOPE.scope((), future).await })
+        }
+    }
+    struct ScopedTool;
+    impl Tool for ScopedTool {
+        fn name(&self) -> &str {
+            "scoped_creation_probe"
+        }
+        fn description(&self) -> &str {
+            "checks scope at the original eager Tool method boundary"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{}})
+        }
+        fn execute(&self, _: ToolParameters) -> BoxFuture<'_, Result<ToolResult>> {
+            Box::pin(async { Err(ReactError::Other("invocation context required".into())) })
+        }
+        fn execute_with_context<'a>(
+            &'a self,
+            _: ToolParameters,
+            _: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<ToolResult>> {
+            let created_in_scope = ACTUAL_TOOL_SCOPE.try_with(|_| ()).is_ok();
+            Box::pin(async move {
+                if !created_in_scope || ACTUAL_TOOL_SCOPE.try_with(|_| ()).is_err() {
+                    return Err(ReactError::Other(
+                        "tool future was created or polled outside its original invocation scope"
+                            .into(),
+                    ));
+                }
+                Ok(ToolResult::success("original scope"))
+            })
+        }
+    }
+    #[tokio::test]
+    async fn owned_tool_entry_reinstalls_invocation_scope_before_eager_creation_for_both_paths()
+    -> Result<()> {
+        for streaming in [false, true] {
+            let manager = Arc::new(ToolManager::new());
+            manager.register(Box::new(ScopedTool));
+            let result = tokio::spawn(async move {
+                assert!(ACTUAL_TOOL_SCOPE.try_with(|_| ()).is_err());
+                let ctx = ToolContext {
+                    delegation_scope: Some(Arc::new(Scope)),
+                    ..Default::default()
+                };
+                if streaming {
+                    manager
+                        .execute_tool_stream_with_context_draining_started(
+                            "scoped_creation_probe",
+                            ToolParameters::new(),
+                            &ctx,
+                            None,
+                        )
+                        .await
+                } else {
+                    manager
+                        .execute_tool_with_context_draining_started(
+                            "scoped_creation_probe",
+                            ToolParameters::new(),
+                            &ctx,
+                        )
+                        .await
+                }
+            })
+            .await
+            .map_err(|error| ReactError::Other(error.to_string()))??;
+            assert!(result.success, "{}", result.output);
+            assert_eq!(result.output, "original scope");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "tool_before_effect_tests.rs"]
+mod tool_before_effect_tests;

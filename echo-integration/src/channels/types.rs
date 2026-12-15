@@ -327,6 +327,33 @@ impl Drop for ChannelDeliveryPermit {
 }
 
 /// Message to be sent to an IM platform
+#[async_trait::async_trait]
+pub trait OutboundSendObserver: std::fmt::Debug + Send + Sync {
+    fn delivery_key(&self) -> Option<&str> {
+        None
+    }
+    fn is_control(&self) -> bool {
+        false
+    }
+    /// Persist admission before the original send begins. Failure admits no send.
+    async fn started(&self) -> Result<bool>;
+    /// Recheck after queue/token waits, immediately before network admission.
+    async fn before_network(&self) -> Result<bool> {
+        Ok(true)
+    }
+    /// Observe the original sender result; an error does not prove no effect.
+    async fn finished(&self, outcome: OutboundSendOutcome) -> Result<()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundSendOutcome {
+    NotSent,
+    Accepted,
+    Rejected,
+    Unknown,
+}
+
+/// Message to be sent to an IM platform
 #[derive(Debug, Clone)]
 pub struct OutboundMessage {
     /// Target channel
@@ -341,6 +368,8 @@ pub struct OutboundMessage {
     pub reply_to: Option<String>,
     /// Message attachments
     pub attachments: Vec<MessageAttachment>,
+    /// Optional caller-owned receipt observer, carried with this exact message.
+    pub send_observer: Option<Arc<dyn OutboundSendObserver>>,
     /// Process-local generation authority used by framework channel delivery.
     #[doc(hidden)]
     pub(super) delivery_fence: Option<ChannelDeliveryFence>,
@@ -360,6 +389,7 @@ impl OutboundMessage {
             text: text.into(),
             reply_to: None,
             attachments: Vec::new(),
+            send_observer: None,
             delivery_fence: None,
         }
     }
@@ -437,6 +467,29 @@ pub trait MessageHandler: Send + Sync {
     ) -> Result<BoxStream<'a, Result<OutboundMessage>>> {
         let out = self.handle(msg).await?;
         Ok(futures::stream::once(async move { Ok(out) }).boxed())
+    }
+
+    /// Report the original stream setup result separately from its later output.
+    /// Session wrappers forward this notification from their inner handler;
+    /// it does not create a second input receipt or completion authority.
+    async fn handle_stream_with_admission<'a>(
+        &'a self,
+        msg: InboundMessage,
+        cancel: CancellationToken,
+        admitted: tokio::sync::oneshot::Sender<Result<()>>,
+    ) -> Result<BoxStream<'a, Result<OutboundMessage>>> {
+        match self.handle_stream_with_cancel(msg, cancel).await {
+            Ok(stream) => {
+                let _ = admitted.send(Ok(()));
+                Ok(stream)
+            }
+            Err(error) => {
+                if let Err(result) = admitted.send(Err(error)) {
+                    result?;
+                }
+                Ok(futures::stream::empty().boxed())
+            }
+        }
     }
 
     /// Whether this handler settles a driven Turn after session cancellation.
@@ -558,6 +611,7 @@ pub enum ChannelTransportEvidence {
     FeishuWebSocketHandshake,
     LocalWebhookListener,
     WeixinAuthenticatedPoll,
+    WecomSubscribed,
 }
 
 /// A latest-value observation. It neither admits work nor schedules retries.

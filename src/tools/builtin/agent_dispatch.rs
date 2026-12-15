@@ -50,6 +50,34 @@ impl ParentContextFactory {
     }
 }
 
+/// The owning ToolManager stores this dispatch tool. Retaining its original
+/// factory here would make ToolManager -> tool -> factory -> ToolManager a
+/// resource cycle. Public factories remain ordinary owned context builders;
+/// only the tool's private registration points weakly back to its owner.
+#[derive(Clone)]
+struct ParentContextSource {
+    tool_manager: std::sync::Weak<crate::tools::ToolManager>,
+    context: Arc<tokio::sync::Mutex<crate::compression::ContextManager>>,
+    store: Option<Arc<dyn crate::memory::Store>>,
+}
+
+impl ParentContextSource {
+    fn capture(&self) -> crate::error::Result<Arc<ParentContextFactory>> {
+        let tool_manager =
+            self.tool_manager
+                .upgrade()
+                .ok_or_else(|| ToolError::ExecutionFailed {
+                    tool: "agent_tool".to_string(),
+                    message: "parent tool manager owner has retired".to_string(),
+                })?;
+        Ok(Arc::new(ParentContextFactory {
+            tool_manager,
+            context: self.context.clone(),
+            store: self.store.clone(),
+        }))
+    }
+}
+
 pub struct AgentDispatchTool {
     executor: Arc<SubagentExecutor>,
     parent_agent: String,
@@ -66,7 +94,7 @@ pub struct AgentDispatchTool {
     cancel: Arc<tokio::sync::Mutex<Option<CancellationToken>>>,
     /// Optional factory for building parent context at dispatch time.
     /// When set, explicit Fork mode can inherit filtered conversation history.
-    parent_context_factory: Option<Arc<ParentContextFactory>>,
+    parent_context_factory: Option<ParentContextSource>,
     /// Snapshot of available subagents exposed to the LLM through the tool schema.
     catalog: Arc<std::sync::RwLock<Vec<crate::agent::subagent::SubagentDefinition>>>,
     catalog_revision: Arc<AtomicU64>,
@@ -104,7 +132,11 @@ impl AgentDispatchTool {
 
     /// Create with a parent context factory for context inheritance.
     pub fn with_parent_context(mut self, factory: Arc<ParentContextFactory>) -> Self {
-        self.parent_context_factory = Some(factory);
+        self.parent_context_factory = Some(ParentContextSource {
+            tool_manager: Arc::downgrade(&factory.tool_manager),
+            context: factory.context.clone(),
+            store: factory.store.clone(),
+        });
         self
     }
 
@@ -140,11 +172,18 @@ impl AgentDispatchTool {
             && c.trace_sink.is_none()
             && c.delegation_policy.is_none()
             && c.resource_guards.is_empty()
+            && c.delegation_scope.is_none()
         {
             return None;
         }
         Some(ExternalRunContext {
             conversation_id: c.conversation_id.clone(),
+            delegation_scope: c.delegation_scope.clone(),
+            agent_session_id: c.agent_session_id.clone(),
+            parent_conversation_id: c.parent_conversation_id.clone(),
+            parent_turn_id: c.parent_turn_id.clone(),
+            parent_message_id: c.parent_message_id.clone(),
+            agent_session_resume: c.agent_session_resume,
             run_id: c.run_id.clone(),
             turn_id: c.turn_id.clone(),
             execution_id: Some(format!("agent_tool-{}", uuid::Uuid::new_v4())),
@@ -157,7 +196,14 @@ impl AgentDispatchTool {
             cancel: c.cancel.clone(),
             trace_sink: c.trace_sink.clone(),
             delegation_policy: c.delegation_policy,
-            resource_guards: c.resource_guards.clone(),
+            resource_guards: c
+                .resource_guards
+                .iter()
+                .filter(|guard| {
+                    !guard.retains::<crate::agent::subagent::executor::SubagentSessionLease>()
+                })
+                .cloned()
+                .collect(),
             // The child's lineage is stamped below from the invoking
             // context's own lineage — the parent's value must not leak.
             subagent_lineage: None,
@@ -189,7 +235,14 @@ impl AgentDispatchTool {
         let executor = self.executor.clone();
         let parent_agent = self.parent_agent.clone();
         let cancel_handle = self.cancel.clone();
-        let factory = self.parent_context_factory.clone();
+        // Tool invocation accepts the parent's current resources before the
+        // returned future is first polled. They remain owned through actual
+        // dispatch completion, even when the parent Agent is dropped meanwhile.
+        let factory = self
+            .parent_context_factory
+            .as_ref()
+            .map(ParentContextSource::capture)
+            .transpose();
         let mut runtime_context = Self::runtime_context_from_tool_ctx(ctx);
         let active_message = ctx.and_then(|context| context.active_message.clone());
         // Owned parent lineage values for stamping the child's identity
@@ -236,10 +289,43 @@ impl AgentDispatchTool {
         };
 
         Box::pin(async move {
+            let factory = factory?;
             let agent_name = parameters
                 .get("agent_name")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ToolError::MissingParameter("agent_name".to_string()))?;
+
+            let agent_session_resume = parameters
+                .get("session_id")
+                .is_some_and(|value| !value.is_null());
+            let session_id = match parameters.get("session_id") {
+                None | Some(Value::Null) => format!("agent_session-{}", uuid::Uuid::new_v4()),
+                Some(Value::String(id))
+                    if id
+                        .strip_prefix("agent_session-")
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) =>
+                {
+                    id.clone()
+                }
+                Some(_) => {
+                    return Ok(ToolResult::error(
+                        "session_id must be the agent_session UUID identity returned by an earlier child invocation",
+                    ));
+                }
+            };
+            let context = runtime_context.get_or_insert_with(ExternalRunContext::default);
+            context.parent_conversation_id = context.conversation_id.take();
+            context.parent_turn_id = context.turn_id.take();
+            context.parent_message_id = context.message_id.take();
+            context.agent_session_id = Some(session_id.clone());
+            context.agent_session_resume = agent_session_resume;
+            context.conversation_id = Some(session_id.clone());
+            let child_execution_id = context
+                .execution_id
+                .get_or_insert_with(|| format!("agent_tool-{}", uuid::Uuid::new_v4()))
+                .clone();
+            context.turn_id = Some(child_execution_id.clone());
+            context.message_id = Some(child_execution_id.clone());
 
             // Stamp the child's lineage from the invoking context: the parent
             // path chains (`root/<parent>/<child>`), and the parent's own
@@ -268,12 +354,25 @@ impl AgentDispatchTool {
                     run_id: context.run_id.clone(),
                     parent_agent: Some(parent_agent.clone()),
                     parent_execution_id: parent_execution_id.clone(),
+                    parent_tool_call_id: parent_call_id.clone(),
                     parent_event_id,
                     agent_path: Some(format!("{parent_path}/{agent_name}")),
                     task_id: None,
                     attempt: None,
                     plan_revision: None,
                 });
+            }
+
+            if agent_session_resume
+                && runtime_context
+                    .as_ref()
+                    .and_then(|context| context.delegation_scope.as_ref())
+                    .is_none()
+                && !executor.registry().contains_session(&session_id).await
+            {
+                return Ok(ToolResult::error(
+                    "child session does not exist in the original owner",
+                ));
             }
 
             let task = parameters
@@ -328,8 +427,8 @@ impl AgentDispatchTool {
             // only exist on dispatch_fork today).
             let registered = executor
                 .registry()
-                .resolve_registration(agent_name)
-                .await
+                .resolve_session_registration(agent_name, Some(&session_id))
+                .await?
                 .ok_or_else(|| ToolError::ExecutionFailed {
                     tool: "agent_tool".to_string(),
                     message: format!("Subagent '{agent_name}' is not registered"),
@@ -460,7 +559,8 @@ impl AgentDispatchTool {
                         }
                         Ok(ToolResult::success(
                             json!({
-                                "status": "started",
+                                "status": "accepted",
+                                "session_id": session_id,
                                 "execution_id": execution_id,
                                 "agent_name": agent_name,
                             })
@@ -478,7 +578,7 @@ impl AgentDispatchTool {
             } else {
                 match executor.dispatch_registered(req, registered).await {
                     Ok(result) => {
-                        info!(target_agent = %agent_name, "Subagent completed successfully");
+                        info!(target_agent = %agent_name, outcome = %result.outcome.status.as_str(), "Subagent invocation settled");
                         debug!(
                             target_agent = %agent_name,
                             summary = %result.outcome.summary,
@@ -487,7 +587,21 @@ impl AgentDispatchTool {
                         );
                         let outcome = result.outcome.status.as_str().to_string();
                         Ok(match serialize_parent_result(&result.outcome) {
-                            Ok(output) => ToolResult::success(output).with_effect(
+                            Ok(output) => ToolResult::success({
+                                let mut value: Value = serde_json::from_str(&output)?;
+                                if let Some(object) = value.as_object_mut() {
+                                    object.insert("session_id".into(), json!(session_id));
+                                    object.insert("execution_id".into(), json!(child_execution_id));
+                                    if !result.delegated_invocations.is_empty() {
+                                        object.insert(
+                                            "delegated_invocations".into(),
+                                            serde_json::to_value(&result.delegated_invocations)?,
+                                        );
+                                    }
+                                }
+                                value.to_string()
+                            })
+                            .with_effect(
                                 echo_core::tools::ToolEffect::SubagentRun {
                                     agent_name: agent_name.to_string(),
                                     task: task.to_string(),
@@ -557,8 +671,8 @@ impl Tool for AgentDispatchTool {
          the Subagent needs shared background from this session. Set background=true \
          to start the Subagent without blocking (returns started + execution_id; \
          completion arrives via events / chat note). One call delegates one bounded \
-         task. When the host provides a formal task planner, use that planner for \
-         coordinated, dependent, or parallel multi-task work. Synchronous completion returns a \
+         task. Use the formal task planner only when explicitly choosing enforced dependencies, \
+         node acceptance, controlled retries or resumable orchestration. Ordinary Todo work and delegation do not require a task graph. Synchronous completion returns a \
          JSON result with status, summary, artifacts, evidence, remaining_work, \
          and evidence. Use only agent_name values listed in the schema.\n\
          The Subagent's result is not visible to the user — summarize it in your reply to the user.\n\
@@ -572,6 +686,10 @@ impl Tool for AgentDispatchTool {
     /// parallel batch timeout so it doesn't dominate the batch budget and
     /// prematurely cancel peers; it has its own per-dispatch timeout instead
     /// (see `SubagentExecutor` default 600s).
+    fn is_execution_supervisor(&self) -> bool {
+        true
+    }
+
     fn exempt_from_batch_timeout(&self) -> bool {
         true
     }
@@ -624,6 +742,10 @@ impl Tool for AgentDispatchTool {
                     "type": "string",
                     "description": "Specific task description to assign to the Subagent. Write its natural-language prose in the user's current language, then include relevant paths, scope, constraints, and required result format."
                 },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional child session identity returned by an earlier invocation. Reuse it for related follow-up work with the same Agent context; omit to start an independent child session."
+                },
                 "mode": {
                     "type": "string",
                     "enum": ["sync", "fork", "teammate", "team"],
@@ -636,7 +758,7 @@ impl Tool for AgentDispatchTool {
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "Optional. When true, start the Subagent without blocking this turn; returns {status:\"started\", execution_id, agent_name}. Also true when the target role declares is_background."
+                    "description": "Optional. When true, start the Subagent without blocking this turn; returns {status:\"accepted\", session_id, execution_id, agent_name}. Also true when the target role declares is_background."
                 }
             },
             "required": ["agent_name", "task"]
@@ -670,6 +792,69 @@ mod tests {
     use crate::testing::{FailingMockAgent, MockAgent, MockAgentFailure};
     use echo_core::llm::types::{ContentPart, Message};
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn accepted_dispatch_retains_parent_context_before_poll_and_rejects_retired_owner()
+    -> crate::error::Result<()> {
+        let parent = crate::agent::ReactAgentBuilder::new()
+            .model("parent-context-owner-test")
+            .enable_tools()
+            .store(Arc::new(crate::memory::InMemoryStore::new()))
+            .build()?;
+        let weak_tools = Arc::downgrade(parent.tool_manager());
+        let registry = Arc::new(SubagentRegistry::new());
+        registry
+            .register(
+                SubagentDefinition::new("reader", "actual accepted invocation"),
+                Box::new(MockAgent::new("reader").with_response("## Summary\ncomplete")),
+            )
+            .await;
+        let tool = AgentDispatchTool::new(
+            Arc::new(SubagentExecutor::new(
+                registry,
+                SubagentExecutorConfig::default(),
+            )),
+            "parent",
+            CancellationToken::new(),
+        )
+        .with_parent_context(Arc::new(ParentContextFactory {
+            tool_manager: parent.tool_manager().clone(),
+            context: parent.context().clone(),
+            store: parent.store().cloned(),
+        }));
+        let parameters = [
+            ("agent_name".to_string(), json!("reader")),
+            ("task".to_string(), json!("finish the accepted invocation")),
+        ]
+        .into_iter()
+        .collect::<ToolParameters>();
+        let accepted = tool.execute(parameters.clone());
+        drop(parent);
+        assert!(
+            weak_tools.upgrade().is_some(),
+            "accepted unpolled dispatch lost its parent tools"
+        );
+        let result = accepted.await?;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            weak_tools.upgrade().is_none(),
+            "completed dispatch retained its parent tools"
+        );
+        let retired =
+            tool.execute(parameters)
+                .await
+                .err()
+                .ok_or_else(|| ToolError::ExecutionFailed {
+                    tool: "agent_tool".into(),
+                    message: "retired parent was silently accepted".into(),
+                })?;
+        assert!(
+            retired
+                .to_string()
+                .contains("parent tool manager owner has retired")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn readonly_dispatch_uses_distinct_real_calls_instead_of_result_cache_replay()
@@ -1584,13 +1769,40 @@ mod tests {
                 }))
                 .build()?;
             let original_execution_gate = Arc::clone(&agent.execution_mutex).lock_owned().await;
+            let actual_tools = Arc::clone(agent.tool_manager());
+            // A factory-backed session owns this concrete Agent. The fixture
+            // keeps only its actual execution gate and tool registry so a late
+            // registration still races the original locked snapshot boundary.
+            // No prebuilt Agent capability or independent parent window is used.
+            let original_agent = Arc::new(std::sync::Mutex::new(Some(agent)));
+            let factory_entered = Arc::clone(&entered);
             registry
-                .register(
-                    SubagentDefinition::new("queued-scope", "shared queued child"),
-                    Box::new(QueuedScopeAgent {
-                        inner: agent,
-                        entered: Arc::clone(&entered),
-                    }),
+                .register_factory(
+                    SubagentDefinition::new("queued-scope", "factory-owned queued child"),
+                    Arc::new(crate::agent::subagent::FnAgentFactory::new(move || {
+                        let original_agent = Arc::clone(&original_agent);
+                        let entered = Arc::clone(&factory_entered);
+                        Box::pin(async move {
+                            let agent = original_agent
+                                .lock()
+                                .map_err(|_| {
+                                    crate::error::ReactError::Other(
+                                        "queued fixture factory unavailable".into(),
+                                    )
+                                })?
+                                .take()
+                                .ok_or_else(|| {
+                                    crate::error::ReactError::Other(
+                                        "queued fixture factory consumed twice".into(),
+                                    )
+                                })?;
+                            Ok(Box::new(QueuedScopeAgent {
+                                inner: agent,
+                                entered,
+                            })
+                                as Box<dyn crate::agent::Agent>)
+                        })
+                    })),
                 )
                 .await;
             let target = if mode == "team" {
@@ -1653,11 +1865,7 @@ mod tests {
                     .map_err(|error| crate::error::ReactError::Other(error.to_string()))?
                     .is_empty()
             );
-            let shared = registry
-                .get_agent("queued-scope")
-                .await
-                .ok_or_else(|| crate::error::ReactError::Other("shared agent missing".into()))?;
-            shared.register_tool(Box::new(ScopeProbeTool {
+            actual_tools.register(Box::new(ScopeProbeTool {
                 name: "late_scope_write",
                 calls: Arc::clone(&writes),
             }));
@@ -2432,6 +2640,297 @@ mod tests {
         if !has_file {
             return Err("subagent message lost file attachment".to_string());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod parent_call_lineage_tests {
+    use super::*;
+    use crate::agent::subagent::{
+        FnAgentFactory, SubagentDefinition, SubagentExecutorConfig, SubagentHookContext,
+        SubagentHookRegistry, SubagentHooks, SubagentRegistry, SubagentRetryDecision,
+    };
+    use crate::testing::{MockAgent, MockAgentStep};
+    use echo_core::agent::Agent;
+    use echo_core::tools::DelegationScope;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ActualParentCall {
+        call: String,
+        parent_execution: String,
+        child_execution: String,
+        session: String,
+    }
+    #[derive(Clone)]
+    struct CaptureOriginalParentCall {
+        seen: Arc<Mutex<Vec<ActualParentCall>>>,
+        parallel_admission: Option<Arc<tokio::sync::Barrier>>,
+    }
+    impl DelegationScope for CaptureOriginalParentCall {
+        fn admit<'a>(
+            &'a self,
+            _definition: &'a Value,
+            child: &'a ExternalRunContext,
+        ) -> BoxFuture<'a, crate::error::Result<Arc<dyn DelegationScope>>> {
+            Box::pin(async move {
+                let fail = |message: &str| crate::error::ReactError::Other(message.into());
+                let lineage = child
+                    .subagent_lineage
+                    .as_ref()
+                    .ok_or_else(|| fail("actual child lineage missing"))?;
+                let record = ActualParentCall {
+                    call: lineage
+                        .parent_tool_call_id
+                        .clone()
+                        .ok_or_else(|| fail("original parent call missing before factory"))?,
+                    parent_execution: lineage
+                        .parent_execution_id
+                        .clone()
+                        .ok_or_else(|| fail("original parent execution missing"))?,
+                    child_execution: child
+                        .execution_id
+                        .clone()
+                        .ok_or_else(|| fail("actual child execution missing"))?,
+                    session: child
+                        .agent_session_id
+                        .clone()
+                        .ok_or_else(|| fail("actual child session missing"))?,
+                };
+                self.seen
+                    .lock()
+                    .map_err(|_| fail("parent call observation unavailable"))?
+                    .push(record);
+                if let Some(barrier) = self.parallel_admission.as_ref() {
+                    barrier.wait().await;
+                }
+                Ok(Arc::new(self.clone()) as Arc<dyn DelegationScope>)
+            })
+        }
+    }
+    fn parent_context(call: &str, scope: Arc<dyn DelegationScope>) -> ToolContext {
+        ToolContext {
+            call_id: Some(call.into()),
+            conversation_id: Some("original-parent-conversation".into()),
+            run_id: Some("original-parent-run".into()),
+            turn_id: Some("original-parent-turn".into()),
+            execution_id: Some("original-parent-execution".into()),
+            message_id: Some("original-parent-message".into()),
+            delegation_scope: Some(scope),
+            ..Default::default()
+        }
+    }
+    fn parameters(session: Option<&str>) -> ToolParameters {
+        let mut parameters: ToolParameters = [
+            ("agent_name".into(), json!("same-role")),
+            ("task".into(), json!("bounded original work")),
+        ]
+        .into_iter()
+        .collect();
+        if let Some(session) = session {
+            parameters.insert("session_id".into(), json!(session));
+        }
+        parameters
+    }
+    fn result_value(result: ToolResult) -> crate::error::Result<Value> {
+        if !result.success {
+            return Err(crate::error::ReactError::Other(format!(
+                "original dispatch failed: {}",
+                result.output
+            )));
+        }
+        let value: Value = serde_json::from_str(&result.output)?;
+        if value.get("status").and_then(Value::as_str) != Some("completed") {
+            return Err(crate::error::ReactError::Other(format!(
+                "actual child invocation did not complete: {value}"
+            )));
+        }
+        Ok(value)
+    }
+    #[tokio::test]
+    async fn parallel_same_role_dispatches_admit_their_exact_parent_tool_calls_before_factories()
+    -> crate::error::Result<()> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let factories = Arc::new(AtomicUsize::new(0));
+        let scope = Arc::new(CaptureOriginalParentCall {
+            seen: seen.clone(),
+            parallel_admission: Some(Arc::new(tokio::sync::Barrier::new(2))),
+        });
+        let registry = Arc::new(SubagentRegistry::new());
+        let count = factories.clone();
+        registry
+            .register_factory(
+                SubagentDefinition::new("same-role", "parallel original role"),
+                Arc::new(FnAgentFactory::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async {
+                        Ok(
+                            Box::new(MockAgent::new("same-role").with_response("original result"))
+                                as Box<dyn Agent>,
+                        )
+                    })
+                })),
+            )
+            .await;
+        let manager = crate::tools::ToolManager::new();
+        manager.register(Box::new(AgentDispatchTool::new(
+            Arc::new(SubagentExecutor::new(
+                registry,
+                SubagentExecutorConfig::default(),
+            )),
+            "parent",
+            CancellationToken::new(),
+        )));
+        let a = parent_context("original-call-A", scope.clone());
+        let b = parent_context("original-call-B", scope);
+        let (a, b) = tokio::join!(
+            manager.execute_tool_with_context("agent_tool", parameters(None), &a),
+            manager.execute_tool_with_context("agent_tool", parameters(None), &b)
+        );
+        let a = result_value(a?)?;
+        let b = result_value(b?)?;
+        let seen = seen
+            .lock()
+            .map_err(|_| crate::error::ReactError::Other("parent calls unavailable".into()))?;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(factories.load(Ordering::SeqCst), 2);
+        for (call, result) in [("original-call-A", a), ("original-call-B", b)] {
+            let actual = seen
+                .iter()
+                .find(|record| record.call == call)
+                .ok_or_else(|| {
+                    crate::error::ReactError::Other(
+                        "parallel parent call was replaced by another same-role call".into(),
+                    )
+                })?;
+            assert_eq!(actual.parent_execution, "original-parent-execution");
+            assert_eq!(
+                result.get("execution_id").and_then(Value::as_str),
+                Some(actual.child_execution.as_str())
+            );
+            assert_eq!(
+                result.get("session_id").and_then(Value::as_str),
+                Some(actual.session.as_str())
+            );
+        }
+        assert_ne!(
+            seen.first().map(|record| &record.child_execution),
+            seen.get(1).map(|record| &record.child_execution)
+        );
+        Ok(())
+    }
+    struct RetryOriginalOnce;
+    #[async_trait::async_trait]
+    impl SubagentHooks for RetryOriginalOnce {
+        async fn on_failure(
+            &self,
+            context: &SubagentHookContext,
+            _: &str,
+        ) -> SubagentRetryDecision {
+            if context.attempt == 1 {
+                SubagentRetryDecision::Retry { delay_secs: 0 }
+            } else {
+                SubagentRetryDecision::Fail
+            }
+        }
+    }
+    #[tokio::test]
+    async fn retry_retains_parent_call_while_continued_session_gets_the_new_actual_call()
+    -> crate::error::Result<()> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let factories = Arc::new(AtomicUsize::new(0));
+        let scope = Arc::new(CaptureOriginalParentCall {
+            seen: seen.clone(),
+            parallel_admission: None,
+        });
+        let registry = Arc::new(SubagentRegistry::new());
+        let child = MockAgent::new("same-role")
+            .with_responses(["original retry result", "original continued result"])
+            .with_event_script(vec![MockAgentStep::Failure(
+                crate::error::ReactError::Other("controlled original source failure".into()),
+            )]);
+        let observed_child = child.clone();
+        let count = factories.clone();
+        registry
+            .register_factory(
+                SubagentDefinition::new("same-role", "original retry role"),
+                Arc::new(FnAgentFactory::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let child = child.clone();
+                    Box::pin(async move { Ok(Box::new(child) as Box<dyn Agent>) })
+                })),
+            )
+            .await;
+        let mut hooks = SubagentHookRegistry::new();
+        hooks.register(Arc::new(RetryOriginalOnce));
+        let manager = crate::tools::ToolManager::new();
+        manager.register(Box::new(AgentDispatchTool::new(
+            Arc::new(SubagentExecutor::with_hooks(
+                registry,
+                SubagentExecutorConfig::default(),
+                hooks,
+            )),
+            "parent",
+            CancellationToken::new(),
+        )));
+        let first_context = parent_context("original-parent-call", scope.clone());
+        let first = result_value(
+            manager
+                .execute_tool_with_context("agent_tool", parameters(None), &first_context)
+                .await?,
+        )?;
+        let session = first
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                crate::error::ReactError::Other("original returned session missing".into())
+            })?;
+        let next_context = parent_context("continued-parent-call", scope);
+        let next = result_value(
+            manager
+                .execute_tool_with_context("agent_tool", parameters(Some(session)), &next_context)
+                .await?,
+        )?;
+        let seen = seen
+            .lock()
+            .map_err(|_| crate::error::ReactError::Other("parent calls unavailable".into()))?;
+        assert_eq!(
+            seen.len(),
+            3,
+            "first attempt, same-call retry, and new explicit continued invocation"
+        );
+        let first_seen = seen
+            .first()
+            .ok_or_else(|| crate::error::ReactError::Other("original admission missing".into()))?;
+        let retry_seen = seen
+            .get(1)
+            .ok_or_else(|| crate::error::ReactError::Other("retry admission missing".into()))?;
+        assert_eq!(
+            first_seen, retry_seen,
+            "controlled retry must not mint another parent tool call or producer"
+        );
+        let next_seen = seen
+            .get(2)
+            .ok_or_else(|| crate::error::ReactError::Other("continued admission missing".into()))?;
+        assert_eq!(next_seen.call, "continued-parent-call");
+        assert_eq!(next_seen.session, first_seen.session);
+        assert_ne!(next_seen.child_execution, first_seen.child_execution);
+        assert_eq!(
+            next.get("session_id").and_then(Value::as_str),
+            Some(session)
+        );
+        assert_eq!(
+            factories.load(Ordering::SeqCst),
+            1,
+            "same child session keeps its actual original factory instance"
+        );
+        assert_eq!(
+            observed_child.invocation_contexts().len(),
+            3,
+            "one controlled failure, one retry, one explicit continued call"
+        );
         Ok(())
     }
 }
