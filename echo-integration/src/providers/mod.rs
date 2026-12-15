@@ -1,16 +1,23 @@
+//! LLM wire protocol adapters.
+//!
+//! Each protocol owns a directory: [`chat`] (Chat Completions), [`responses`],
+//! and [`anthropic`]. Shared transport, configuration, native message projection
+//! and model-capability thinking translation live at this level. Protocol
+//! adapters translate their own wire fields and do not switch dialects by
+//! provider name, model alias, or endpoint URL.
+
 pub mod anthropic;
-pub mod anthropic_cache;
+pub mod chat;
 pub(crate) mod client;
 pub mod config;
 pub(crate) mod native_message;
-pub mod openai;
 pub mod responses;
-pub mod thinking_translate;
+pub mod thinking;
 
+pub use anthropic::AnthropicCachePlan;
 pub use anthropic::AnthropicClient;
-pub use anthropic_cache::AnthropicCachePlan;
+pub use chat::OpenAiClient;
 pub use config::{LlmConfig, SourcedLlmConfig, resolve_protocol_endpoint};
-pub use openai::OpenAiClient;
 pub use responses::ResponsesClient;
 
 // 三协议都通过各自实际请求构造器运行同一连续增长合同，不接触外部模型。

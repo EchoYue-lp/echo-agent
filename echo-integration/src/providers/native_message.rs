@@ -176,3 +176,50 @@ pub(crate) fn output_source(
         phase: phase.map(ToString::to_string),
     }
 }
+
+/// 只保存端点指纹，避免把 URL 中的凭证或查询参数写入消息。
+pub(super) fn endpoint_fingerprint(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(url.as_bytes()))
+}
+
+/// 判定私有推理的回放边界。配置名称和端点必须同时一致。
+pub(super) fn same_origin(
+    message: &Message,
+    protocol: LlmApiProtocol,
+    provider: &str,
+    endpoint: &str,
+) -> bool {
+    message.provider_response.as_ref().is_some_and(|record| {
+        record.protocol == protocol
+            && record.provider == provider
+            && record
+                .request_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            && record.replay.endpoint.as_deref() == Some(endpoint)
+    })
+}
+
+/// 只有完整响应可以产生可回传私有载荷的来源。部分观察与原始错误不附加回放资格。
+pub(super) fn bind_stream_origin(
+    stream: futures::stream::BoxStream<
+        'static,
+        echo_core::error::Result<echo_core::llm::ChatChunk>,
+    >,
+    endpoint_url: &str,
+) -> futures::stream::BoxStream<'static, echo_core::error::Result<echo_core::llm::ChatChunk>> {
+    use futures::StreamExt;
+    let endpoint = endpoint_fingerprint(endpoint_url);
+    stream
+        .map(move |mut result| {
+            if let Ok(chunk) = &mut result
+                && chunk.finish_reason.is_some()
+                && let Some(record) = &mut chunk.delta.provider_response
+            {
+                record.replay.endpoint = Some(endpoint.clone());
+            }
+            result
+        })
+        .boxed()
+}

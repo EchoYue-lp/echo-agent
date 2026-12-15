@@ -1352,6 +1352,7 @@ async fn original_critic_failure_keeps_owner_through_metadata_save_and_late_canc
     ] {
         let root = tempfile::tempdir()?;
         let metadata = ProviderResponseMetadata {
+            replay: Default::default(),
             protocol: crate::llm::LlmApiProtocol::ChatCompletions,
             provider: "r04-critic-fixture".into(),
             request_id: Some("r04-critic-response".into()),

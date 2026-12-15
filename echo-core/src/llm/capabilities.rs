@@ -516,6 +516,9 @@ impl ThinkingProfile {
     }
 }
 
+mod controls;
+pub use controls::{ChatControls, MessageControls};
+
 // ── ModelProfile ─────────────────────────────────────────────────────
 
 /// Higher-level model information combining provider capabilities with

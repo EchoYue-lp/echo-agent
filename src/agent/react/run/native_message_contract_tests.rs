@@ -3832,6 +3832,7 @@ mod metadata_runtime_r01 {
 
     fn observation(request: &str, stop: &str) -> ProviderResponseMetadata {
         ProviderResponseMetadata {
+            replay: Default::default(),
             protocol: LlmApiProtocol::ChatCompletions,
             provider: "r01-fixture-provider".into(),
             request_id: Some(request.into()),

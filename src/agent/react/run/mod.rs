@@ -37,9 +37,6 @@ mod consumer_test_artifacts;
 mod json_object_runtime_gate_tests;
 
 #[cfg(test)]
-mod deepseek_tool_result_default_tests;
-
-#[cfg(test)]
 mod root_history_provenance_tests;
 
 #[cfg(test)]

@@ -578,16 +578,24 @@ async fn reject_foreign_observation(config: &LlmConfig, history: &[Message]) -> 
 
 #[tokio::test]
 async fn responses_late_native_source_survives_react_file_cold_and_next_http_once() -> Result<()> {
+    replay_after_tool_and_restore("openai", "gpt-4.1", assert_wire).await
+}
+
+async fn replay_after_tool_and_restore(
+    provider: &str,
+    model: &str,
+    check_wire: fn(&Value) -> Result<()>,
+) -> Result<()> {
     let base = super::consumer_test_artifacts::root()?;
     let directory = tempfile::Builder::new()
         .prefix("late-native-root-")
         .tempdir_in(base)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let config = LlmConfig::for_provider(
-        "openai",
+        provider,
         format!("http://{}/v1/responses", listener.local_addr()?),
         "fixture-only-not-live",
-        "gpt-4.1",
+        model,
         LlmApiProtocol::Responses,
     )?;
     let wire = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -649,7 +657,7 @@ async fn responses_late_native_source_survives_react_file_cold_and_next_http_onc
         reject_foreign_observation(&config, &restored).await?;
         let actual_wire = wire.lock().map_err(error)?.clone();
         assert_eq!(actual_wire.len(), 3, "冲突必须在真实 HTTP 连接前拒绝");
-        for request in actual_wire.iter().skip(1) { assert_wire(request)?; }
+        for request in actual_wire.iter().skip(1) { check_wire(request)?; }
         Ok(())
     }.await;
     server.stop.cancel();

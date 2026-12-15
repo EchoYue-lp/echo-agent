@@ -335,10 +335,41 @@ impl From<&str> for Role {
 
 // ── Conversation Messages ─────────────────────────────────────────────────────
 
+/// 协议回放所需的原生字段。按条目 ID 和段索引定位，不复制正文、工具参数或推理。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseReplay {
+    /// 配置端点的单向指纹。供应商更换地址时不得继续发送原私有载荷。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub items: std::collections::BTreeMap<String, ResponseItemMetadata>,
+    /// Chat 的拒答文本由原有 content 投影承载。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refusal: bool,
+}
+
+impl ResponseReplay {
+    fn is_empty(&self) -> bool {
+        self.endpoint.is_none() && self.items.is_empty() && !self.refusal
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseItemMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub annotations: std::collections::BTreeMap<u32, Vec<serde_json::Value>>,
+}
+
 /// 同一供应商响应的原始观察；不授予模型能力、正文批准或执行终态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderResponseMetadata {
+    #[serde(default, skip_serializing_if = "ResponseReplay::is_empty")]
+    pub replay: ResponseReplay,
     pub protocol: crate::llm::LlmApiProtocol,
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

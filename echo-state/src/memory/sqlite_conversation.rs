@@ -5993,6 +5993,38 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn native_replay_metadata_survives_sqlite_projection() -> Result<()> {
+        let database = SqliteDatabase::open_in_memory(
+            DatabaseKind::Workspace,
+            "replay-test",
+            Some("workspace"),
+        )?;
+        let store = SqliteConversationStore::from_database(database.clone())?;
+        store
+            .create_conversation(new_conversation("replay"))
+            .await?;
+        let mut msg = echo_core::llm::types::Message::assistant("引用🙂".into());
+        msg.provider_response = Some(serde_json::from_value(serde_json::json!({
+            "protocol":"responses","provider":"origin","request_id":"r","status":"completed",
+            "replay":{"endpoint":"endpoint-hash","items":{"m":{"status":"completed","annotations":{
+                "0":[{"type":"url_citation","title":"来源","url":"https://example.org","start_index":0,"end_index":2}]
+            }}}}
+        }))?);
+        let stored = crate::memory::project_message("replay", &msg)?;
+        store.save_messages("replay", &[stored]).await?;
+        drop(store);
+        let reopened = SqliteConversationStore::from_database(database)?;
+        let rows = reopened.get_messages("replay").await?;
+        let restored = crate::memory::restore_messages(&rows)?;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored.first().and_then(|m| m.provider_response.as_ref()),
+            msg.provider_response.as_ref()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn native_text_content_envelope_preserves_public_round_trip() -> Result<()> {
         use crate::memory::{restore_message, transcript_projection_message_digest};
         let database = SqliteDatabase::open_in_memory(
