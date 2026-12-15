@@ -21,6 +21,7 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
+pub mod auth;
 pub mod bot_qr;
 mod reply;
 #[cfg(test)]
