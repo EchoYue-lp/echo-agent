@@ -116,9 +116,25 @@ mod tests {
 
     #[test]
     fn generic_encoding_keeps_unchecked_number_validation() {
-        let invalid = serde_json::Value::Number(serde_json::Number::from_string_unchecked(
-            "not-a-json-number".to_string(),
-        ));
+        // Reproduce the arbitrary-precision number wire format without using
+        // serde_json's version-specific, hidden NumberTestingExt constructor.
+        #[derive(Serialize)]
+        #[serde(rename = "$serde_json::private::Number")]
+        struct UncheckedNumber {
+            #[serde(rename = "$serde_json::private::Number")]
+            raw: &'static str,
+        }
+
+        let valid = UncheckedNumber {
+            raw: "123456789012345678901",
+        };
+        assert_eq!(
+            canonical_json_bytes(&valid).ok().as_deref(),
+            Some(b"123456789012345678901".as_slice())
+        );
+        let invalid = UncheckedNumber {
+            raw: "not-a-json-number",
+        };
         assert!(canonical_json_bytes(&invalid).is_err());
     }
 }
