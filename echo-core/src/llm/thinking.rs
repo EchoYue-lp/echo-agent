@@ -10,7 +10,7 @@
 //! | Anthropic effort | Claude 4.6 (Opus/Sonnet) | `effort` + `thinking:{type:"adaptive"}` | `low`/`medium`/`high`/`xhigh`/`max` |
 //! | Anthropic adaptive-only | Claude 4.7+ | no request field | model decides |
 //! | Qwen3 | Qwen3-* | `enable_thinking:bool` + `thinking_budget:int` | bool / int |
-//! | GLM effort | GLM-5.2+ | `reasoning_effort` (+ `thinking.type`) | effective `none`/`high`/`max` |
+//! | GLM effort | GLM-5.2 / 5.3 / 5.4 | `reasoning_effort` (+ `thinking.type`) | 5.2: none/high/max, 5.3 and 5.4: low/high/max |
 //! | Kimi | K3 / K2.7 / K2.6 | effort / model-managed / `thinking.type` | model-specific |
 //!
 //! Rather than leak vendor dialects through the framework, we expose ONE
@@ -178,6 +178,18 @@ impl ThinkingConfig {
             self,
             Self::Disabled | Self::Level(ThinkingLevel::None) | Self::Level(ThinkingLevel::Minimal)
         )
+    }
+
+    /// Canonical DeepSeek effort across Chat, Responses and Messages.
+    pub fn deepseek_effort(&self) -> &'static str {
+        match self {
+            Self::Disabled | Self::Level(ThinkingLevel::None) => "none",
+            _ => match self.to_reasoning_effort() {
+                Some("minimal" | "low") => "low",
+                Some("max") => "max",
+                _ => "high",
+            },
+        }
     }
 
     /// The GLM `thinking.type` value (`"enabled"` or `"disabled"`).

@@ -14,6 +14,9 @@ impl ResponsesClient {
         let effort = request.thinking.as_ref().and_then(|cfg| match cfg {
             ThinkingConfig::Disabled
             | ThinkingConfig::Level(echo_core::llm::ThinkingLevel::None) => Some("none"),
+            _ if protocol == ThinkingProtocol::DeepseekReasoningEffort => {
+                Some(cfg.deepseek_effort())
+            }
             _ => cfg.to_reasoning_effort(),
         });
         // 显式采样参数不能在thinking转换中静默消失；默认None继续沿模型默认。
@@ -61,7 +64,11 @@ impl ResponsesClient {
         if let Some(effort) = effort {
             object.insert(
                 "reasoning".to_string(),
-                json!({"effort":effort,"summary":"auto"}),
+                if protocol == ThinkingProtocol::DeepseekReasoningEffort {
+                    json!({"effort":effort})
+                } else {
+                    json!({"effort":effort,"summary":"auto"})
+                },
             );
         }
         if let Some(user_id) = request.user_id.as_ref() {

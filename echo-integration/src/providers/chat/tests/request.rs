@@ -126,3 +126,34 @@ async fn chat_direct_tool_image_is_not_silently_accepted() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn preset_thinking_rejects_unavailable_levels_and_auto_omits_fields() -> Result<()> {
+    use echo_core::llm::{ThinkingConfig, ThinkingLevel};
+    for (provider, model, invalid) in [
+        ("moonshot", "kimi-k3", ThinkingLevel::None),
+        ("moonshot", "kimi-k3.1-pro-highspeed", ThinkingLevel::Medium),
+        ("moonshot", "kimi-k2.7-code", ThinkingLevel::High),
+        ("moonshot", "kimi-k2.6", ThinkingLevel::Low),
+        ("zhipu", "glm-5.4", ThinkingLevel::None),
+        ("zhipu", "glm-5.3-flashx", ThinkingLevel::Medium),
+        ("zhipu", "glm-4.6", ThinkingLevel::Max),
+    ] {
+        let client = OpenAiClient::new(LlmConfig::for_provider(
+            provider,
+            "https://example.test/v1",
+            "key",
+            model,
+            LlmApiProtocol::ChatCompletions,
+        )?)?;
+        let mut request = ChatRequest::new(vec![Message::user("test".into())]);
+        for stream in [false, true] {
+            request.thinking = None;
+            let auto = client.request_body(&request, stream)?;
+            assert!(auto.get("thinking").is_none() && auto.get("reasoning_effort").is_none());
+            request.thinking = Some(ThinkingConfig::Level(invalid));
+            assert!(client.request_body(&request, stream).is_err(), "{model}");
+        }
+    }
+    Ok(())
+}

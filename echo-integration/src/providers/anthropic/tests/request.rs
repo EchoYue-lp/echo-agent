@@ -447,3 +447,47 @@ fn literal_stream_events_preserve_usage_tool_identity_and_partial_json() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn deepseek_messages_uses_enabled_and_output_config_without_budget()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use echo_core::llm::{ThinkingConfig, ThinkingLevel};
+    let cfg = crate::providers::LlmConfig::for_provider(
+        "deepseek",
+        "https://api.deepseek.com",
+        "fixture",
+        "deepseek-flash",
+        LlmApiProtocol::Anthropic,
+    )?;
+    assert_eq!(
+        cfg.base_url,
+        "https://api.deepseek.com/anthropic/v1/messages"
+    );
+    let client = AnthropicClient::with_base_url(&cfg.base_url, "fixture", &cfg.model)
+        .with_model_profile_resolver("deepseek", ModelProfileResolver::new());
+    for (level, effort) in [
+        (ThinkingLevel::None, None),
+        (ThinkingLevel::Minimal, Some("low")),
+        (ThinkingLevel::High, Some("high")),
+        (ThinkingLevel::Max, Some("max")),
+    ] {
+        let mut req = chat_request_with_user(None);
+        req.thinking = Some(ThinkingConfig::Level(level));
+        let body = serde_json::to_value(client.convert_request(&req)?)?;
+        assert_eq!(
+            body.pointer("/thinking/type").and_then(|v| v.as_str()),
+            Some(if effort.is_some() {
+                "enabled"
+            } else {
+                "disabled"
+            })
+        );
+        assert_eq!(
+            body.pointer("/output_config/effort")
+                .and_then(|v| v.as_str()),
+            effort
+        );
+        assert!(body.pointer("/thinking/budget_tokens").is_none());
+    }
+    Ok(())
+}

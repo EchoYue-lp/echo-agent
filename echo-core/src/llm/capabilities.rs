@@ -19,8 +19,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 /// Version of the conservative model facts compiled into this crate.
-pub const BUILT_IN_MODEL_FACTS_VERSION: &str = "echo-core-model-facts-2026-09-15";
-const BUILT_IN_MODEL_FACTS_OBSERVED_AT: u64 = 1_789_430_400;
+pub const BUILT_IN_MODEL_FACTS_VERSION: &str = "echo-core-model-facts-2026-12-15";
+const BUILT_IN_MODEL_FACTS_OBSERVED_AT: u64 = 1_797_292_800;
 
 // ── ProviderCapabilities ─────────────────────────────────────────────
 
@@ -167,7 +167,7 @@ impl ProviderCapabilities {
             // integration path. Keep that compatibility while making truly
             // unknown labels conservative.
             "deepseek" | "dashscope" | "qwen" | "aliyun" | "alibaba" | "modelstudio"
-            | "bailian" | "zhipu" | "moonshot" | "google" | "gemini" => {
+            | "bailian" | "zhipu" | "glm" | "moonshot" | "kimi" | "google" | "gemini" => {
                 Some(Self::openai_compatible())
             }
             _ => None,
@@ -180,7 +180,9 @@ impl ProviderCapabilities {
     pub fn built_in_for_protocol(name: &str, protocol: LlmApiProtocol) -> Option<Self> {
         let normalized = name.trim().to_ascii_lowercase();
         match protocol {
-            LlmApiProtocol::Anthropic => (normalized == "anthropic").then_some(Self::anthropic()),
+            LlmApiProtocol::Anthropic => {
+                matches!(normalized.as_str(), "anthropic" | "deepseek").then_some(Self::anthropic())
+            }
             LlmApiProtocol::ChatCompletions => {
                 if normalized == "deepseek" {
                     // DeepSeek Chat 当前仅支持 json_object；此标志专指原生 JSON Schema。
@@ -471,7 +473,7 @@ const DEEPSEEK_V4_LEVELS: &[ThinkingLevel] = &[
 ];
 const GLM_52_LEVELS: &[ThinkingLevel] =
     &[ThinkingLevel::None, ThinkingLevel::High, ThinkingLevel::Max];
-const KIMI_K3_LEVELS: &[ThinkingLevel] =
+const LOW_HIGH_MAX_LEVELS: &[ThinkingLevel] =
     &[ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::Max];
 const GEMINI_3_LEVELS: &[ThinkingLevel] = &[
     ThinkingLevel::Minimal,
@@ -590,12 +592,14 @@ pub fn infer_context_window(provider: &str, model_name: &str) -> Option<u32> {
         && (lower.starts_with("claude-fable-5")
             || lower.starts_with("claude-opus-4-8")
             || lower.starts_with("claude-sonnet-5"))
-        || provider == "deepseek" && lower.starts_with("deepseek-v4")
+        || provider == "deepseek" && (lower.starts_with("deepseek-v4") || lower == "deepseek-flash")
         || matches!(
             provider.as_str(),
             "dashscope" | "qwen" | "aliyun" | "alibaba"
         ) && (lower.starts_with("qwen3.7-max") || lower.starts_with("qwen3.7-plus"))
-        || provider == "zhipu" && lower.starts_with("glm-5.2")
+        || matches!(provider.as_str(), "zhipu" | "glm")
+            && (lower == "glm-5.2" || controls::requires_glm_effort(&lower))
+        || matches!(provider.as_str(), "moonshot" | "kimi") && controls::is_kimi_k3(&lower)
     {
         Some(1_000_000)
     } else if provider == "moonshot"
@@ -1652,8 +1656,18 @@ pub fn resolve_thinking_profile(
         return ThinkingProfile::new(T::AnthropicAdaptive, &[]);
     }
 
+    // Official model IDs remain usable behind a custom gateway. Keep explicit
+    // alternative transports ahead of these model defaults.
+    let deepseek = model == "deepseek-flash"
+        || model == "deepseek-v4"
+        || model.starts_with("deepseek-v4-")
+        || model.starts_with("deepseek-v4.");
     if api_protocol == LlmApiProtocol::Anthropic {
-        return ThinkingProfile::unknown();
+        return if deepseek && provider != "anthropic" {
+            ThinkingProfile::new(T::DeepseekReasoningEffort, DEEPSEEK_V4_LEVELS)
+        } else {
+            ThinkingProfile::unknown()
+        };
     }
 
     if is_ollama && api_protocol == LlmApiProtocol::ChatCompletions {
@@ -1675,36 +1689,40 @@ pub fn resolve_thinking_profile(
         return ThinkingProfile::new(T::OpenaiReasoningEffort, GPT_56_LEVELS);
     }
 
-    // DeepSeek Chat官方具名模型的默认事实；后续ExactModel/CallerOverride仍按原优先级覆盖。
-    if provider == "deepseek"
-        && model == "deepseek-flash"
-        && api_protocol == LlmApiProtocol::ChatCompletions
-    {
-        return ThinkingProfile::new(T::DeepseekReasoningEffort, DEEPSEEK_V4_LEVELS);
-    }
-
-    if model.starts_with("deepseek-v4") {
+    if deepseek {
         if is_dashscope && api_protocol == LlmApiProtocol::ChatCompletions {
             return ThinkingProfile::new(T::EnableThinkingFlag, TOGGLE_LEVELS);
         }
         return ThinkingProfile::new(T::DeepseekReasoningEffort, DEEPSEEK_V4_LEVELS);
     }
 
-    if let Some((major, minor)) = model_family_version(&model, "glm-")
-        && (major > 5 || (major == 5 && minor >= 2))
-        && api_protocol == LlmApiProtocol::ChatCompletions
-    {
-        return ThinkingProfile::new(T::GlmReasoningEffort, GLM_52_LEVELS);
-    }
-
-    if model.starts_with("kimi-k3") && api_protocol == LlmApiProtocol::ChatCompletions {
-        return ThinkingProfile::new(T::OpenaiReasoningEffort, KIMI_K3_LEVELS);
-    }
-    if model.starts_with("kimi-k2.7") {
-        return ThinkingProfile::new(T::ModelManaged, &[]);
-    }
-    if model.starts_with("kimi-k2.6") && api_protocol == LlmApiProtocol::ChatCompletions {
-        return ThinkingProfile::new(T::ThinkingType, TOGGLE_LEVELS);
+    if api_protocol == LlmApiProtocol::ChatCompletions {
+        if controls::requires_glm_effort(&model) {
+            return ThinkingProfile::new(T::GlmReasoningEffort, LOW_HIGH_MAX_LEVELS);
+        }
+        if model == "glm-5.2" || model.starts_with("glm-5.2-") {
+            return ThinkingProfile::new(T::GlmReasoningEffort, GLM_52_LEVELS);
+        }
+        if controls::is_kimi_k3(&model) {
+            return ThinkingProfile::new(T::OpenaiReasoningEffort, LOW_HIGH_MAX_LEVELS);
+        }
+        if model == "kimi-k2.7" || model.starts_with("kimi-k2.7-") {
+            return ThinkingProfile::new(T::ModelManaged, &[]);
+        }
+        if matches!(model.as_str(), "glm-5" | "glm-5-turbo" | "glm-5v-turbo")
+            || ["glm-4.5", "glm-4.6", "glm-4.7", "glm-5.1", "kimi-k2.6"]
+                .iter()
+                .any(|family| {
+                    model.strip_prefix(family).is_some_and(|tail| {
+                        tail.is_empty()
+                            || tail.starts_with('-')
+                            || tail == "v"
+                            || tail.starts_with("v-")
+                    })
+                })
+        {
+            return ThinkingProfile::new(T::ThinkingType, TOGGLE_LEVELS);
+        }
     }
 
     if model.starts_with("qwen3") && api_protocol == LlmApiProtocol::ChatCompletions {
@@ -1941,12 +1959,43 @@ mod tests {
     }
 
     #[test]
-    fn glm_support_starts_at_52() {
-        assert_eq!(chat_profile("zhipu", "glm-5.1").protocol, T::None);
-        assert_eq!(chat_profile("zhipu", "glm-4.6").protocol, T::None);
+    fn glm_toggle_and_effort_are_distinct() {
+        assert_eq!(chat_profile("zhipu", "glm-5.1").protocol, T::ThinkingType);
+        assert_eq!(chat_profile("zhipu", "glm-4.6").protocol, T::ThinkingType);
         let profile = chat_profile("zhipu", "glm-5.2");
         assert_eq!(profile.protocol, T::GlmReasoningEffort);
         assert_eq!(profile.levels, GLM_52_LEVELS);
+        for id in ["GLM-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"] {
+            assert_eq!(chat_profile("zhipu", id).levels, LOW_HIGH_MAX_LEVELS);
+        }
+        for id in [
+            "glm-4.5",
+            "GLM-4.6V",
+            "glm-4.7",
+            "glm-5",
+            "glm-5v-turbo",
+            "glm-5.1",
+        ] {
+            assert_eq!(chat_profile("zhipu", id).levels, TOGGLE_LEVELS);
+        }
+        for id in ["glm-5.30", "glm-6", "kimi-k30", "unknown"] {
+            assert!(chat_profile("custom", id).levels.is_empty());
+        }
+        for id in ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
+            assert_eq!(chat_profile("moonshot", id).levels, LOW_HIGH_MAX_LEVELS);
+        }
+        for protocol in [
+            LlmApiProtocol::ChatCompletions,
+            LlmApiProtocol::Anthropic,
+            LlmApiProtocol::Responses,
+        ] {
+            for id in ["deepseek-flash", "deepseek-v4-pro"] {
+                assert_eq!(
+                    resolve_thinking_profile("provider-custom", id, protocol, None).levels,
+                    DEEPSEEK_V4_LEVELS
+                );
+            }
+        }
     }
 
     #[test]
@@ -1955,7 +2004,10 @@ mod tests {
             chat_profile("deepseek", "deepseek-v4").protocol,
             T::DeepseekReasoningEffort
         );
-        assert_eq!(chat_profile("moonshot", "kimi-k3").levels, KIMI_K3_LEVELS);
+        assert_eq!(
+            chat_profile("moonshot", "kimi-k3").levels,
+            LOW_HIGH_MAX_LEVELS
+        );
         assert_eq!(
             chat_profile("moonshot", "kimi-k2.7-code").protocol,
             T::ModelManaged

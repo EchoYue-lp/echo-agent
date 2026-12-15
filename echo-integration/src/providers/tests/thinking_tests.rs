@@ -68,7 +68,7 @@ fn openai_max_is_not_collapsed_to_xhigh() -> echo_core::error::Result<()> {
 fn deepseek_uses_reasoning_effort_and_thinking_type_enabled() -> echo_core::error::Result<()> {
     // DeepSeek-V3.2+ uses BOTH reasoning_effort AND thinking:{type:"enabled"}
     // per the official API spec. The thinking.type toggle is the on/off
-    // switch; reasoning_effort controls intensity (high/max only).
+    // switch; reasoning_effort controls intensity (low/high/max).
     let r = translate(
         "deepseek-v4",
         "deepseek",
@@ -95,8 +95,7 @@ fn deepseek_uses_reasoning_effort_and_thinking_type_enabled() -> echo_core::erro
 fn deepseek_disabled_sends_thinking_type_disabled_no_reasoning_effort()
 -> echo_core::error::Result<()> {
     // When thinking is disabled, DeepSeek must use thinking:{type:"disabled"}
-    // WITHOUT reasoning_effort. Sending ANY reasoning_effort value (even
-    // "low") engages the thinking loop because the server maps low→high.
+    // without an effort value that could conflict with the explicit switch.
     let r = translate(
         "deepseek-v4-pro",
         "deepseek",

@@ -554,6 +554,36 @@ async fn chat_compat_http_user_files_and_thinking_dialects() -> Result<()> {
         .to_string();
     for (provider, model, thinking, expected) in [
         (
+            "moonshot",
+            "kimi-k3.1-pro",
+            ThinkingConfig::Level(ThinkingLevel::Low),
+            json!({"reasoning_effort":"low"}),
+        ),
+        (
+            "moonshot",
+            "kimi-k2.6",
+            ThinkingConfig::Disabled,
+            json!({"thinking":{"type":"disabled"}}),
+        ),
+        (
+            "zhipu",
+            "glm-5.4",
+            ThinkingConfig::Level(ThinkingLevel::Low),
+            json!({"reasoning_effort":"low","thinking":{"type":"enabled"}}),
+        ),
+        (
+            "zhipu",
+            "glm-4.7",
+            ThinkingConfig::Level(ThinkingLevel::High),
+            json!({"thinking":{"type":"enabled"}}),
+        ),
+        (
+            "deepseek",
+            "deepseek-flash",
+            ThinkingConfig::Level(ThinkingLevel::Max),
+            json!({"reasoning_effort":"max","thinking":{"type":"enabled"}}),
+        ),
+        (
             "deepseek",
             "deepseek-v4-pro",
             ThinkingConfig::Level(ThinkingLevel::Xhigh),
@@ -634,6 +664,18 @@ async fn chat_compat_http_user_files_and_thinking_dialects() -> Result<()> {
             let wire = requests.first().ok_or(LlmError::EmptyResponse)?;
             for (key, value) in expected.as_object().ok_or(LlmError::EmptyResponse)? {
                 assert_eq!(wire.get(key), Some(value));
+            }
+            for field in [
+                "thinking",
+                "reasoning_effort",
+                "enable_thinking",
+                "thinking_budget",
+            ] {
+                assert_eq!(
+                    wire.get(field),
+                    expected.get(field),
+                    "{provider}/{model} {field}"
+                );
             }
             assert!(wire.get("think").is_none());
             eprintln!("CHAT_HTTP_CAPTURE {provider}/{model} {wire}");

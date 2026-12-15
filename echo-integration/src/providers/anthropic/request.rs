@@ -581,6 +581,17 @@ pub(super) fn build_anthropic_thinking(
     };
     let disabled = matches!(cfg, C::Disabled | C::Level(L::None | L::Minimal));
     match thinking_protocol {
+        T::DeepseekReasoningEffort => {
+            if matches!(cfg, C::BudgetTokens(_)) {
+                return Err(invalid("an exact thinking budget is not supported").into());
+            }
+            let level = cfg.deepseek_effort();
+            let enabled = level != "none";
+            Ok((Some(AnthropicThinking {
+                block_type: if enabled { "enabled" } else { "disabled" },
+                budget_tokens: None,
+            }), enabled.then(|| level.into())))
+        }
         T::AnthropicThinkingBudget => {
             if disabled {
                 return Ok((Some(AnthropicThinking { block_type: "disabled", budget_tokens: None }), None));

@@ -310,3 +310,30 @@ fn disabled_responses_uses_reasoning_none() -> echo_core::error::Result<()> {
     assert!(body.get("thinking").is_none());
     Ok(())
 }
+
+#[test]
+fn deepseek_responses_uses_only_reasoning_effort() -> Result<()> {
+    for model in ["deepseek-flash", "deepseek-v4-pro"] {
+        let client = ResponsesClient::new(config("deepseek", model))?;
+        for (level, expected) in [
+            (ThinkingLevel::None, "none"),
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Xhigh, "high"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            for stream in [false, true] {
+                let body = client.request_body(
+                    &ChatRequest {
+                        thinking: Some(ThinkingConfig::Level(level)),
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                assert_eq!(body.get("reasoning"), Some(&json!({"effort":expected})));
+                assert!(body.get("thinking").is_none() && body.get("reasoning_effort").is_none());
+            }
+        }
+    }
+    Ok(())
+}

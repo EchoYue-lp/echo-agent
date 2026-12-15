@@ -108,11 +108,7 @@ pub fn translate_chat_thinking(
             })
         }
         ThinkingProtocol::DeepseekReasoningEffort => {
-            let level = match effort() {
-                "minimal" | "low" => "low",
-                "max" => "max",
-                _ => "high",
-            };
+            let level = cfg.deepseek_effort();
             Ok(ThinkingWireFields {
                 thinking_type: Some(ThinkingTypeBlock {
                     block_type: if disabled { "disabled" } else { "enabled" }.into(),
@@ -127,7 +123,7 @@ pub fn translate_chat_thinking(
                 let level = cfg.to_glm_reasoning_effort().unwrap_or("max");
                 if !matches!(level, "low" | "high" | "max") {
                     return Err(unsupported(
-                        "GLM-5.3 only accepts enabled thinking with low/high/max",
+                        "this GLM model only accepts enabled thinking with low/high/max",
                     )
                     .into());
                 }
@@ -169,12 +165,23 @@ pub fn translate_chat_thinking(
                 ..Default::default()
             })
         }
-        ThinkingProtocol::ThinkingType => Ok(ThinkingWireFields {
-            thinking_type: Some(ThinkingTypeBlock {
-                block_type: if disabled { "disabled" } else { "enabled" }.into(),
-            }),
-            ..Default::default()
-        }),
+        ThinkingProtocol::ThinkingType => {
+            if !matches!(
+                cfg,
+                ThinkingConfig::Disabled
+                    | ThinkingConfig::Level(ThinkingLevel::None | ThinkingLevel::High)
+            ) {
+                return Err(
+                    unsupported("this model only supports a thinking on/off toggle").into(),
+                );
+            }
+            Ok(ThinkingWireFields {
+                thinking_type: Some(ThinkingTypeBlock {
+                    block_type: if disabled { "disabled" } else { "enabled" }.into(),
+                }),
+                ..Default::default()
+            })
+        }
     }
 }
 

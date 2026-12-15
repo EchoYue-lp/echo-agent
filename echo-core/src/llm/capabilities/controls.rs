@@ -9,6 +9,21 @@ pub struct ChatControls {
     pub restricted_effort: bool,
 }
 
+pub(super) fn requires_glm_effort(model: &str) -> bool {
+    ["glm-5.3", "glm-5.4"].iter().any(|prefix| {
+        model
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+    })
+}
+
+pub(super) fn is_kimi_k3(model: &str) -> bool {
+    matches!(
+        model,
+        "kimi-k3" | "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed"
+    )
+}
+
 impl ChatControls {
     pub fn resolve(provider: &str, model: &str) -> Self {
         let name = model.to_ascii_lowercase();
@@ -22,22 +37,23 @@ impl ChatControls {
             provider,
             "dashscope" | "qwen" | "aliyun" | "alibaba" | "modelstudio" | "bailian"
         );
-        let allowed_efforts: Option<&'static [&'static str]> =
-            if matches!(provider, "google" | "gemini") && model.starts_with("gemini-") {
-                Some(match () {
-                    _ if model.starts_with("gemini-2.5") && model.contains("pro") => {
-                        &["low", "medium", "high"]
-                    }
-                    _ if model.starts_with("gemini-2.5") => &["none", "low", "medium", "high"],
-                    _ if model.starts_with("gemini-3") && model.contains("flash") => {
-                        &["minimal", "low", "medium", "high"]
-                    }
-                    _ if model.starts_with("gemini-3") && model.contains("pro") => &["low", "high"],
-                    _ => &[],
-                })
-            } else {
-                None
-            };
+        let allowed_efforts: Option<&'static [&'static str]> = if is_kimi_k3(model) {
+            Some(&["low", "high", "max"])
+        } else if matches!(provider, "google" | "gemini") && model.starts_with("gemini-") {
+            Some(match () {
+                _ if model.starts_with("gemini-2.5") && model.contains("pro") => {
+                    &["low", "medium", "high"]
+                }
+                _ if model.starts_with("gemini-2.5") => &["none", "low", "medium", "high"],
+                _ if model.starts_with("gemini-3") && model.contains("flash") => {
+                    &["minimal", "low", "medium", "high"]
+                }
+                _ if model.starts_with("gemini-3") && model.contains("pro") => &["low", "high"],
+                _ => &[],
+            })
+        } else {
+            None
+        };
         Self {
             completion_tokens: matches!(provider, "openai" | "azure-openai")
                 && (model.starts_with("gpt-5") || o_series),
@@ -52,7 +68,7 @@ impl ChatControls {
                         ))),
             toggle_with_effort: toggle && model == "qwen3.8-omni-flash",
             limited_effort: model.starts_with("gpt-oss"),
-            restricted_effort: model.starts_with("glm-5.3"),
+            restricted_effort: requires_glm_effort(model),
             allowed_efforts,
         }
     }
@@ -70,6 +86,7 @@ pub struct MessageControls {
 impl MessageControls {
     pub fn resolve(provider: &str, model: &str, host: Option<&str>) -> Self {
         let native = provider == "anthropic" && host == Some("api.anthropic.com");
+        let deepseek = provider == "deepseek" && host == Some("api.deepseek.com");
         let verified = native
             && matches!(
                 model,
@@ -81,11 +98,11 @@ impl MessageControls {
                     | "claude-haiku-4-5-20251001"
             );
         Self {
-            auto_choice: native,
+            auto_choice: native || deepseek,
             forced_choice: verified,
             strict_tools: verified,
             structured_output: verified,
-            choice_none: verified,
+            choice_none: verified || deepseek,
         }
     }
 }

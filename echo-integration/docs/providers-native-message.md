@@ -27,6 +27,14 @@ Anthropic `end_turn/stop_sequence/refusal` 映射正常候选，`tool_use` 映�
 超限、未知 stop、异常 EOF、未闭合块、空响应和只有 reasoning 的响应均拒绝成功。
 Chat Completions 的 `length/content_filter`、缺 finish／DONE 和无正文／工具同样拒绝成功。
 
+## 思考参数
+
+默认档不发送思考字段。Kimi K3 系列使用顶层 `reasoning_effort`，K2.7 Code 始终开启，K2.6 只使用 `thinking.type`。GLM 5.3 和 5.4 只接受开启及 low、high、max。GLM 5.2 的有效选项为关闭、high 和 max，旧款支持开关的型号无需 effort。自定义网关保留自身协议和身份。
+
+DeepSeek Flash 和 V4 Pro 的 Chat 请求通过 `thinking.type` 控制开关，开启时使用顶层 `reasoning_effort`。Messages 使用 `thinking.type` 和 `output_config.effort`。Responses 使用 `reasoning.effort`，关闭时为 `none`。三个协议均保留 low、high、max 的区别。
+
+参考 [Kimi 参数表](https://platform.kimi.com/docs/api/models-overview)、[GLM 推理档位](https://docs.bigmodel.cn/cn/guide/capabilities/thinking) 和 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。
+
 ## 历史回传
 
 完成的响应会保存回放所需的端点指纹、拒答标记、原始条目状态和引用。端点指纹从注入的

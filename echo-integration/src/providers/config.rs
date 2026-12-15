@@ -37,6 +37,14 @@ pub fn resolve_protocol_endpoint(base_url: &str, protocol: LlmApiProtocol) -> Re
         .into());
     }
 
+    // DeepSeek serves Messages under its own root. Never rewrite a user gateway.
+    if protocol == LlmApiProtocol::Anthropic
+        && url.host_str() == Some("api.deepseek.com")
+        && matches!(url.path().trim_end_matches('/'), "" | "/v1" | "/anthropic")
+    {
+        url.set_path("/anthropic/v1/messages");
+        return Ok(url.to_string());
+    }
     let existing_protocol = LlmApiProtocol::try_from_endpoint(url.as_str());
     if existing_protocol == Some(protocol) {
         return Ok(url.to_string());
