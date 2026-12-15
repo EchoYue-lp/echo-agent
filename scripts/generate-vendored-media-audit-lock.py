@@ -11,13 +11,7 @@ import tomllib
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 OPTIONAL_ORIGINS = {"polars-arrow", "polars-parquet"}
-EXPECTED_ORIGINS = {
-    "rust_xlsxwriter": "0.82.0",
-    "calamine": "0.38.0",
-    "docx-rs": "0.4.22",
-    "polars-arrow": "0.55.2",
-    "polars-parquet": "0.55.2",
-}
+EXPECTED_ORIGINS = {"docx-rs": "0.4.22"}
 
 def registry_origin_view(text: str, origins: list[dict]) -> str:
     original = tomllib.loads(text)
@@ -46,7 +40,7 @@ def registry_origin_view(text: str, origins: list[dict]) -> str:
             for dependency in package.get("dependencies", [])
             if isinstance(dependency, str) and (dependency.split(maxsplit=1) or [None])[0] == name
         ]
-        # 五项声明总是校验完整；只有确未进入此消费图的 Polars 可不投影。
+        # 历史锁中的可选 Polars 补丁可能未进入消费图。当前正式声明只包含 docx-rs。
         # 先看引用再允许省略，避免损坏锁的缺包被误认为 feature 未选择。
         if name in OPTIONAL_ORIGINS and not matches and not references:
             continue
@@ -99,8 +93,8 @@ def registry_origin_view(text: str, origins: list[dict]) -> str:
 
 def load_origins(root: Path) -> list[dict]:
     meta = tomllib.loads((root / "vendor/registry-origins.toml").read_text(encoding="utf-8"))
-    if set(meta) != {"schema_version", "package"} or meta["schema_version"] != 1 or len(meta["package"]) != 5:
-        raise ValueError("expected the five declared registry origins")
+    if set(meta) != {"schema_version", "package"} or meta["schema_version"] != 1 or not isinstance(meta["package"], list) or len(meta["package"]) != len(EXPECTED_ORIGINS):
+        raise ValueError("expected exactly the declared registry origins")
     if {item.get("name"): item.get("version") for item in meta["package"]} != EXPECTED_ORIGINS:
         raise ValueError("missing, duplicate or unexpected declared registry origin")
     for item in meta["package"]:

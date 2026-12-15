@@ -406,7 +406,8 @@ macro_rules! remote_reader {
                 }
             };
             let outcome: Result<DbRows> = async {
-                let mut prepared = sqlx::query(query);
+                // 语句已通过只读检查，参数继续通过驱动绑定。
+                let mut prepared = sqlx::query(sqlx::AssertSqlSafe(query));
                 for parameter in parameters {
                     prepared = match parameter {
                         SqlParameter::Null => prepared.bind(super::parameters::SqlNull),
@@ -521,7 +522,8 @@ macro_rules! remote_executor {
             for (index,statement) in statements.iter().enumerate() {
                 if ctx.cancel.as_ref().is_some_and(|token|token.is_cancelled()){output.error=Some("SQL execution cancelled".into());break;}
                 let outcome:Result<Value>=async {
-                    let mut query=sqlx::query(&statement.sql);
+                    // 执行调用方已授权的完整语句，禁止将参数插入 SQL。
+                    let mut query=sqlx::query(sqlx::AssertSqlSafe(statement.sql.as_str()));
                     for parameter in &statement.parameters {
                         query=match parameter {
                             SqlParameter::Null=>query.bind(super::parameters::SqlNull),
