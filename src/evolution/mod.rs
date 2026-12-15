@@ -43,7 +43,7 @@ pub mod review;
 pub mod runtime_integration;
 pub mod security;
 pub mod skill_mutation;
-#[cfg(feature = "sqlite")]
+#[cfg(any(test, feature = "sqlite"))]
 pub mod sqlite_audit;
 pub mod triggers;
 
@@ -56,7 +56,7 @@ pub use background_review::{
     ReviewCandidateKind, ReviewIdentity, ReviewOutcome,
 };
 pub use candidate::{CandidateReport, SkillCandidate, SkillCandidateDetector};
-#[cfg(feature = "sqlite")]
+#[cfg(any(test, feature = "sqlite"))]
 pub use curator::SqliteCuratorStateStore;
 pub use curator::{
     Curator, CuratorConfig, CuratorState, CuratorStateStore, CuratorStatus, CuratorStorageSnapshot,

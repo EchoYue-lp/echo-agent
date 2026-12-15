@@ -25,13 +25,9 @@ pub fn matches_tool_pattern(pattern: &str, tool_name: &str) -> bool {
         return true;
     }
     // 工具前缀: "Bash" 匹配 "Bash(rm:*)"
-    if tool_name.starts_with(pattern)
-        && tool_name.len() > pattern.len()
-        && tool_name.as_bytes()[pattern.len()] == b'('
-    {
-        return true;
-    }
-    false
+    tool_name
+        .strip_prefix(pattern)
+        .is_some_and(|suffix| suffix.starts_with('('))
 }
 
 #[cfg(test)]

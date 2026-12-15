@@ -1070,13 +1070,9 @@ fn matches_tool_name(matcher: &str, tool_name: &str) -> bool {
         return true;
     }
     // Prefix match for patterns like "Bash" matching "Bash(git:*)"
-    if tool_name.starts_with(matcher)
-        && tool_name.len() > matcher.len()
-        && tool_name.as_bytes().get(matcher.len()) == Some(&b'(')
-    {
-        return true;
-    }
-    false
+    tool_name
+        .strip_prefix(matcher)
+        .is_some_and(|suffix| suffix.starts_with('('))
 }
 
 // ── Action Execution ───────────────────────────────────────────────────

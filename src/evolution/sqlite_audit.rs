@@ -917,6 +917,7 @@ impl SqliteMutationOperations {
         })
     }
 
+    #[cfg(feature = "sqlite")]
     pub(super) fn record_on_connection(
         &self,
         connection: &rusqlite::Connection,

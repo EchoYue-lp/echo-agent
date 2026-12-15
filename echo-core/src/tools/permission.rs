@@ -404,13 +404,9 @@ impl RuleMatcher {
                     }
                 }
                 // Fallback: prefix match for "Bash" matching "Bash(git:*)"
-                if tool_name.starts_with(pattern)
-                    && tool_name.len() > pattern.len()
-                    && tool_name.as_bytes()[pattern.len()] == b'('
-                {
-                    return true;
-                }
-                false
+                tool_name
+                    .strip_prefix(pattern)
+                    .is_some_and(|suffix| suffix.starts_with('('))
             }
             RuleMatcher::Permission { permission } => permissions.contains(permission),
             RuleMatcher::All => true,

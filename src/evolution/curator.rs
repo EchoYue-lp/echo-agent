@@ -236,13 +236,13 @@ impl CuratorStateStore for InMemoryCuratorStateStore {
 /// SQLite implementation sharing the host's original database owner.
 /// Each skill, authority binding and curator timestamp has its own current row;
 /// reopening reads these rows directly and never replays mutation history.
-#[cfg(feature = "sqlite")]
+#[cfg(any(test, feature = "sqlite"))]
 pub struct SqliteCuratorStateStore {
     database: echo_state::sqlite::SqliteDatabase,
     scope_id: String,
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(test, feature = "sqlite"))]
 impl SqliteCuratorStateStore {
     pub fn new(
         database: echo_state::sqlite::SqliteDatabase,
@@ -370,7 +370,7 @@ impl SqliteCuratorStateStore {
     }
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(test, feature = "sqlite"))]
 impl CuratorStateStore for SqliteCuratorStateStore {
     fn read(&self) -> Result<CuratorStorageSnapshot> {
         self.database
