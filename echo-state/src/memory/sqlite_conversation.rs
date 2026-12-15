@@ -84,7 +84,11 @@ pub struct SqliteConversationTransaction {
 }
 
 impl SqliteConversationTransaction {
-    pub fn new(database: SqliteDatabase, append: AppendTranscript, lookup: LookupTranscript) -> Self {
+    pub fn new(
+        database: SqliteDatabase,
+        append: AppendTranscript,
+        lookup: LookupTranscript,
+    ) -> Self {
         Self {
             database,
             append,
@@ -4281,11 +4285,14 @@ mod tests {
             "history-budget",
             Some("workspace"),
         )?)?;
-        store.create_conversation(new_conversation("history")).await?;
+        store
+            .create_conversation(new_conversation("history"))
+            .await?;
         let rows = (1..=3)
             .map(|id| {
                 let mut row = stored_message("history", Some(id), &"中文🙂\n\"\\".repeat(90));
-                row.attachments_json = Some(serde_json::json!({"oversized": "x".repeat(20_000)}).to_string());
+                row.attachments_json =
+                    Some(serde_json::json!({"oversized": "x".repeat(20_000)}).to_string());
                 row
             })
             .collect::<Vec<_>>();
@@ -4636,12 +4643,22 @@ mod tests {
         let ep = conversation
             .ensure_projection_epoch(ensure_projection_request("conversation", None))
             .await?;
-        let batch = projection_batch("conversation", ep.authority.epoch, "generation", 0, &["body"])?;
+        let batch = projection_batch(
+            "conversation",
+            ep.authority.epoch,
+            "generation",
+            0,
+            &["body"],
+        )?;
         let participant = SqliteConversationTransaction::for_store(&conversation)
             .ok_or_else(|| MemoryError::Unsupported("missing SQLite participant".into()))?;
         foreign.transaction_blocking(None, |transaction| {
             assert!(participant.lookup(transaction, &batch).is_err());
-            assert!(participant.append(transaction, batch.clone(), None).is_err());
+            assert!(
+                participant
+                    .append(transaction, batch.clone(), None)
+                    .is_err()
+            );
             Ok(())
         })?;
         database.transaction_blocking(None, |transaction| {

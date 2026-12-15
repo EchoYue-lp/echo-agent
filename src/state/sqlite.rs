@@ -1060,8 +1060,9 @@ impl SqliteRuntimeStateStore {
         };
         conn.execute("INSERT INTO echo_agent_runtime_state_authorities(scope_id,authority_json,current_retirement_json,completed_retirements_json) VALUES(?1,?2,NULL,'[]') ON CONFLICT(scope_id) DO NOTHING",params![record.scope_id,Self::encode(&unmanaged,"unmanaged runtime scope")?])
             .map_err(|e|RuntimeStateError::Io(e.to_string()))?;
-        let updated = conn.execute(
-            "INSERT INTO echo_agent_runtime_state_versions
+        let updated = conn
+            .execute(
+                "INSERT INTO echo_agent_runtime_state_versions
              (runtime_state_id, scope_id, state_version_json, conversation_epoch, scope_revision,
               scope_lifecycle_json, cas_expected_state_version_json, cas_expected_scope_revision,
               transcript_ack_proof_json, state_revision)
@@ -1076,30 +1077,33 @@ impl SqliteRuntimeStateStore {
                  transcript_ack_proof_json = excluded.transcript_ack_proof_json,
                  state_revision = excluded.state_revision
              WHERE echo_agent_runtime_state_versions.scope_id = excluded.scope_id",
-            params![
-                &record.runtime_state_id,
-                &record.scope_id,
-                Self::encode(&record.version, "runtime state version")?,
-                conversation_epoch,
-                record.scope_revision.to_string(),
-                Self::encode(&record.scope_lifecycle, "runtime scope lifecycle")?,
-                record
-                    .cas_expected_state_version
-                    .as_ref()
-                    .map(|version| Self::encode(version, "runtime CAS predecessor"))
-                    .transpose()?,
-                record.cas_expected_scope_revision.to_string(),
-                record
-                    .transcript_ack_proof
-                    .as_ref()
-                    .map(|proof| Self::encode(proof, "runtime transcript acknowledgement proof"))
-                    .transpose()?,
-                encode_sequence(Self::state_revision(&record.version)).as_slice(),
-            ],
-        )
-        .map_err(|error| {
-            RuntimeStateError::Io(format!("failed to save managed runtime version: {error}"))
-        })?;
+                params![
+                    &record.runtime_state_id,
+                    &record.scope_id,
+                    Self::encode(&record.version, "runtime state version")?,
+                    conversation_epoch,
+                    record.scope_revision.to_string(),
+                    Self::encode(&record.scope_lifecycle, "runtime scope lifecycle")?,
+                    record
+                        .cas_expected_state_version
+                        .as_ref()
+                        .map(|version| Self::encode(version, "runtime CAS predecessor"))
+                        .transpose()?,
+                    record.cas_expected_scope_revision.to_string(),
+                    record
+                        .transcript_ack_proof
+                        .as_ref()
+                        .map(|proof| Self::encode(
+                            proof,
+                            "runtime transcript acknowledgement proof"
+                        ))
+                        .transpose()?,
+                    encode_sequence(Self::state_revision(&record.version)).as_slice(),
+                ],
+            )
+            .map_err(|error| {
+                RuntimeStateError::Io(format!("failed to save managed runtime version: {error}"))
+            })?;
         if updated != 1 {
             return Err(Self::managed_state_error(format!(
                 "runtime state {} is bound to a different scope",
@@ -1215,7 +1219,8 @@ impl SqliteRuntimeStateStore {
                  WHERE scope_id = ?1 ORDER BY runtime_state_id",
             )
             .map_err(|error| RuntimeStateError::Io(format!("prepare runtime scope: {error}")))?;
-        let rows = statement.query_map([scope_id], |row| row.get(0))
+        let rows = statement
+            .query_map([scope_id], |row| row.get(0))
             .map_err(|error| RuntimeStateError::Io(format!("query runtime scope: {error}")))?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(|error| RuntimeStateError::Io(format!("read runtime scope: {error}")).into())
@@ -1403,12 +1408,16 @@ impl SqliteRuntimeStateStore {
         runtime_state_id: &str,
     ) -> Result<bool> {
         if Self::load_scope_record_on_connection(conn, scope_id)?.is_some() {
-            return Err(Self::managed_state_error(format!("runtime scope {scope_id} is revision managed")));
+            return Err(Self::managed_state_error(format!(
+                "runtime scope {scope_id} is revision managed"
+            )));
         }
         let Some(state) = Self::load_state_record_on_connection(conn, runtime_state_id)? else {
             return Ok(false);
         };
-        if state.scope_id != scope_id || !matches!(state.version, RuntimeStateVersion::Unmanaged { .. }) {
+        if state.scope_id != scope_id
+            || !matches!(state.version, RuntimeStateVersion::Unmanaged { .. })
+        {
             return Err(Self::managed_state_error(format!(
                 "runtime state {runtime_state_id} is revision managed or belongs to scope {}",
                 state.scope_id
@@ -1459,8 +1468,14 @@ impl SqliteRuntimeStateStore {
             let position = i64::try_from(position)
                 .map_err(|e| RuntimeStateError::SerializationError(e.to_string()))?;
             write_reference
-                .execute(params![checkpoint.conversation_id, position, version.version_id])
-                .map_err(|error| RuntimeStateError::Io(format!("write checkpoint reference: {error}")))?;
+                .execute(params![
+                    checkpoint.conversation_id,
+                    position,
+                    version.version_id
+                ])
+                .map_err(|error| {
+                    RuntimeStateError::Io(format!("write checkpoint reference: {error}"))
+                })?;
         }
         let len = i64::try_from(payload.messages.len())
             .map_err(|error| RuntimeStateError::SerializationError(error.to_string()))?;
@@ -1542,8 +1557,11 @@ impl SqliteRuntimeStateStore {
             ))
             .into());
         }
-        let scope =
-            Self::authority_or_unmanaged(&request.scope_id, scope_record.as_ref(), state.as_slice());
+        let scope = Self::authority_or_unmanaged(
+            &request.scope_id,
+            scope_record.as_ref(),
+            state.as_slice(),
+        );
         let current_version = state.as_ref().map(|state| state.version.clone());
         if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
             return Ok(RuntimeCheckpointCasReceipt {
@@ -1667,8 +1685,11 @@ impl SqliteRuntimeStateStore {
             ))
             .into());
         }
-        let scope =
-            Self::authority_or_unmanaged(&request.scope_id, scope_record.as_ref(), state.as_slice());
+        let scope = Self::authority_or_unmanaged(
+            &request.scope_id,
+            scope_record.as_ref(),
+            state.as_slice(),
+        );
         let current_version = state.as_ref().map(|state| state.version.clone());
         if matches!(current_version, Some(RuntimeStateVersion::Retired { .. })) {
             return Ok(RuntimeCheckpointCasReceipt {
@@ -1821,10 +1842,15 @@ impl SqliteRuntimeStateStore {
                 if projection.authority.epoch != batch.conversation_epoch
                     || projection.authority.lifecycle
                         != crate::memory::ConversationProjectionLifecycle::Live
-                    || !matches!(projection.status, TranscriptProjectionApplyStatus::Applied
-                        | TranscriptProjectionApplyStatus::AlreadyApplied)
+                    || !matches!(
+                        projection.status,
+                        TranscriptProjectionApplyStatus::Applied
+                            | TranscriptProjectionApplyStatus::AlreadyApplied
+                    )
                 {
-                    return Err(Self::managed_state_error("invalid joint transcript replay receipt"));
+                    return Err(Self::managed_state_error(
+                        "invalid joint transcript replay receipt",
+                    ));
                 }
                 projection.status = TranscriptProjectionApplyStatus::AlreadyApplied;
                 projection
@@ -1833,19 +1859,25 @@ impl SqliteRuntimeStateStore {
         };
         if !matches!(
             projection.status,
-            TranscriptProjectionApplyStatus::Applied | TranscriptProjectionApplyStatus::AlreadyApplied
+            TranscriptProjectionApplyStatus::Applied
+                | TranscriptProjectionApplyStatus::AlreadyApplied
         ) {
             transaction
                 .execute_batch(
                     "ROLLBACK TO echo_agent_joint_checkpoint; RELEASE echo_agent_joint_checkpoint",
                 )
                 .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
-            return Ok(RuntimeTranscriptCommitOutcome::ProjectionRejected(projection));
+            return Ok(RuntimeTranscriptCommitOutcome::ProjectionRejected(
+                projection,
+            ));
         }
         transaction
             .execute_batch("RELEASE echo_agent_joint_checkpoint")
             .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
-        Ok(RuntimeTranscriptCommitOutcome::Committed { runtime, projection })
+        Ok(RuntimeTranscriptCommitOutcome::Committed {
+            runtime,
+            projection,
+        })
     }
 
     fn run_blocking<'a, T, F>(&'a self, operation: F) -> BoxFuture<'a, Result<T>>
@@ -1883,10 +1915,18 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
             Self::ensure_call_deadline(context, "joint transcript checkpoint")?;
             Self::validate_checkpoint_cas_request(&request)?;
             if request.managed_import.is_some() {
-                return Err(Self::managed_state_error("joint append does not perform imports"));
+                return Err(Self::managed_state_error(
+                    "joint append does not perform imports",
+                ));
             }
-            let pending = request.checkpoint.payload.pending_transcript_projection.take()
-                .ok_or_else(|| Self::managed_state_error("joint commit requires a transcript batch"))?;
+            let pending = request
+                .checkpoint
+                .payload
+                .pending_transcript_projection
+                .take()
+                .ok_or_else(|| {
+                    Self::managed_state_error("joint commit requires a transcript batch")
+                })?;
             let expected_revision = match &request.expected_state_version {
                 RuntimeStateExpectedVersion::Absent
                 | RuntimeStateExpectedVersion::Unmanaged { .. } => Some(1),
@@ -1897,7 +1937,9 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 || pending.last_attempt_class.is_some()
                 || pending.last_error.is_some()
             {
-                return Err(Self::managed_state_error("invalid initial joint checkpoint request"));
+                return Err(Self::managed_state_error(
+                    "invalid initial joint checkpoint request",
+                ));
             }
             request.checkpoint.payload.transcript_projection = Some(pending.cursor_after);
             request.checkpoint.restore_managed_runtime_payload()?;
@@ -1909,9 +1951,18 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
         };
         let store = self.with_call_context(context);
         Box::pin(async move {
-            store.run_blocking(move |transaction| {
-                Self::commit_transcript_on_transaction(transaction, &participant, request, batch, context)
-            }).await.map(Some)
+            store
+                .run_blocking(move |transaction| {
+                    Self::commit_transcript_on_transaction(
+                        transaction,
+                        &participant,
+                        request,
+                        batch,
+                        context,
+                    )
+                })
+                .await
+                .map(Some)
         })
     }
 
@@ -2797,7 +2848,10 @@ impl RuntimeStateStore for SqliteRuntimeStateStore {
                 Self::delete_checkpoint_on_connection(transaction, &state.runtime_state_id)?;
                 runtime_state_ids.push(state.runtime_state_id);
             }
-            Ok(RuntimeStateScopeClearReceipt { scope_id, runtime_state_ids })
+            Ok(RuntimeStateScopeClearReceipt {
+                scope_id,
+                runtime_state_ids,
+            })
         })
     }
 
@@ -3749,15 +3803,35 @@ mod tests {
     #[tokio::test]
     async fn joint_commit_rejects_a_pending_retry_request() -> Result<()> {
         let mut fixture = joint_fixture().await?;
-        fixture.request.checkpoint.payload.pending_transcript_projection.as_mut()
-            .ok_or_else(|| RuntimeStateError::NotFound("pending fixture".into()))?.attempt = 2;
+        fixture
+            .request
+            .checkpoint
+            .payload
+            .pending_transcript_projection
+            .as_mut()
+            .ok_or_else(|| RuntimeStateError::NotFound("pending fixture".into()))?
+            .attempt = 2;
         let context = crate::memory::PersistenceCallContext::with_timeout(
             std::time::Duration::from_secs(10),
         )?;
-        assert!(fixture.runtime.commit_transcript_checkpoint_with_context(
-            context, &fixture.conversations, &fixture.request,
-        ).await.is_err());
-        assert!(fixture.runtime.get_checkpoint("joint-runtime").await?.is_none());
+        assert!(
+            fixture
+                .runtime
+                .commit_transcript_checkpoint_with_context(
+                    context,
+                    &fixture.conversations,
+                    &fixture.request,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .runtime
+                .get_checkpoint("joint-runtime")
+                .await?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -3819,19 +3893,33 @@ mod tests {
         match mode.as_str() {
             "before_commit" => {
                 let mut request = request;
-                let pending = request.checkpoint.payload.pending_transcript_projection.take()
+                let pending = request
+                    .checkpoint
+                    .payload
+                    .pending_transcript_projection
+                    .take()
                     .ok_or_else(|| RuntimeStateError::NotFound("crash pending".into()))?;
                 request.checkpoint.payload.transcript_projection = Some(pending.cursor_after);
                 let context = crate::memory::PersistenceCallContext::with_timeout(
                     std::time::Duration::from_secs(10),
                 )?;
-                let participant = echo_state::memory::SqliteConversationTransaction::for_store(&conversations)
-                    .ok_or_else(|| RuntimeStateError::NotFound("crash conversation transaction".into()))?;
+                let participant =
+                    echo_state::memory::SqliteConversationTransaction::for_store(&conversations)
+                        .ok_or_else(|| {
+                            RuntimeStateError::NotFound("crash conversation transaction".into())
+                        })?;
                 database.transaction_blocking(None, |transaction| {
                     let committed = SqliteRuntimeStateStore::commit_transcript_on_transaction(
-                        transaction, &participant, request, pending.batch, context,
+                        transaction,
+                        &participant,
+                        request,
+                        pending.batch,
+                        context,
                     )?;
-                    assert!(matches!(committed, super::super::RuntimeTranscriptCommitOutcome::Committed { .. }));
+                    assert!(matches!(
+                        committed,
+                        super::super::RuntimeTranscriptCommitOutcome::Committed { .. }
+                    ));
                     joint_crash_wait_for_parent(&root)
                 })?;
             }
@@ -6159,21 +6247,25 @@ mod tests {
         ]);
         store.save_checkpoint(&checkpoint).await?;
         store.database.transaction_blocking(None, |connection| {
-            connection.execute_batch(
-                "CREATE TRIGGER preserve_checkpoint_prefix_on_delete
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER preserve_checkpoint_prefix_on_delete
                  BEFORE DELETE ON echo_agent_checkpoint_message_ref WHEN OLD.position = 0
                  BEGIN SELECT RAISE(ABORT, 'checkpoint prefix deleted'); END;
                  CREATE TRIGGER preserve_checkpoint_prefix_on_update
                  BEFORE UPDATE ON echo_agent_checkpoint_message_ref WHEN OLD.position = 0
                  BEGIN SELECT RAISE(ABORT, 'checkpoint prefix updated'); END;",
-            ).map_err(|error| RuntimeStateError::Io(error.to_string()))?;
+                )
+                .map_err(|error| RuntimeStateError::Io(error.to_string()))?;
             Ok(())
         })?;
 
         checkpoint.payload.messages[1] = Message::user("replacement".into());
         checkpoint.payload.messages.pop();
         store.save_checkpoint(&checkpoint).await?;
-        let loaded = store.get_checkpoint("window").await?
+        let loaded = store
+            .get_checkpoint("window")
+            .await?
             .ok_or_else(|| RuntimeStateError::NotFound("updated window".into()))?;
         assert!(SqliteRuntimeStateStore::serialized_eq(
             &checkpoint.payload.messages,
