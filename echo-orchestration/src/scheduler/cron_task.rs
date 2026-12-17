@@ -1,6 +1,6 @@
 //! Cron task definition and persistence.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -11,6 +11,14 @@ use tokio::sync::Mutex;
 use tracing::debug;
 
 // ── CronTask ───────────────────────────────────────────────────────
+
+const DEFAULT_TIMEZONE: &str = "local";
+const MIN_FIXED_OFFSET_SECONDS: i32 = -12 * 3600;
+const MAX_FIXED_OFFSET_SECONDS: i32 = 14 * 3600;
+
+fn default_timezone() -> String {
+    DEFAULT_TIMEZONE.to_string()
+}
 
 /// A scheduled task that fires according to a cron expression.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,9 +37,31 @@ pub struct CronTask {
     /// Human-readable name.
     pub name: String,
     /// 5-field cron expression: `min hour dom month dow`.
+    ///
+    /// The weekday field uses standard cron semantics: `0` and `7` are Sunday,
+    /// `1` is Monday through `6` Saturday. Lists, ranges, steps and English
+    /// names are normalized into the `cron` crate's numbering (`1 = Sunday`
+    /// through `7 = Saturday`) before validation or `next_run` evaluation. A
+    /// 6-field (`sec min hour dom month dow`) or 7-field (`... year`) cron-crate
+    /// expression is normalized through the same weekday rules.
     pub cron_expr: String,
+    /// Timezone in which `cron_expr` is evaluated.
+    ///
+    /// Accepted syntax: `"local"` (the default, local system timezone with DST
+    /// handled by `chrono::Local`), `"UTC"`/`"Z"` case-insensitively, or a fixed
+    /// offset `±HH:MM` (`HH` 00–14, `MM` 00–59) optionally prefixed with
+    /// `UTC` (`UTC±HH:MM`). Offsets must stay within `-12:00..=+14:00`.
+    /// IANA timezone names such as `Asia/Shanghai` are rejected.
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     /// The prompt or command to execute when fired.
     pub prompt: String,
+    /// Host-owned metadata stored verbatim by the framework.
+    ///
+    /// The framework never interprets this value; hosts use it for policy such
+    /// as workspace or notification targets. Legacy records omit it (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
     /// Whether the task is active.
     pub status: CronTaskStatus,
     /// Durable revision incremented by every status control operation.
@@ -64,6 +94,12 @@ pub struct CronTaskEdit {
     pub name: String,
     pub cron_expr: String,
     pub prompt: String,
+    /// New timezone; `None` keeps the current task timezone.
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// New host metadata; `None` keeps the current metadata.
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
 }
 
 /// An edit never permits a blind retry after an ambiguous backend outcome.
@@ -71,6 +107,7 @@ pub struct CronTaskEdit {
 #[non_exhaustive]
 pub enum SchedulerEditError {
     InvalidCron,
+    InvalidTimezone,
     NotFound,
     DefinitionConflict,
     RevisionExhausted,
@@ -84,6 +121,7 @@ impl std::fmt::Display for SchedulerEditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidCron => f.write_str("invalid cron expression"),
+            Self::InvalidTimezone => f.write_str("invalid timezone"),
             Self::NotFound => f.write_str("cron task not found"),
             Self::DefinitionConflict => f.write_str("cron task definition changed"),
             Self::RevisionExhausted => f.write_str("cron task control revision exhausted"),
@@ -122,7 +160,9 @@ impl CronTask {
             definition_id: String::new(),
             name: name.to_string(),
             cron_expr: cron_expr.to_string(),
+            timezone: default_timezone(),
             prompt: prompt.to_string(),
+            metadata: None,
             status: CronTaskStatus::Enabled,
             control_revision: 0,
             last_run_at: None,
@@ -131,33 +171,37 @@ impl CronTask {
         }
     }
 
-    /// Calculate the next fire time after now.
+    /// Calculate the next fire time after now in the task's timezone.
     ///
-    /// Returns `None` if the cron expression is invalid or has no future occurrences.
+    /// Returns `None` if the cron expression or timezone is invalid or has no
+    /// future occurrences.
     pub fn next_run(&self) -> Option<DateTime<Utc>> {
         self.next_run_after(&Utc::now())
     }
 
     /// Calculate the first fire time strictly after a caller-supplied boundary.
+    ///
+    /// The cron expression is evaluated in the task's timezone; the returned
+    /// instant is always UTC.
     pub fn next_run_after(&self, after: &DateTime<Utc>) -> Option<DateTime<Utc>> {
-        // The cron crate expects 7-field expressions; pad with seconds and year
-        let expr = if self.cron_expr.split_whitespace().count() == 5 {
-            format!("0 {} *", self.cron_expr)
-        } else {
-            self.cron_expr.clone()
-        };
-        let schedule = Schedule::from_str(&expr).ok()?;
-        schedule.after(after).next()
+        let expression = normalize_cron_expression(&self.cron_expr)?;
+        let schedule = Schedule::from_str(&expression).ok()?;
+        parse_timezone(&self.timezone)?.next_after(&schedule, after)
     }
 
-    /// Validate the cron expression.
+    /// Validate the cron expression, including standard weekday semantics.
     pub fn validate_cron(&self) -> bool {
-        let expr = if self.cron_expr.split_whitespace().count() == 5 {
-            format!("0 {} *", self.cron_expr)
-        } else {
-            self.cron_expr.clone()
-        };
-        Schedule::from_str(&expr).is_ok()
+        normalize_cron_expression(&self.cron_expr)
+            .is_some_and(|expression| Schedule::from_str(&expression).is_ok())
+    }
+
+    /// Validate the task timezone.
+    ///
+    /// Accepted syntax: `"local"`, `"UTC"`/`"Z"` (case-insensitive), or a fixed
+    /// offset `±HH:MM` (optionally `UTC±HH:MM`) within `-12:00..=+14:00`.
+    /// IANA names are rejected.
+    pub fn validate_timezone(&self) -> bool {
+        parse_timezone(&self.timezone).is_some()
     }
 
     pub(crate) fn same_definition(&self, other: &Self) -> bool {
@@ -171,6 +215,204 @@ impl CronTask {
         }
         self.definition_id == other.definition_id
     }
+}
+
+/// Parsed task timezone used for cron evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskTimezone {
+    Local,
+    Utc,
+    Fixed(FixedOffset),
+}
+
+impl TaskTimezone {
+    fn next_after(&self, schedule: &Schedule, after: &DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Local => {
+                let local_after = after.with_timezone(&Local);
+                schedule
+                    .after(&local_after)
+                    .next()
+                    .map(|next| next.with_timezone(&Utc))
+            }
+            Self::Utc => schedule.after(after).next(),
+            Self::Fixed(offset) => {
+                let offset_after = after.with_timezone(offset);
+                schedule
+                    .after(&offset_after)
+                    .next()
+                    .map(|next| next.with_timezone(&Utc))
+            }
+        }
+    }
+}
+
+fn parse_timezone(value: &str) -> Option<TaskTimezone> {
+    if value == DEFAULT_TIMEZONE {
+        return Some(TaskTimezone::Local);
+    }
+    if value.eq_ignore_ascii_case("utc") || value.eq_ignore_ascii_case("z") {
+        return Some(TaskTimezone::Utc);
+    }
+    parse_fixed_offset_value(value).map(TaskTimezone::Fixed)
+}
+
+fn parse_fixed_offset_value(value: &str) -> Option<FixedOffset> {
+    let candidate = value
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("utc"))
+        .and_then(|_| value.get(3..))
+        .unwrap_or(value);
+    parse_fixed_offset(candidate)
+}
+
+fn parse_fixed_offset(value: &str) -> Option<FixedOffset> {
+    let sign = match value.as_bytes().first() {
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return None,
+    };
+    let rest = value.get(1..)?;
+    let (hours_text, minutes_text) = rest.split_once(':')?;
+    if hours_text.len() != 2 || minutes_text.len() != 2 {
+        return None;
+    }
+    if !hours_text.bytes().all(|byte| byte.is_ascii_digit())
+        || !minutes_text.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours = hours_text.parse::<i32>().ok()?;
+    let minutes = minutes_text.parse::<i32>().ok()?;
+    if minutes > 59 {
+        return None;
+    }
+    let seconds = sign
+        * (hours
+            .checked_mul(3600)?
+            .checked_add(minutes.checked_mul(60)?)?);
+    if !(MIN_FIXED_OFFSET_SECONDS..=MAX_FIXED_OFFSET_SECONDS).contains(&seconds) {
+        return None;
+    }
+    FixedOffset::east_opt(seconds)
+}
+
+/// Normalize a cron expression into the 7-field form expected by the `cron`
+/// crate, rewriting the weekday field from standard cron numbering
+/// (`0`/`7` = Sunday, `1` = Monday ... `6` = Saturday) to the crate's
+/// `1 = Sunday ... 7 = Saturday` ordinal set.
+fn normalize_cron_expression(expression: &str) -> Option<String> {
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    match fields.as_slice() {
+        [minute, hour, day_of_month, month, day_of_week] => {
+            let day_of_week = normalize_day_of_week(day_of_week)?;
+            Some(format!(
+                "0 {minute} {hour} {day_of_month} {month} {day_of_week} *"
+            ))
+        }
+        [second, minute, hour, day_of_month, month, day_of_week] => {
+            let day_of_week = normalize_day_of_week(day_of_week)?;
+            Some(format!(
+                "{second} {minute} {hour} {day_of_month} {month} {day_of_week} *"
+            ))
+        }
+        [second, minute, hour, day_of_month, month, day_of_week, year] => {
+            let day_of_week = normalize_day_of_week(day_of_week)?;
+            Some(format!(
+                "{second} {minute} {hour} {day_of_month} {month} {day_of_week} {year}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Expand the weekday field into a canonical sorted cron ordinal set.
+///
+/// `*`, `?`, single days, comma lists, ranges and steps are accepted. Numeric
+/// days use `0`/`7` = Sunday and `1` = Monday ... `6` = Saturday; English
+/// three-letter names and full names are case-insensitive. The returned set
+/// uses the `cron` crate's numbering: Sunday = 1, Monday = 2 ... Saturday = 7.
+fn normalize_day_of_week(field: &str) -> Option<String> {
+    let mut selected = [false; 7];
+    for item in field.split(',') {
+        if item.is_empty() {
+            return None;
+        }
+        let (base, step) = match item.split_once('/') {
+            Some((base, step)) => (base, Some(parse_step(step)?)),
+            None => (item, None),
+        };
+        let (first, last) = parse_day_range(base, step.is_some())?;
+        let step = step.unwrap_or(1);
+        let mut day = first;
+        while day <= last {
+            // Day 7 is the standard Sunday alias; day 0 is also Sunday.
+            let ordinal = if day == 7 { 1 } else { day + 1 };
+            let slot = selected.get_mut(usize::try_from(ordinal).ok()?.checked_sub(1)?)?;
+            *slot = true;
+            let Some(next) = day.checked_add(step) else {
+                break;
+            };
+            day = next;
+        }
+    }
+    let mut normalized = String::new();
+    for (index, is_selected) in selected.iter().enumerate() {
+        if *is_selected {
+            if !normalized.is_empty() {
+                normalized.push(',');
+            }
+            normalized.push_str(&(index + 1).to_string());
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn parse_day_range(base: &str, has_step: bool) -> Option<(u32, u32)> {
+    if base == "*" || base == "?" {
+        // Standard weekday ranges cover 0..=7 so `*/2` is Sun/Tue/Thu/Sat and
+        // a single-day step extends through day 7.
+        return Some((0, 7));
+    }
+    if let Some((start, end)) = base.split_once('-') {
+        let start = parse_day_value(start)?;
+        let end = parse_day_value(end)?;
+        return (start <= end).then_some((start, end));
+    }
+    let value = parse_day_value(base)?;
+    if has_step {
+        Some((value, 7))
+    } else {
+        Some((value, value))
+    }
+}
+
+fn parse_day_value(text: &str) -> Option<u32> {
+    match text.to_ascii_lowercase().as_str() {
+        "sun" | "sunday" => Some(0),
+        "mon" | "monday" => Some(1),
+        "tue" | "tuesday" => Some(2),
+        "wed" | "wednesday" => Some(3),
+        "thu" | "thursday" => Some(4),
+        "fri" | "friday" => Some(5),
+        "sat" | "saturday" => Some(6),
+        _ => {
+            let value = parse_u32(text)?;
+            (value <= 7).then_some(value)
+        }
+    }
+}
+
+fn parse_step(text: &str) -> Option<u32> {
+    let value = parse_u32(text)?;
+    (value > 0).then_some(value)
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok()
 }
 
 // ── CronTaskStore ──────────────────────────────────────────────────
@@ -514,6 +756,9 @@ impl CronTaskStore {
     /// The store replaces caller-supplied `definition_id` and returns the exact
     /// committed definition so callers can update projections without a second
     /// fallible backend read.
+    ///
+    /// Invalid cron expressions (including standard weekday fields) and
+    /// timezones are rejected before any write.
     pub async fn add(&self, task: CronTask) -> echo_core::error::Result<CronTask> {
         self.add_inner(task, None).await
     }
@@ -532,6 +777,18 @@ impl CronTaskStore {
         owner: Option<&SchedulerMutationOwner>,
     ) -> echo_core::error::Result<CronTask> {
         unique_id(&task.id)?;
+        if !task.validate_cron() {
+            return Err(echo_core::error::ReactError::Other(format!(
+                "Invalid cron expression '{}': expected a 5-, 6- or 7-field cron expression with standard weekdays (0/7=Sunday, 1=Monday..6=Saturday)",
+                task.cron_expr
+            )));
+        }
+        if !task.validate_timezone() {
+            return Err(echo_core::error::ReactError::Other(format!(
+                "Invalid timezone '{}': expected 'local', UTC/Z or a fixed offset ±HH:MM (optionally UTC-prefixed) within -12:00..+14:00",
+                task.timezone
+            )));
+        }
         let _guard = self.mutation_lock.lock().await;
         self.check_mutation_owner(owner)?;
         let mut tasks = self.load_all().await?;
@@ -591,11 +848,20 @@ impl CronTaskStore {
         updated.name = edit.name;
         updated.cron_expr = edit.cron_expr;
         updated.prompt = edit.prompt;
-        if updated == *current {
-            return Ok(current.clone());
+        if let Some(timezone) = edit.timezone {
+            updated.timezone = timezone;
+        }
+        if let Some(metadata) = edit.metadata {
+            updated.metadata = Some(metadata);
         }
         if !updated.validate_cron() {
             return Err(SchedulerEditError::InvalidCron);
+        }
+        if !updated.validate_timezone() {
+            return Err(SchedulerEditError::InvalidTimezone);
+        }
+        if updated == *current {
+            return Ok(current.clone());
         }
         updated.control_revision = current
             .control_revision
@@ -992,9 +1258,12 @@ mod tests {
         let task = CronTask::new("test", "*/5 * * * *", "Hello");
         assert_eq!(task.name, "test");
         assert!(task.definition_id.is_empty());
+        assert_eq!(task.timezone, "local");
+        assert!(task.metadata.is_none());
         assert_eq!(task.status, CronTaskStatus::Enabled);
         assert_eq!(task.control_revision, 0);
         assert!(task.validate_cron());
+        assert!(task.validate_timezone());
     }
 
     #[test]
@@ -1012,6 +1281,8 @@ mod tests {
         .map_err(|error| error.to_string())?;
         assert!(task.definition_id.is_empty());
         assert_eq!(task.control_revision, 0);
+        assert_eq!(task.timezone, "local");
+        assert!(task.metadata.is_none());
         Ok(())
     }
 
@@ -1172,6 +1443,394 @@ mod tests {
         assert!(task.next_run().is_none());
     }
 
+    fn utc(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+    ) -> Result<DateTime<Utc>, String> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .single()
+            .ok_or_else(|| format!("invalid test timestamp {year}-{month}-{day} {hour}:{minute}"))
+    }
+
+    fn task_in(name: &str, expression: &str, timezone: &str) -> CronTask {
+        let mut task = CronTask::new(name, expression, "run");
+        task.timezone = timezone.to_string();
+        task
+    }
+
+    #[test]
+    fn weekday_field_normalizes_into_cron_ordinals() {
+        assert_eq!(
+            normalize_cron_expression("0 9 * * 1").as_deref(),
+            Some("0 0 9 * * 2 *")
+        );
+        assert_eq!(
+            normalize_cron_expression("0 9 * * 0").as_deref(),
+            Some("0 0 9 * * 1 *")
+        );
+        assert_eq!(
+            normalize_cron_expression("0 9 * * 7").as_deref(),
+            Some("0 0 9 * * 1 *")
+        );
+        assert_eq!(
+            normalize_cron_expression("0 9 * * 1-5").as_deref(),
+            Some("0 0 9 * * 2,3,4,5,6 *")
+        );
+        assert_eq!(
+            normalize_cron_expression("0 9 * * */2").as_deref(),
+            Some("0 0 9 * * 1,3,5,7 *")
+        );
+        assert_eq!(
+            normalize_cron_expression("0 9 * * MON-FRI").as_deref(),
+            Some("0 0 9 * * 2,3,4,5,6 *")
+        );
+        assert_eq!(
+            normalize_cron_expression("0 9 * * SUN").as_deref(),
+            Some("0 0 9 * * 1 *")
+        );
+        assert_eq!(
+            normalize_cron_expression("0 0 9 14 12 1 2026").as_deref(),
+            Some("0 0 9 14 12 2 2026")
+        );
+        assert_eq!(normalize_cron_expression("0 9 * *"), None);
+        assert_eq!(normalize_cron_expression("0 9 * * 8"), None);
+        assert_eq!(normalize_cron_expression("0 9 * * 1-8"), None);
+        assert_eq!(normalize_cron_expression("0 9 * * FUNDAY"), None);
+    }
+
+    #[test]
+    fn cron_weekday_standard_semantics_match_weekdays() -> Result<(), String> {
+        let monday = task_in("monday", "0 9 * * 1", "UTC");
+        assert_eq!(
+            monday.next_run_after(&utc(2026, 12, 13, 0, 0)?),
+            Some(utc(2026, 12, 14, 9, 0)?),
+            "1 must mean Monday, not Sunday"
+        );
+
+        let sunday_zero = task_in("sunday-zero", "0 9 * * 0", "UTC");
+        let sunday_seven = task_in("sunday-seven", "0 9 * * 7", "UTC");
+        let after_sunday = utc(2026, 12, 13, 10, 0)?;
+        assert_eq!(
+            sunday_zero.next_run_after(&after_sunday),
+            Some(utc(2026, 12, 20, 9, 0)?)
+        );
+        assert_eq!(
+            sunday_seven.next_run_after(&after_sunday),
+            sunday_zero.next_run_after(&after_sunday)
+        );
+
+        let weekdays = task_in("weekdays", "0 9 * * 1-5", "UTC");
+        assert_eq!(
+            weekdays.next_run_after(&utc(2026, 12, 18, 10, 0)?),
+            Some(utc(2026, 12, 21, 9, 0)?),
+            "1-5 must be Monday through Friday"
+        );
+        assert_eq!(
+            weekdays.next_run_after(&utc(2026, 12, 13, 0, 0)?),
+            Some(utc(2026, 12, 14, 9, 0)?)
+        );
+
+        let every_other_day = task_in("every-other", "0 9 * * */2", "UTC");
+        assert_eq!(
+            every_other_day.next_run_after(&utc(2026, 12, 13, 10, 0)?),
+            Some(utc(2026, 12, 15, 9, 0)?),
+            "*/2 selects Sunday, Tuesday, Thursday and Saturday"
+        );
+        assert_eq!(
+            every_other_day.next_run_after(&utc(2026, 12, 17, 10, 0)?),
+            Some(utc(2026, 12, 19, 9, 0)?)
+        );
+        assert_eq!(
+            every_other_day.next_run_after(&utc(2026, 12, 19, 10, 0)?),
+            Some(utc(2026, 12, 20, 9, 0)?)
+        );
+
+        let named = task_in("named", "0 9 * * MON-FRI", "UTC");
+        assert_eq!(
+            named.next_run_after(&utc(2026, 12, 18, 10, 0)?),
+            Some(utc(2026, 12, 21, 9, 0)?)
+        );
+        let full_name = task_in("full", "0 9 * * monday", "UTC");
+        assert_eq!(
+            full_name.next_run_after(&utc(2026, 12, 13, 0, 0)?),
+            Some(utc(2026, 12, 14, 9, 0)?)
+        );
+        let weekend = task_in("weekend", "0 9 * * SAT,SUN", "UTC");
+        assert_eq!(
+            weekend.next_run_after(&utc(2026, 12, 18, 10, 0)?),
+            Some(utc(2026, 12, 19, 9, 0)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cron_validation_accepts_standard_weekday_forms_and_rejects_invalid_ones() {
+        for expression in [
+            "0 9 * * 1",
+            "0 9 * * 0",
+            "0 9 * * 7",
+            "0 9 * * 1-5",
+            "0 9 * * 1-5/2",
+            "0 9 * * */2",
+            "0 9 * * MON-FRI",
+            "0 9 * * sun,sat",
+            "0 9 * * Monday",
+            "0 0 9 14 12 1 2026",
+        ] {
+            let task = CronTask::new("valid", expression, "run");
+            assert!(task.validate_cron(), "{expression} must be accepted");
+        }
+        for expression in [
+            "0 9 * * 8",
+            "0 9 * * 1-8",
+            "0 9 * * 8-1",
+            "0 9 * * FRI-MON",
+            "0 9 * * 7-0",
+            "0 9 * * FUNDAY",
+            "0 9 * * 1,,2",
+            "0 9 * * */0",
+            "0 9 * *",
+            "0 9 * * 1 extra",
+        ] {
+            let task = CronTask::new("invalid", expression, "run");
+            assert!(!task.validate_cron(), "{expression} must be rejected");
+            assert!(task.next_run_after(&Utc::now()).is_none());
+        }
+    }
+
+    #[test]
+    fn seven_field_single_shot_task_normalizes_weekday_and_timezone() -> Result<(), String> {
+        let monday_single = task_in("single-monday", "0 0 9 14 12 1 2026", "UTC");
+        assert_eq!(
+            monday_single.next_run_after(&utc(2026, 12, 13, 0, 0)?),
+            Some(utc(2026, 12, 14, 9, 0)?),
+            "7-field weekday 1 must mean Monday"
+        );
+        assert_eq!(
+            monday_single.next_run_after(&utc(2026, 12, 14, 10, 0)?),
+            None,
+            "a single-shot year has no occurrence after its slot"
+        );
+        let timed_single = task_in("single-seconds", "15 0 9 14 12 1 2026", "UTC");
+        assert_eq!(
+            timed_single.next_run_after(&utc(2026, 12, 13, 0, 0)?),
+            Some(
+                DateTime::parse_from_rfc3339("2026-12-14T09:00:15Z")
+                    .map_err(|error| error.to_string())?
+                    .with_timezone(&Utc)
+            ),
+            "7-field expressions keep their explicit seconds field"
+        );
+        let wrong_weekday = task_in("single-sunday", "0 0 9 14 12 0 2026", "UTC");
+        assert_eq!(
+            wrong_weekday.next_run_after(&utc(2026, 12, 13, 0, 0)?),
+            None,
+            "2026-12-14 is Monday, so a Sunday-only single shot must not fire"
+        );
+        let mut offset_single = monday_single.clone();
+        offset_single.timezone = "+08:00".to_string();
+        assert_eq!(
+            offset_single.next_run_after(&utc(2026, 12, 13, 0, 0)?),
+            Some(utc(2026, 12, 14, 1, 0)?),
+            "09:00 at +08:00 is 01:00 UTC"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timezone_validation_accepts_supported_forms_and_rejects_iana_names() {
+        for timezone in [
+            "local",
+            "UTC",
+            "utc",
+            "Z",
+            "z",
+            "+00:00",
+            "-00:00",
+            "+08:00",
+            "-05:30",
+            "-12:00",
+            "+14:00",
+            "UTC+08:00",
+            "utc-05:30",
+        ] {
+            let mut task = CronTask::new("tz", "0 9 * * *", "run");
+            task.timezone = timezone.to_string();
+            assert!(task.validate_timezone(), "{timezone} must be accepted");
+        }
+        for timezone in [
+            "",
+            "Local",
+            "LOCAL",
+            "Asia/Shanghai",
+            "America/New_York",
+            "Etc/UTC",
+            "GMT",
+            "UTC+8",
+            "UTC+0800",
+            "08:00",
+            "+8:00",
+            "+0800",
+            "+05:60",
+            "+14:01",
+            "-12:01",
+            "+15:00",
+            "-13:00",
+            "+ 08:00",
+            "+08:00:00",
+        ] {
+            let mut task = CronTask::new("tz", "0 9 * * *", "run");
+            task.timezone = timezone.to_string();
+            assert!(!task.validate_timezone(), "{timezone} must be rejected");
+            assert!(task.next_run_after(&Utc::now()).is_none());
+        }
+    }
+
+    #[test]
+    fn next_run_uses_task_timezone_and_returns_utc() -> Result<(), String> {
+        let mut utc_task = CronTask::new("utc", "0 9 * * *", "run");
+        utc_task.timezone = "UTC".to_string();
+        assert_eq!(
+            utc_task.next_run_after(&utc(2026, 12, 15, 8, 0)?),
+            Some(utc(2026, 12, 15, 9, 0)?)
+        );
+        assert_eq!(
+            utc_task.next_run_after(&utc(2026, 12, 15, 9, 0)?),
+            Some(utc(2026, 12, 16, 9, 0)?),
+            "next_run_after is strictly after the boundary"
+        );
+
+        let mut lowercase_z = CronTask::new("z", "0 9 * * *", "run");
+        lowercase_z.timezone = "z".to_string();
+        assert_eq!(
+            lowercase_z.next_run_after(&utc(2026, 12, 15, 8, 0)?),
+            Some(utc(2026, 12, 15, 9, 0)?)
+        );
+
+        let mut east = CronTask::new("east", "0 9 * * *", "run");
+        east.timezone = "+08:00".to_string();
+        assert_eq!(
+            east.next_run_after(&utc(2026, 12, 15, 0, 30)?),
+            Some(utc(2026, 12, 15, 1, 0)?)
+        );
+        assert_eq!(
+            east.next_run_after(&utc(2026, 12, 15, 1, 30)?),
+            Some(utc(2026, 12, 16, 1, 0)?)
+        );
+        let mut utc_prefixed_east = CronTask::new("utc-prefixed", "0 9 * * *", "run");
+        utc_prefixed_east.timezone = "UTC+08:00".to_string();
+        assert_eq!(
+            utc_prefixed_east.next_run_after(&utc(2026, 12, 15, 0, 30)?),
+            Some(utc(2026, 12, 15, 1, 0)?)
+        );
+
+        let mut west = CronTask::new("west", "0 22 * * *", "run");
+        west.timezone = "-05:00".to_string();
+        assert_eq!(
+            west.next_run_after(&utc(2026, 12, 15, 2, 0)?),
+            Some(utc(2026, 12, 15, 3, 0)?),
+            "22:00 at -05:00 is 03:00 UTC the next day"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_is_serialized_verbatim_and_defaulted_for_legacy_records() -> Result<(), String> {
+        let task = CronTask::new("metadata", "0 9 * * *", "run");
+        let value = serde_json::to_value(&task).map_err(|error| error.to_string())?;
+        assert_eq!(
+            value.get("timezone").and_then(serde_json::Value::as_str),
+            Some("local")
+        );
+        assert!(
+            value.get("metadata").is_none(),
+            "absent metadata must not be serialized"
+        );
+
+        let mut with_metadata = task;
+        with_metadata.timezone = "UTC".to_string();
+        with_metadata.metadata = Some(serde_json::json!({
+            "workspace_id": "ws-1",
+            "notification": {"route": "im", "quiet": true}
+        }));
+        let encoded = serde_json::to_value(&with_metadata).map_err(|error| error.to_string())?;
+        assert_eq!(
+            encoded.get("metadata"),
+            with_metadata.metadata.as_ref(),
+            "the framework stores host metadata without interpretation"
+        );
+        let decoded: CronTask =
+            serde_json::from_value(encoded).map_err(|error| error.to_string())?;
+        assert_eq!(decoded.timezone, "UTC");
+        assert_eq!(decoded.metadata, with_metadata.metadata);
+
+        let edit: CronTaskEdit = serde_json::from_value(serde_json::json!({
+            "name": "edit",
+            "cron_expr": "0 9 * * 1",
+            "prompt": "run"
+        }))
+        .map_err(|error| error.to_string())?;
+        assert!(edit.timezone.is_none());
+        assert!(edit.metadata.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn add_rejects_invalid_cron_and_timezone_before_writing() -> Result<(), String> {
+        let temp = std::env::temp_dir().join(format!(
+            "echo-scheduler-add-validation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp).map_err(|error| error.to_string())?;
+        let path = temp.join("cron-tasks.json");
+        let store = CronTaskStore::new().with_path(path.clone());
+
+        let invalid_cron = CronTask::new("bad-cron", "0 9 * * 8", "run");
+        assert!(store.add(invalid_cron).await.is_err());
+        let invalid_weekday = CronTask::new("bad-weekday", "0 9 * * FUNDAY", "run");
+        assert!(store.add(invalid_weekday).await.is_err());
+        let mut invalid_timezone = CronTask::new("bad-timezone", "0 9 * * 1", "run");
+        invalid_timezone.timezone = "Asia/Shanghai".to_string();
+        assert!(store.add(invalid_timezone).await.is_err());
+        let mut invalid_offset = CronTask::new("bad-offset", "0 9 * * 1", "run");
+        invalid_offset.timezone = "+14:01".to_string();
+        assert!(store.add(invalid_offset).await.is_err());
+
+        assert!(
+            !path.exists(),
+            "rejected tasks must not create the definitions file"
+        );
+        assert!(
+            store
+                .load_all()
+                .await
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+
+        let mut valid = CronTask::new("valid", "0 9 * * MON-FRI", "run");
+        valid.timezone = "+08:00".to_string();
+        valid.metadata = Some(serde_json::json!({"workspace_id": "ws-1"}));
+        let stored = store
+            .add(valid.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(stored.timezone, "+08:00");
+        assert_eq!(stored.metadata, valid.metadata);
+        let loaded = store.load_all().await.map_err(|error| error.to_string())?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded.first().map(|task| task.timezone.as_str()),
+            Some("+08:00")
+        );
+        std::fs::remove_dir_all(&temp).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn remove_exact_does_not_remove_tasks_with_the_same_prefix() -> Result<(), String> {
         let temp = std::env::temp_dir().join(format!(
@@ -1291,6 +1950,8 @@ mod management_edit_tests {
             name: name.into(),
             cron_expr: "*/5 * * * *".into(),
             prompt: "更新 中文 👋".into(),
+            timezone: None,
+            metadata: None,
         }
     }
 
@@ -1387,6 +2048,111 @@ mod management_edit_tests {
             store.edit(&expected, edit("must not retry")).await,
             Err(SchedulerEditError::AuthorityUnavailable(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edit_applies_optional_timezone_and_metadata_and_validates_them() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("tasks.json");
+        let store = CronTaskStore::new().with_path(path.clone());
+        let mut task = CronTask::new("editable", "0 9 * * 1", "old");
+        task.timezone = "UTC".into();
+        task.metadata = Some(serde_json::json!({"workspace_id": "ws-1"}));
+        let expected = store.add(task).await?;
+
+        // `None` keeps the existing timezone and host metadata.
+        let preserved = store
+            .edit(
+                &expected,
+                CronTaskEdit {
+                    name: "renamed".into(),
+                    cron_expr: "0 9 * * 1-5".into(),
+                    prompt: "new".into(),
+                    timezone: None,
+                    metadata: None,
+                },
+            )
+            .await?;
+        assert_eq!(preserved.timezone, "UTC");
+        assert_eq!(
+            preserved.metadata,
+            Some(serde_json::json!({"workspace_id": "ws-1"}))
+        );
+        assert_ne!(preserved.definition_id, expected.definition_id);
+
+        // `Some` applies the new values; framework metadata stays opaque.
+        let replaced_metadata = serde_json::json!({
+            "workspace_id": "ws-2",
+            "notification": {"channel": "im"}
+        });
+        let updated = store
+            .edit(
+                &preserved,
+                CronTaskEdit {
+                    name: "renamed".into(),
+                    cron_expr: "0 9 * * 1-5".into(),
+                    prompt: "new".into(),
+                    timezone: Some("+08:00".into()),
+                    metadata: Some(replaced_metadata.clone()),
+                },
+            )
+            .await?;
+        assert_eq!(updated.timezone, "+08:00");
+        assert_eq!(updated.metadata, Some(replaced_metadata));
+
+        let bytes = std::fs::read(&path)?;
+        let noop = store
+            .edit(
+                &updated,
+                CronTaskEdit {
+                    name: "renamed".into(),
+                    cron_expr: "0 9 * * 1-5".into(),
+                    prompt: "new".into(),
+                    timezone: None,
+                    metadata: None,
+                },
+            )
+            .await?;
+        assert_eq!(noop, updated);
+        assert_eq!(std::fs::read(&path)?, bytes);
+
+        let invalid_timezone = store
+            .edit(
+                &updated,
+                CronTaskEdit {
+                    name: "bad timezone".into(),
+                    cron_expr: "0 9 * * 1-5".into(),
+                    prompt: "new".into(),
+                    timezone: Some("Asia/Shanghai".into()),
+                    metadata: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            invalid_timezone,
+            Err(SchedulerEditError::InvalidTimezone)
+        ));
+        assert_eq!(std::fs::read(&path)?, bytes);
+
+        let invalid_weekday = store
+            .edit(
+                &updated,
+                CronTaskEdit {
+                    name: "bad weekday".into(),
+                    cron_expr: "0 9 * * 8".into(),
+                    prompt: "new".into(),
+                    timezone: None,
+                    metadata: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            invalid_weekday,
+            Err(SchedulerEditError::InvalidCron)
+        ));
+        assert_eq!(std::fs::read(&path)?, bytes);
+        assert_eq!(store.get(&updated.id).await?, Some(updated));
         Ok(())
     }
 }

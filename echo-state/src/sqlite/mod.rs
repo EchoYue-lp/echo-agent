@@ -36,3 +36,7 @@ pub use schema::{
 pub use transcript::{
     SqliteTranscriptMessageRef, load_transcript_message_ref, store_transcript_message_ref,
 };
+
+/// SQLite driver re-export for framework crates that implement their own
+/// stores on top of the shared persistence foundation.
+pub use rusqlite;

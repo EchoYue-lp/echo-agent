@@ -90,7 +90,7 @@ Most AI agent frameworks live in Python. **echo-agent** brings full-featured Age
 | **Multi-agent** | Subagent dispatch + teams | Graph | Crew | Conversation |
 | **Streaming** | Native async streams | Callback | Limited | Callback |
 | **MCP protocol** | Native (stdio/SSE/HTTP) | Via LangChain | No | No |
-| **IM channels** | QQ + Feishu built-in | No | No | No |
+| **IM channels** | QQ + Feishu + DingTalk built-in | No | No | No |
 | **Workflow** | Graph + DAG + Sequential | StateGraph | Sequential | Sequential |
 | **Context compression** | SlidingWindow + LLM + Hybrid | No | No | No |
 | **Guardrails** | Rule + LLM filtering | No | No | No |
@@ -149,7 +149,7 @@ Task APIs are part of the framework core and do not have a separate feature flag
 | `media` | yes | PDF/Excel/Word/image extraction |
 | `data` | yes | Polars-powered data tools |
 | `statistics` | yes | Statistical analysis tools |
-| `channels` | yes | QQ Bot and Feishu IM integrations |
+| `channels` | yes | QQ Bot, Feishu and DingTalk IM integrations |
 | `git` | yes | Git operations tools |
 | `database` | yes | SQL database tools |
 | `rag` | yes | Retrieval-Augmented Generation |
@@ -226,7 +226,7 @@ echo-agent ships with **67 registered tools** across 8 crates. The prelude expos
 | **ACP Agent** | Stable v1 Client-Agent adapter over `AgentTurnDriver` | `AcpAgentAdapter::new(factory)` |
 | **MCP Protocol** | Connect any MCP server (stdio / SSE / HTTP) | `mcp.connect(McpServerConfig::stdio(...))` |
 | **Skill System** | Progressive disclosure: discover → activate → use | `agent.load_skill("web_research")` |
-| **IM Channels** | QQ Bot (WebSocket) & Feishu (Webhook) built-in | `ChannelManager::new()` |
+| **IM Channels** | QQ Bot (WebSocket), Feishu (long connection/Webhook) and DingTalk (Stream) built-in | `ChannelManager::new()` |
 | **Web Tools** | 搜索（Exa/DuckDuckGo/Brave/Tavily）+ 独立网页获取 | `WebSearchTool::auto()` |
 | **Research Tools** | ArXiv, Semantic Scholar, PDF fetch, BibTeX generation | `ArxivSearchTool` |
 | **Media Tools** | PDF, Excel, Word, multimodal image viewing | `ViewImageTool` |
@@ -255,7 +255,7 @@ echo-agent/
 ├── echo-execution/      Sandbox, skills, and tool execution
 ├── echo-state/          Memory, compression, and audit logging
 ├── echo-orchestration/  Workflow, human-loop, and DAG tasks
-├── echo-integration/    LLM providers, MCP, and IM channels (QQ/Feishu)
+├── echo-integration/    LLM providers, MCP, and IM channels (QQ/Feishu/DingTalk)
 ├── echo-tools/          Domain tools: chart, data, database, git, media, web, rag
 ├── echo-agent-learning/ Non-published lessons, demos, composite examples, and facade contracts
 ├── src/                 Agent engine, re-exports, and facade layer
@@ -279,7 +279,7 @@ The framework accepts typed `FrameworkConfig`, `AgentConfig`, `LlmConfig`, `Perm
 - **Comprehensive unit tests** — full coverage across all modules
 - **8 framework/runtime packages + 1 learning package** — the multilingual SDK is maintained in the independent [echo-agent-sdk](https://github.com/EchoYue-lp/echo-agent-sdk) repository
 - **Multi-modal** — text, images (base64 & URL), and file attachments in a single message
-- **IM integration** — QQ Bot (WebSocket) & Feishu (Webhook) out of the box
+- **IM integration** — QQ Bot (WebSocket), Feishu (long connection/Webhook) and DingTalk (Stream) out of the box
 - **Declarative workflows** — define agent graphs in YAML/JSON, no Rust code required
 - **Unified retry** — one `RetryPolicy` for all external calls (LLM, MCP, sandbox)
 - **Zero-cost abstractions** — compiled to native code, no runtime overhead
@@ -792,7 +792,7 @@ Also supports **streaming execution**: `graph.run_stream(state).await?` yields `
 
 ### 18. IM Channels — Deploy agents to messaging platforms
 
-Connect your agent to QQ (WebSocket) and Feishu (Webhook) with automatic token management and reconnection.
+Connect your agent to QQ (WebSocket), Feishu (long connection/Webhook) and DingTalk (Stream) with automatic token management and reconnection.
 
 ```rust,ignore
 // Requires feature: channels

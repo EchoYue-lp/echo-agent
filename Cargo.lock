@@ -1438,10 +1438,12 @@ dependencies = [
 name = "echo_integration"
 version = "0.2.0"
 dependencies = [
+ "aes",
  "async-stream",
  "async-trait",
  "axum",
  "base64",
+ "cbc",
  "chrono",
  "dashmap",
  "dotenvy",
@@ -1452,8 +1454,10 @@ dependencies = [
  "prost",
  "rand 0.9.5",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "subtle",
  "tempfile",

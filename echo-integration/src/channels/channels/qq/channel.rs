@@ -49,6 +49,7 @@ impl QqConfig {
 /// QQ Bot IM channel implementation
 pub struct QqChannel {
     config: QqConfig,
+    webhook: Option<(String, String)>,
     /// Shared HTTP client (connection pool reuse)
     http: reqwest::Client,
     token_manager: Option<Arc<TokenManager>>,
@@ -62,6 +63,13 @@ pub struct QqChannel {
 }
 
 impl QqChannel {
+    /// 将该实例的入站方式切换为 QQ 开放平台的 HTTP 回调。
+    pub fn with_webhook(mut self, bind: String, path: String) -> Result<Self> {
+        super::super::callback::validate(&bind, &path)
+            .map_err(|e| ReactError::Channel(Box::new(e)))?;
+        self.webhook = Some((bind, path));
+        Ok(self)
+    }
     pub fn new(config: QqConfig) -> Result<Self> {
         if config.app_id.is_empty() || config.client_secret.is_empty() {
             return Err(ReactError::Channel(Box::new(ChannelError::InvalidConfig(
@@ -71,6 +79,7 @@ impl QqChannel {
 
         Ok(Self {
             config,
+            webhook: None,
             http: reqwest_client(),
             token_manager: None,
             send_tx: None,
@@ -192,8 +201,15 @@ impl ChannelPlugin for QqChannel {
         let cancellation = self.gateway_cancel.clone();
         let transport = self.transport.clone();
         let client_secret = self.config.client_secret.clone();
+        let webhook = self.webhook.clone();
         let gateway_handle = tokio::spawn(async move {
             let mut observation = transport.task_guard();
+            if let Some((bind, path)) = webhook {
+                super::webhook::run(bind, path, client_secret, wrapper, transport, cancellation)
+                    .await;
+                observation.finish();
+                return;
+            }
             let mut reconnect_delay: u64 = 1;
             const MAX_DELAY: u64 = 60;
             // If connection exceeds this threshold it is considered stable; reset backoff delay

@@ -4158,7 +4158,9 @@ mod management_receipt_tests {
                     CronTaskEdit {
                         name: "bypass".into(),
                         cron_expr: "*/5 * * * *".into(),
-                        prompt: "bypass".into()
+                        prompt: "bypass".into(),
+                        timezone: None,
+                        metadata: None,
                     }
                 )
                 .await,
@@ -4171,6 +4173,8 @@ mod management_receipt_tests {
                     name: "new".into(),
                     cron_expr: "*/10 * * * *".into(),
                     prompt: "new prompt".into(),
+                    timezone: None,
+                    metadata: None,
                 },
             )
             .await?;
@@ -4324,6 +4328,8 @@ mod management_receipt_tests {
                     name: "new".into(),
                     cron_expr: "*/10 * * * *".into(),
                     prompt: "new".into(),
+                    timezone: None,
+                    metadata: None,
                 },
             )
             .await?;

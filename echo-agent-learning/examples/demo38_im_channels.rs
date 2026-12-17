@@ -13,6 +13,9 @@
 //! admits return without a response stream. Pressure/runtime/native checks need
 //! separate evidence; these comments do not qualify login or delivery.
 
+//!
+//! 如已配置外部 HTTPS 转发，可设置 QQ_WEBHOOK_BIND 或 FEISHU_WEBHOOK_BIND
+//! 选择回调方式。飞书还需 FEISHU_VERIFICATION_TOKEN，加密时设置 FEISHU_ENCRYPT_KEY。
 mod support;
 
 use std::sync::Arc;
@@ -36,16 +39,39 @@ async fn main() -> echo_agent::error::Result<()> {
         std::env::var("QQ_APP_ID"),
         std::env::var("QQ_CLIENT_SECRET"),
     ) {
-        manager.register(Box::new(QqChannel::new(QqConfig::new(app_id, secret))?))?;
+        let mut channel = QqChannel::new(QqConfig::new(app_id, secret))?;
+        if let Ok(bind) = std::env::var("QQ_WEBHOOK_BIND") {
+            channel = channel.with_webhook(bind, "/webhook/qqbot".into())?;
+        }
+        manager.register(Box::new(channel))?;
     }
 
     if let (Ok(app_id), Ok(secret)) = (
         std::env::var("FEISHU_APP_ID"),
         std::env::var("FEISHU_APP_SECRET"),
     ) {
-        manager.register(Box::new(FeishuChannel::new(FeishuConfig::new_long_poll(
-            app_id, secret,
-        ))?))?;
+        let channel = if let Ok(bind) = std::env::var("FEISHU_WEBHOOK_BIND") {
+            let token = std::env::var("FEISHU_VERIFICATION_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    echo_agent::error::ReactError::Other("请设置 FEISHU_VERIFICATION_TOKEN".into())
+                })?;
+            let channel = FeishuChannel::new(FeishuConfig::new_webhook(
+                app_id,
+                secret,
+                bind,
+                "/webhook/feishu".into(),
+                Some(token),
+            ))?;
+            match std::env::var("FEISHU_ENCRYPT_KEY") {
+                Ok(key) => channel.with_webhook_encrypt_key(key)?,
+                Err(_) => channel,
+            }
+        } else {
+            FeishuChannel::new(FeishuConfig::new_long_poll(app_id, secret))?
+        };
+        manager.register(Box::new(channel))?;
     }
 
     if manager.is_empty() {

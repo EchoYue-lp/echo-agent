@@ -3,6 +3,14 @@
 //! Provides [`CronTask`] definitions, [`CronTaskStore`] for persistence,
 //! and [`SchedulerRunner`] for periodic execution.
 //!
+//! Cron weekdays use standard cron numbering (`0`/`7` = Sunday, `1` = Monday)
+//! and are normalized before the internal cron parser sees them. A task may
+//! select a `local`, `UTC`/`Z` or fixed `±HH:MM` timezone; `next_run` evaluates
+//! the expression in that timezone and returns UTC. `CronTask::metadata` is
+//! opaque host data that the framework stores without interpreting it.
+//! With the `sqlite` feature, [`SqliteScheduleStore`] implements
+//! [`ScheduleStore`] on the shared `echo_state` SQLite foundation.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -29,6 +37,8 @@
 
 mod cron_task;
 mod runner;
+#[cfg(feature = "sqlite")]
+mod schedule_sqlite;
 mod schedule_store;
 
 pub use cron_task::{CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, SchedulerEditError};
@@ -39,6 +49,10 @@ pub use runner::{
     SchedulerManualCause, SchedulerManualError, SchedulerManualReceipt, SchedulerOccurrenceRef,
     SchedulerOccurrenceSnapshot, SchedulerRunner, SchedulerSettlementRecord, SchedulerStoreFailure,
     SchedulerTrigger,
+};
+#[cfg(feature = "sqlite")]
+pub use schedule_sqlite::{
+    SCHEDULE_DDL, SqliteScheduleStore, ensure_schedule_schema, open_schedule_store,
 };
 pub use schedule_store::{
     InMemoryScheduleStore, ScheduleAdmission, ScheduleClaim, ScheduleConfig, ScheduleOccurrence,

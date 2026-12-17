@@ -216,3 +216,60 @@ async fn direct_push_waits_for_subscription_and_lost_ack_is_unknown()
     plugin.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn verified_conversations_restore_preexisting_receipts_without_replaying_input() -> Result<()>
+{
+    let store = super::super::weixin::test_store();
+    let config = config();
+    let ns = config.namespace();
+    for (kind, peer) in [
+        (ChatType::Direct, "u"),
+        (ChatType::Group, "g"),
+        (ChatType::Group, "other"),
+    ] {
+        store
+            .put(&ns, &target("bot", kind, peer), json!(true))
+            .await?;
+    }
+    store
+        .put(&ns, &target("different", ChatType::Group, "g"), json!(true))
+        .await?;
+    store.put(&ns, "malformed", json!(true)).await?;
+    store
+        .put(
+            &ns,
+            &target("bot", ChatType::Direct, "hidden"),
+            json!(false),
+        )
+        .await?;
+    let sender = WecomChannel::new(config.clone(), store.clone())?.sender();
+    assert!(sender.discovered().await.is_empty());
+    let rows = sender.verified_conversations().await?;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|(kind, peer, _)| *kind == ChatType::Direct && peer == "u")
+    );
+    assert!(
+        rows.iter()
+            .any(|(kind, peer, _)| *kind == ChatType::Group && peer == "g")
+    );
+    let direct = WecomChannel::new(
+        WecomConfig {
+            access: WecomAccess::DirectOnly,
+            ..config.clone()
+        },
+        store.clone(),
+    )?;
+    assert_eq!(direct.sender().verified_conversations().await?.len(), 1);
+    let other = WecomChannel::new(
+        WecomConfig {
+            generation: "new".into(),
+            ..config
+        },
+        store,
+    )?;
+    assert!(other.sender().verified_conversations().await?.is_empty());
+    Ok(())
+}

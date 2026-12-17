@@ -73,7 +73,9 @@ pub mod manager;
 pub mod session;
 pub mod types;
 
+pub use channels::dingtalk::{DingTalkChannel, DingTalkConfig};
 pub use channels::feishu::channel::{FeishuChannel, FeishuConfig};
+pub use channels::qq::binding as qq_binding;
 pub use channels::qq::channel::{QqChannel, QqConfig};
 pub use channels::wecom;
 pub use channels::weixin;
@@ -89,6 +91,7 @@ pub use types::*;
 
 pub mod prelude {
     pub use super::ChannelPlugin;
+    pub use super::channels::dingtalk::{DingTalkChannel, DingTalkConfig};
     pub use super::channels::feishu::channel::{FeishuChannel, FeishuConfig};
     pub use super::channels::qq::channel::{QqChannel, QqConfig};
     pub use super::channels::wecom;

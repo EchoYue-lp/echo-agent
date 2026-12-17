@@ -264,7 +264,7 @@ fn observe_gateway_readiness(transport: &TransportStatus, payload: &serde_json::
 }
 
 /// Parse and handle Gateway events (op=0)
-async fn handle_gateway_event(
+pub(super) async fn handle_gateway_event(
     handler: Arc<dyn MessageHandler>,
     payload: &serde_json::Value,
     access_token: &str,
@@ -302,7 +302,11 @@ async fn handle_c2c_message(
 ) -> std::result::Result<(), ChannelError> {
     let data = &payload["d"];
 
-    let sender_id = require_sender_id(data["author"]["id"].as_str())?;
+    let sender_id = require_sender_id(
+        data["author"]["id"]
+            .as_str()
+            .or_else(|| data["author"]["user_openid"].as_str()),
+    )?;
     let text = data["content"].as_str().unwrap_or("").to_string();
     let message_id = data["id"].as_str().unwrap_or("").to_string();
 
@@ -330,7 +334,11 @@ async fn handle_group_at_message(
 ) -> std::result::Result<(), ChannelError> {
     let data = &payload["d"];
 
-    let sender_id = require_sender_id(data["author"]["id"].as_str())?;
+    let sender_id = require_sender_id(
+        data["author"]["id"]
+            .as_str()
+            .or_else(|| data["author"]["member_openid"].as_str()),
+    )?;
     // In QQ Bot v2 API the group chat ID field is group_openid; also compatible with legacy format group.id
     let group_id = require_conversation_id(
         data["group_openid"]

@@ -21,6 +21,7 @@ exclude = ["**/.DS_Store"]
 [features]
 default = []
 websocket = ["dep:tokio-tungstenite"]
+sqlite = ["echo_state/sqlite"]
 
 [dependencies]
 echo_core = { version = "0.2.0", path = "../echo-core" }

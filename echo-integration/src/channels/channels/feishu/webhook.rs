@@ -65,7 +65,12 @@ fn verify_feishu_signature(
 }
 
 /// Webhook state
+pub(super) struct Keys {
+    pub signing: Option<String>,
+    pub encrypt: Option<String>,
+}
 struct WebhookState {
+    encrypt_key: Option<String>,
     handler: Arc<dyn MessageHandler>,
     verification_token: Option<String>,
     /// Signing key (for HMAC signature verification)
@@ -79,6 +84,38 @@ fn empty_response(status: axum::http::StatusCode) -> axum::response::Response {
     let mut response = axum::response::Response::new(axum::body::Body::empty());
     *response.status_mut() = status;
     response
+}
+
+fn decrypt_event(
+    key: &str,
+    headers: &axum::http::HeaderMap,
+    raw: &[u8],
+    body: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::Digest;
+    let mut buf = STANDARD.decode(body.get("encrypt")?.as_str()?).ok()?;
+    let (iv, data) = buf.split_at_mut_checked(16)?;
+    let plain = super::super::callback::decrypt(&Sha256::digest(key.as_bytes()), iv, data, 16)?;
+    let clear: serde_json::Value = serde_json::from_slice(plain).ok()?;
+    if clear["type"] != "url_verification" || clear["challenge"].as_str().is_none() {
+        let ts = headers.get("x-lark-request-timestamp")?.to_str().ok()?;
+        let nonce = headers.get("x-lark-request-nonce")?.to_str().ok()?;
+        let signature = headers.get("x-lark-signature")?.to_str().ok()?;
+        if nonce.is_empty() || !super::super::callback::fresh(ts) {
+            return None;
+        }
+        let sum = Sha256::new()
+            .chain_update(ts)
+            .chain_update(nonce)
+            .chain_update(key)
+            .chain_update(raw)
+            .finalize();
+        if !bool::from(format!("{sum:x}").as_bytes().ct_eq(signature.as_bytes())) {
+            return None;
+        }
+    }
+    Some(clear)
 }
 
 /// Handle Feishu event
@@ -113,19 +150,30 @@ async fn handle_event(
             return empty_response(axum::http::StatusCode::BAD_REQUEST);
         }
     };
-    // 1. challenge 验证
-    if let Some(challenge) = body.get("challenge").and_then(|v| v.as_str()) {
-        info!("Feishu webhook: responding to challenge verification");
-        return axum::Json(json!({ "challenge": challenge })).into_response();
-    }
-
-    // 2. Verify verification_token
-    if let Some(ref expected_token) = state.verification_token {
-        let actual_token = body.get("header").and_then(|h| h["token"].as_str());
-        if actual_token != Some(expected_token.as_str()) {
-            warn!("Feishu webhook: verification_token mismatch");
+    let body = if let Some(key) = state.encrypt_key.as_deref() {
+        let Some(clear) = decrypt_event(key, &headers, &raw_body, &body) else {
+            return empty_response(axum::http::StatusCode::UNAUTHORIZED);
+        };
+        clear
+    } else {
+        body
+    };
+    let challenge = body.get("challenge").and_then(|v| v.as_str());
+    if let Some(token) = state.verification_token.as_deref() {
+        let actual = if challenge.is_some() {
+            body.get("token")
+        } else {
+            body.pointer("/header/token")
+        };
+        if !actual
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| bool::from(v.as_bytes().ct_eq(token.as_bytes())))
+        {
             return empty_response(axum::http::StatusCode::UNAUTHORIZED);
         }
+    }
+    if let Some(challenge) = challenge {
+        return axum::Json(json!({"challenge":challenge})).into_response();
     }
 
     // 4. Verify event type
@@ -264,12 +312,36 @@ async fn handle_event(
 }
 
 /// Start Webhook Server
+#[cfg(test)]
 pub(super) async fn run_webhook_server(
     bind_addr: String,
     webhook_path: String,
     handler: Arc<dyn MessageHandler>,
     verification_token: Option<String>,
     signing_key: Option<String>,
+    transport: TransportStatus,
+    cancellation: CancellationToken,
+) -> Result<(), echo_core::error::ChannelError> {
+    serve_events(
+        bind_addr,
+        webhook_path,
+        handler,
+        verification_token,
+        Keys {
+            signing: signing_key,
+            encrypt: None,
+        },
+        transport,
+        cancellation,
+    )
+    .await
+}
+pub(super) async fn serve_events(
+    bind_addr: String,
+    webhook_path: String,
+    handler: Arc<dyn MessageHandler>,
+    verification_token: Option<String>,
+    keys: Keys,
     transport: TransportStatus,
     cancellation: CancellationToken,
 ) -> Result<(), echo_core::error::ChannelError> {
@@ -287,9 +359,10 @@ pub(super) async fn run_webhook_server(
             echo_core::error::ChannelError::InvalidConfig(format!("invalid webhook path: {error}"))
         })?;
     let state = Arc::new(WebhookState {
+        encrypt_key: keys.encrypt,
         handler,
         verification_token,
-        signing_key,
+        signing_key: keys.signing,
         processed_events: DashMap::new(),
         event_locks: DashMap::new(),
     });
@@ -470,6 +543,7 @@ mod tests {
     async fn missing_sender_never_reaches_feishu_webhook_handler() -> Result<(), String> {
         let calls = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(WebhookState {
+            encrypt_key: None,
             handler: Arc::new(CountingHandler {
                 calls: calls.clone(),
             }),
@@ -515,6 +589,7 @@ mod tests {
     async fn user_id_fallback_reaches_feishu_webhook_handler() -> Result<(), String> {
         let calls = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(WebhookState {
+            encrypt_key: None,
             handler: Arc::new(CountingHandler {
                 calls: calls.clone(),
             }),
@@ -556,6 +631,49 @@ mod tests {
         {
             return Err("Feishu webhook did not complete the user_id event".to_string());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod encrypted_tests {
+    use super::*;
+    use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::Digest;
+    #[test]
+    fn encrypted_feishu_uses_original_body_and_rejects_downgrade()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let key = "encryption-key";
+        let ts = chrono::Utc::now().timestamp().to_string();
+        let iv = [11u8; 16];
+        let clear = json!({"header":{"token":"token","event_type":"im.message.receive_v1"}});
+        let mut buf = serde_json::to_vec(&clear)?;
+        let len = buf.len();
+        buf.resize(len.saturating_add(16), 0);
+        let encrypted = cbc::Encryptor::<aes::Aes256>::new_from_slices(&Sha256::digest(key), &iv)
+            .map_err(|_| "fixture key")?
+            .encrypt_padded::<Pkcs7>(&mut buf, len)
+            .map_err(|_| "pad")?;
+        let body = json!({"encrypt":STANDARD.encode([iv.as_slice(),encrypted].concat())});
+        let raw = serde_json::to_vec_pretty(&body)?;
+        let digest = Sha256::new()
+            .chain_update(&ts)
+            .chain_update("nonce")
+            .chain_update(key)
+            .chain_update(&raw)
+            .finalize();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-lark-request-timestamp", ts.parse()?);
+        headers.insert("x-lark-request-nonce", "nonce".parse()?);
+        headers.insert("x-lark-signature", format!("{digest:x}").parse()?);
+        assert_eq!(
+            decrypt_event(key, &headers, &raw, &body),
+            Some(clear.clone())
+        );
+        assert!(decrypt_event(key, &headers, &serde_json::to_vec(&body)?, &body).is_none());
+        assert!(decrypt_event(key, &headers, &raw, &clear).is_none());
+        assert!(decrypt_event(key, &headers, &raw, &json!({"encrypt":"AA=="})).is_none());
         Ok(())
     }
 }

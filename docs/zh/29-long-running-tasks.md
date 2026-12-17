@@ -159,11 +159,55 @@ occurrence 在物理结算未知时不会自动重放。两条路径都不承诺
 exactly-once。Cron polling 本身也仍是 approximate：runner 离线期间错过的 schedule
 不会在没有明确 misfire policy 时自动补跑。
 
+### Cron 星期、时区与宿主元数据
+
+`CronTask::cron_expr` 支持标准 5 段（`分 时 日 月 星期`）表达式。星期字段采用标准
+cron 语义：`0` 和 `7` 表示周日，`1` 表示周一，…，`6` 表示周六；支持 `*`、单值、
+逗号列表、范围、步长和英文名（`SUN`..`SAT` 及全名，大小写不敏感）。框架在交给
+内部 cron 解析器前把星期字段展开为规范化序号集合（cron crate 序号：周日=1、
+周一=2、…、周六=7）；因此 `1` 始终是周一，`0`/`7` 是周日，`1-5` 是周一至周五，
+`*/2` 是周日、周二、周四与周六。5 段表达式补全秒和年份；也接受 6 段
+（`秒 分 时 日 月 星期`）或 7 段（`秒 分 时 日 月 星期 年`）cron-crate 表达式，
+星期字段走同一规范化。7 段单年任务只在指定年份触发，超出该年份后
+`next_run_after` 返回 `None`。
+
+`CronTask.timezone` 决定 cron 在哪个时区求值，默认 `"local"`（新任务及缺少该字段
+的旧记录均为 local；`local` 需小写，使用 `chrono::Local`，夏令时由 chrono 处理）。
+可接受语法为：大小写不敏感的 `UTC` 或 `Z`；固定偏移 `±HH:MM` 或大小写不敏感的
+`UTC±HH:MM`（`HH` 为 00–14、`MM` 为 00–59，范围 `-12:00..=+14:00`）。IANA 时区名
+（如 `Asia/Shanghai`）与其它非法值被拒绝；需要非本机固定时区时由调用方换算为偏移。
+`next_run`/`next_run_after` 在任务时区中计算 cron，并返回 UTC `DateTime<Utc>`；
+`next_run_after` 严格晚于传入边界。`CronTask::validate_cron` 与
+`CronTask::validate_timezone` 可分别校验表达式和时区。
+
+`CronTask.metadata: Option<serde_json::Value>` 是宿主拥有的不透明数据，用于工作区
+绑定、通知策略等应用语义；framework 只原样保存与返回，不解释其内容，`None` 时不
+序列化，旧记录默认 `None`。`CronTaskEdit` 增加可选 `timezone` 与 `metadata`：编辑时
+`None` 保留原值，`Some` 应用新值。`CronTaskStore::add`/`edit`（含 runner 的
+`add_task`/`edit_task` 路径）在写入前统一校验 cron（含星期）与 timezone；非法时不得
+写入任何 definition、revision 或文件内容。创建返回 `ReactError`；编辑分别返回
+`SchedulerEditError::InvalidCron` 与 `SchedulerEditError::InvalidTimezone`。
+
+### SQLite 业务后端
+
+`SqliteScheduleStore` 及 `ensure_schedule_schema`、`open_schedule_store`、
+`SCHEDULE_DDL` 位于 `echo_orchestration::scheduler`（`sqlite` feature，启用
+`echo_state/sqlite`）；`echo_agent` 的 `sqlite` feature 透传该 feature，所以
+`echo_agent::scheduler` 也重导出这些项。表名 `echo_agent_schedule`、
+`echo_agent_schedule_occurrence` 与 DDL 保持不变；`scope_id` 始终由调用方传入，
+store 不猜测工作区或用户划分。`with_authoritative_definitions()` 保留定义行权威语义：
+缓存同步不能覆盖当前定义或禁用控制，occurrence admission 校验捕获的
+`control_revision`。occurrence 的内部 delivery attempt 与调度业务行共享同一 SQLite
+owner 事务。application 侧的薄适配与旧实现清理由后续任务完成。设计取舍见
+[ADR 0119](../adr/0119-scheduler-weekday-timezone-metadata.md)。
+
 ### 编辑与观察同一次 occurrence
 
-`edit_task(expected, CronTaskEdit { name, cron_expr, prompt })` 沿原Store/control
-owner执行，保留ID、创建时间与最新status；实际变更产生新definition和checked
-control revision，无变化不写入。陈旧definition返回冲突，不把陈旧status回写。
+`edit_task(expected, CronTaskEdit { name, cron_expr, prompt, timezone, metadata })`
+沿原Store/control owner执行，保留ID、创建时间与最新status；`timezone`与`metadata`
+为`None`时保留原值、`Some`时应用新值，并在写入前校验cron（含星期）与timezone。
+实际变更产生新definition和checked control revision，无变化不写入。陈旧definition
+返回冲突，不把陈旧status回写。
 已开始的callback继续使用旧快照；定义被替换/删除仅使摘要投影成为no-op，真实持久化错误仍上报。
 
 `run_once_with_receipt(id)` 与 `run_once` 走同一个原始执行路径。回执包含occurrence、
@@ -175,3 +219,4 @@ callback、物理未结算、投影和提交边界及已知身份。未知观察
 读页不claim、不重放callback、不创建TaskRun；必须显式继续加载，未读页和热投影淘汰
 不代表完成。poisoned file journal须沿原verified reopen恢复后才提供可信历史页。
 应用run/artifact链接只能由应用真实owner提供，不解析callback文案。精确失败边界见[ADR0093](../adr/0093-cron-management-receipts.md)。
+调度定义与 SQLite 后端边界见[ADR0119](../adr/0119-scheduler-weekday-timezone-metadata.md)。
