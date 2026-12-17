@@ -218,6 +218,37 @@ impl WecomSender {
     pub async fn discovered(&self) -> Vec<(String, Option<String>)> {
         self.discovered.lock().await.iter().cloned().collect()
     }
+    /// 从当前机器人、原凭据代次的交互凭证中恢复最近的可推送会话。
+    /// 仅列举协议记录，无需读取消息正文，不把未授权的 discovered 地址当成收件人。
+    pub async fn verified_conversations(&self) -> Result<Vec<(ChatType, String, u64)>> {
+        let ns = self.config.namespace();
+        let mut records = self.store.list(&ns).await?;
+        records.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+        Ok(records
+            .into_iter()
+            .filter_map(|row| {
+                if row.value != Value::Bool(true)
+                    || !row.namespace.iter().map(String::as_str).eq(ns)
+                {
+                    return None;
+                }
+                let [_, _, kind, peer]: [String; 4] = serde_json::from_str(&row.key).ok()?;
+                let kind = match kind.as_str() {
+                    "direct" => ChatType::Direct,
+                    "group" => ChatType::Group,
+                    _ => return None,
+                };
+                if !self.config.allows(kind, &peer)
+                    || target(&self.config.bot_id, kind, &peer) != row.key
+                {
+                    return None;
+                }
+                Some((kind, peer, row.updated_at))
+            })
+            .take(512)
+            .collect())
+    }
+
     pub async fn interacted(&self, kind: ChatType, peer: &str) -> Result<bool> {
         if !self.config.allows(kind, peer) {
             return Ok(false);

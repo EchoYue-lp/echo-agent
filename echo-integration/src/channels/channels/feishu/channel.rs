@@ -169,6 +169,7 @@ impl FeishuConfig {
 
 /// 飞书 IM 通道实现
 pub struct FeishuChannel {
+    encrypt_key: Option<String>,
     config: FeishuConfig,
     token_manager: Option<Arc<TokenManager>>,
     http: reqwest::Client,
@@ -184,6 +185,23 @@ pub struct FeishuChannel {
 }
 
 impl FeishuChannel {
+    /// 启用飞书官方加密事件格式。与旧版自定义 HMAC 验证互斥。
+    pub fn with_webhook_encrypt_key(mut self, key: String) -> Result<Self> {
+        if !matches!(
+            self.config.mode,
+            FeishuMode::Webhook {
+                signing_key: None,
+                ..
+            }
+        ) || key.trim().is_empty()
+        {
+            return Err(ReactError::Channel(Box::new(ChannelError::InvalidConfig(
+                "Encrypt Key 需要使用飞书回调模式".into(),
+            ))));
+        }
+        self.encrypt_key = Some(key);
+        Ok(self)
+    }
     pub fn new(config: FeishuConfig) -> Result<Self> {
         if config.app_id.is_empty() || config.app_secret.is_empty() {
             return Err(ReactError::Channel(Box::new(ChannelError::InvalidConfig(
@@ -193,6 +211,7 @@ impl FeishuChannel {
 
         Ok(Self {
             config,
+            encrypt_key: None,
             token_manager: None,
             http: http_client(),
             send_tx: None,
@@ -389,14 +408,17 @@ impl ChannelPlugin for FeishuChannel {
                 let bind_addr = bind.clone();
                 let webhook_path = path.clone();
                 let token = verification_token.clone();
-                let skey = signing_key.clone();
+                let skey = webhook::Keys {
+                    signing: signing_key.clone(),
+                    encrypt: self.encrypt_key.clone(),
+                };
 
                 let transport = self.transport.clone();
                 let cancellation = self.transport_cancel.clone();
                 let secret = self.config.app_secret.clone();
                 let task_handle = tokio::spawn(async move {
                     let mut observation = transport.task_guard();
-                    if let Err(e) = webhook::run_webhook_server(
+                    if let Err(e) = webhook::serve_events(
                         bind_addr,
                         webhook_path,
                         wrapper_handler,

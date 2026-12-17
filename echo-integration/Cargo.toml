@@ -21,7 +21,7 @@ exclude = ["**/.DS_Store"]
 [features]
 default = []
 mcp = ["dep:tokio-tungstenite", "echo_core/mcp"]
-channels = ["echo_core/channels", "dep:axum", "dep:tokio-tungstenite", "dep:uuid", "dep:matchit"]
+channels = ["echo_core/channels", "dep:axum", "dep:tokio-tungstenite", "dep:uuid", "dep:matchit", "dep:aes", "dep:cbc", "dep:ring", "dep:sha1"]
 # Explicit local fixtures for downstream tests; production constructors stay HTTPS-only.
 channel-test-support = ["channels"]
 
@@ -40,6 +40,10 @@ dotenvy = "0.15"
 # From echo-mcp
 tokio-tungstenite = { version = "0.24", features = ["native-tls"], optional = true }
 # From echo-channels
+aes = { version = "0.9", optional = true }
+cbc = { version = "0.2", optional = true }
+ring = { version = "0.17", optional = true }
+sha1 = { version = "0.10", optional = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 async-trait = "0.1"
 dashmap = "6"

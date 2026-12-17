@@ -612,6 +612,7 @@ pub enum ChannelTransportEvidence {
     LocalWebhookListener,
     WeixinAuthenticatedPoll,
     WecomSubscribed,
+    DingTalkStreamConnected,
 }
 
 /// A latest-value observation. It neither admits work nor schedules retries.

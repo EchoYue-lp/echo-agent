@@ -90,7 +90,7 @@ async fn main() -> Result<()> {
 | **多 Agent** | Subagent 调度 + 团队 | 图结构 | Crew 模式 | 对话模式 |
 | **流式输出** | 原生 async stream | 回调 | 有限 | 回调 |
 | **MCP 协议** | 原生（stdio/SSE/HTTP） | 通过 LangChain | 无 | 无 |
-| **IM 通道** | QQ + 飞书内置 | 无 | 无 | 无 |
+| **IM 通道** | QQ + 飞书 + 钉钉内置 | 无 | 无 | 无 |
 | **工作流** | Graph + DAG + Sequential | StateGraph | Sequential | Sequential |
 | **上下文压缩** | SlidingWindow + LLM + Hybrid | 无 | 无 | 无 |
 | **护栏系统** | 规则 + LLM 过滤 | 无 | 无 | 无 |
@@ -181,7 +181,7 @@ echo-agent 提供跨越 8 个 crate 的 **67 个注册工具**。Prelude 只导�
 | **ACP Agent** | 基于 `AgentTurnDriver` 的稳定 v1 Client-Agent adapter | `AcpAgentAdapter::new(factory)` |
 | **MCP 协议** | 接入任意 MCP 服务器（stdio/SSE/HTTP） | `mcp.connect(McpServerConfig::stdio(...))` |
 | **Skill 系统** | 渐进式披露：发现 → 激活 → 使用 | `agent.load_skill("web_research")` |
-| **IM 通道** | QQ Bot（WebSocket）+ 飞书（Webhook） | `ChannelManager::new()` |
+| **IM 通道** | QQ Bot（WebSocket）+ 飞书（长连接/Webhook）+ 钉钉（Stream） | `ChannelManager::new()` |
 | **Web 工具** | 搜索 + 网页获取 | `WebSearchTool::auto()` |
 | **论文检索工具** | ArXiv、Semantic Scholar、PDF 下载、BibTeX 生成 | `ArxivSearchTool` |
 | **媒体工具** | PDF、Excel、Word、多模态图片查看 | `ViewImageTool` |
@@ -225,7 +225,7 @@ echo-agent = { version = "0.2.0", default-features = false, features = ["mcp", "
 | `media` | PDF、Excel、Word、图片工具 | `lopdf`, `calamine`, `docx-rs` |
 | `data` | Polars 数据分析 | `polars` |
 | `statistics` | 统计分析工具 | — |
-| `channels` | QQ Bot + 飞书集成 | `echo-channels` |
+| `channels` | QQ Bot + 飞书 + 钉钉集成 | `echo-channels` |
 | `git` | Git 操作工具 | — |
 | `database` | 数据库查询工具 | `sqlx` |
 | `rag` | RAG 检索工具 | — |
@@ -250,7 +250,7 @@ echo-agent/
 ├── echo-execution/      沙箱、技能和工具执行
 ├── echo-state/          记忆、压缩和审计日志
 ├── echo-orchestration/  工作流、人工审批和 DAG 任务
-├── echo-integration/    LLM 提供方、MCP 和 IM 通道（QQ/飞书）
+├── echo-integration/    LLM 提供方、MCP 和 IM 通道（QQ/飞书/钉钉）
 ├── echo-tools/          领域工具：chart、data、database、git、media、web、rag
 ├── echo-agent-learning/ 不发布的学习课程、Demo、综合示例和 facade 合同
 ├── src/                 Agent 引擎、重导出和门面层
@@ -274,7 +274,7 @@ echo-agent/
 - **全模块单元测试** — 覆盖核心路径的测试
 - **8 个框架/运行时 package + 1 个学习 package** — 多语言 SDK 由独立的 [echo-agent-sdk](https://github.com/EchoYue-lp/echo-agent-sdk) 仓库维护
 - **多模态** — 文本、图片（base64 & URL）、文件附件混合消息
-- **IM 集成** — QQ Bot（WebSocket）& 飞书（Webhook）开箱即用
+- **IM 集成** — QQ Bot（WebSocket）、飞书（长连接/Webhook）与钉钉（Stream）开箱即用
 - **声明式工作流** — 用 YAML/JSON 定义 Agent 图，无需写 Rust 代码
 - **统一重试** — 一套 `RetryPolicy` 覆盖所有外部调用（LLM、MCP、沙箱）
 - **零成本抽象** — 编译为原生代码，无运行时开销
@@ -581,7 +581,7 @@ let result = graph.run(state).await?;
 
 ### 18. IM 通道 — 将 Agent 部署到即时通讯平台
 
-通过 QQ（WebSocket）和飞书（Webhook）连接你的 Agent，自动管理 Token 和重连。
+通过 QQ（WebSocket）、飞书（长连接/Webhook）和钉钉（Stream）连接你的 Agent，自动管理 Token 和重连。
 
 ```rust
 // QQ Bot — WebSocket 网关

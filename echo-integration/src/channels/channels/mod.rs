@@ -1,3 +1,5 @@
+mod callback;
+pub mod dingtalk;
 pub mod feishu;
 pub mod qq;
 pub mod wecom;

@@ -1,10 +1,20 @@
 # IM Channels —— Integrating with Messaging Platforms
 
-echo-agent connects Agents to QQ Bot, Feishu and other IM platforms through a pluggable architecture. A native personal Weixin adapter is present in the current source candidate; compilation, native integration and live platform acceptance remain pending, with limitations below.
+echo-agent connects Agents to QQ Bot, Feishu, DingTalk and other IM platforms through a pluggable architecture. A native personal Weixin adapter is present in the current source candidate; compilation, native integration and live platform acceptance remain pending, with limitations below.
 
 The channel service owns the complete output stream for admitted messages. QQ and Feishu resume reading after the original inner handler finishes setup, while that service continues sending output and waiting for human replies. `handle_stream_with_admission` forwards the original setup result without adding input or task state. A transport disconnect does not drop an admitted stream.
 
 `OutboundSendObserver` separates queue admission, network admission, and the original send result. A proven failure before HTTP is `NotSent`; an attempted request without a confirmed result is `Unknown`. Applications own recovery policy. The original QQ/Feishu sender observes receipts even after its caller leaves. Stop closes admission, settles unsent requests, and joins active HTTP without aborting it. Only unsent results produced by the service-close branch count as normal shutdown; storage and token failures remain errors.
+
+## DingTalk Stream long connection
+
+Create an internal-application DingTalk bot in Stream mode, then pass the application Client ID and Client Secret to `DingTalkConfig::new(client_id, client_secret)` and use `echo_agent::channels::{DingTalkChannel, DingTalkConfig}` under the `channels` feature. The channel registers a one-time connection ticket through `/v1.0/gateway/connections/open` and then opens a WebSocket from the local host, so no public callback address is required. A successful `start` only means that the original transport task was spawned; the transport observation is Ready with `DingTalkStreamConnected` evidence only after the WebSocket handshake succeeds.
+
+A server disconnect triggers a new registration and connection. Group callbacks that explicitly exclude the bot from mentions are ignored. The channel remembers admitted message IDs for five minutes and acknowledges duplicates without invoking the Agent again.
+
+Replies use DingTalk’s HTTPS session endpoint. A private gateway configured with `with_api_domain` can supply a same-origin `/robot/sendBySession?session=…` URL over HTTPS. Registration and replies never follow redirects. HTTP loopback requires a test build or the `echo_integration/channel-test-support` feature.
+
+The inbound surface accepts direct messages and group messages that @ the bot. Text, rich-text text and recognized voice text are supported. Senders use the `staff:<senderStaffId>` namespace when available and `sender:<senderId>` otherwise; a group uses `conversationId` as its independent conversation target. Replies are Markdown messages posted to the per-message `sessionWebhook`. That URL is a short-lived credential kept only in the current channel instance's memory and reused by conversation; it expires and cannot survive an instance replacement, so it is not a scheduled- or background-task notification destination. Platform acceptance requires a successful HTTP response with `errcode == 0`; an explicit rejection is not resent and an unconfirmed outcome remains Unknown. This implementation does not register event subscriptions or support proactive pushes, interactive cards, media upload or media transfer. See [ADR 0120](../adr/0120-dingtalk-stream-channel.md).
 
 ## Architecture Overview
 

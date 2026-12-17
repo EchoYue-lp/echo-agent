@@ -1,10 +1,26 @@
 # IM Channels —— 接入即时通讯平台
 
-echo-agent 支持将 Agent 接入 QQ Bot、飞书等 IM 平台，通过插件化架构实现消息自动收发。个人微信原生 adapter 已加入当前源码候选；其编译、原生接入及真实平台验收仍待完成，限制见下文。
+echo-agent 支持将 Agent 接入 QQ Bot、飞书、钉钉等 IM 平台，通过插件化架构实现消息自动收发。个人微信原生 adapter 已加入当前源码候选；其编译、原生接入及真实平台验收仍待完成，限制见下文。
 
 渠道服务持有已准入消息的完整发送流。QQ／飞书的接收循环等待原内层 handler 初始化结果后继续读取，后续正文发送与 HITL 等待由原服务继续驱动；`handle_stream_with_admission` 只转交原初始化结果，不新增输入或任务状态。断线不会丢弃已准入的发送流。
 
 `OutboundSendObserver` 分别观察队列准入、实际网络准入与原发送结果。确定未开始 HTTP 的失败为 `NotSent`，在途请求缺少可确认回执为 `Unknown`；应用决定恢复策略。QQ／飞书原 sender 观察已入队请求的回执，调用者退出不取消该观察。停止时关闭新准入、结算未发送项并等待已开始 HTTP，自然 join 原任务；仅原关闭分支产生的未发送结果属于正常退出，存储或 token 错误仍单独保留。
+
+## 机器人扫码与 URL 回调
+
+QQ 的 `echo_agent::channels::integration::qq_binding::Binding::begin()` 发起绑定。宿主仅展示 `qr_url()` 生成的临时二维码，轮询 `poll()`，取消或过期后释放绑定。获得凭据后单独启动渠道。
+
+QQ 和钉钉实例可调用 `with_webhook` 代替长连接。飞书使用 `FeishuConfig::new_webhook` 和可选的 `FeishuChannel::with_webhook_encrypt_key`。启用回调时将 HTTPS 入口转发到本地监听器，保留签名头、查询参数和请求原文。监听成功仅产生 `LocalWebhookListener`。详见[回调协议决策](../adr/0121-im-callbacks.md)。
+
+## 钉钉机器人 Stream 长连接
+
+在钉钉开发者后台创建企业内部应用机器人并选择 Stream 模式后，把应用 Client ID 与 Client Secret 交给 `DingTalkConfig::new(client_id, client_secret)`，并使用 `channels` feature 下的 `echo_agent::channels::{DingTalkChannel, DingTalkConfig}`。渠道向 `/v1.0/gateway/connections/open` 注册一次性连接凭证，再从本机建立 WebSocket，无需公网回调地址。`start` 成功只表示原传输任务已启动；只有传输观察状态为 Ready 且证据是 `DingTalkStreamConnected` 才表示 WebSocket 握手已确认。
+
+服务端请求断连时，渠道会重新注册并自动连接。群聊回调明确标记未 @ 机器人时会被忽略。渠道只对已接纳的消息按 `msgId` 排重，窗口为五分钟。收到重复回调时仍向平台确认，同一条消息只交给 Agent 一次。
+
+默认使用钉钉的 HTTPS 会话回复地址。专有网关可通过 `with_api_domain` 设置 HTTPS 基址并提供同源的 `/robot/sendBySession?session=…`。注册和回复均不跟随 HTTP 重定向。本地回环 HTTP 仅限测试构建或显式开启 `echo_integration/channel-test-support`。
+
+入口只处理单聊和群内 @ 机器人的文字消息，包括富文本文字和语音识别文本。发送者优先使用 `staff:<senderStaffId>`，缺失时使用 `sender:<senderId>`，群聊以 `conversationId` 作为独立会话目标。回复通过每条入站消息下发的 `sessionWebhook` 以 Markdown 发送；该地址是短期凭证，只保存在当前渠道实例内存中，按会话复用，过期或换实例即失效，因此不能作为定时任务或后台任务的通知目的地。平台接纳以 HTTP 成功且 `errcode == 0` 为准；明确的拒绝不重发，无响应或无法确认的响应为 Unknown。如需由宿主主动通知指定会话，请使用独立的 `DingTalkConfig::notify_text`，详见[主动通知决策](../adr/0122-dingtalk-notifications.md)。不支持互动卡片和媒体收发。详见 [ADR 0120](../adr/0120-dingtalk-stream-channel.md)。
 
 ## 企业微信智能机器人
 
@@ -12,7 +28,7 @@ echo-agent 支持将 Agent 接入 QQ Bot、飞书等 IM 平台，通过插件化
 
 在 `channels` feature 下使用 `echo_agent::channels::wecom::{WecomAccess, WecomChannel, WecomConfig}`。通过 `WecomChannel::new(config, store)` 注入支持原子条件写入的独立 Store，注册到 ChannelManager。宿主通过 `WecomConfig.access` 指定对话范围。`WecomAccess::All` 接受所有单聊和群内 @ 机器人的文字，`DirectOnly` 只接受单聊，`Allowlist` 要求成员在名单中，单聊还需开启 `direct`，群聊还需群 ID 匹配。名单模式下空成员名单拒绝所有人。每个机器人同一时间只连接一个实例，确认 `WecomSubscribed` 后才可使用。
 
-入口只处理普通文字。回复以已公开的完整片段更新，主动推送使用原实例的 `sender().push(...)`，要求目标已经与机器人交互。发送者需检查 SendResult，保留未发送、平台接纳、拒绝及未知的区别。可运行 `cargo test -p echo_integration --features channels --lib channels::channels::wecom` 验证本地协议。详见 [ADR 0116](../adr/0116-wecom-channel.md)。
+入口只处理普通文字。宿主可通过 `sender().verified_conversations().await` 从当前机器人及凭据代次的协议记录恢复最近 512 个已授权单聊或群聊，返回会话类型、接收地址和最近交互时间（Unix 秒）。原始发现列表不构成授权。回复以已公开的完整片段更新，主动推送使用原实例的 `sender().push(...)`，要求目标已经与机器人交互。发送者需检查 SendResult，保留未发送、平台接纳、拒绝及未知的区别。可运行 `cargo test -p echo_integration --features channels --lib channels::channels::wecom` 验证本地协议。详见 [ADR 0116](../adr/0116-wecom-channel.md)。
 
 ## 架构概览
 

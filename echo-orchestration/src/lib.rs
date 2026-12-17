@@ -16,6 +16,7 @@
 //! ## Feature Flags
 //!
 //! - `websocket` — Enable `WebSocketHumanLoopProvider` for WebSocket-based approvals
+//! - `sqlite` — Enable `SqliteScheduleStore` for the scheduler business tables
 //!
 //! Most users should depend on `echo_agent` (the facade crate) instead of
 //! depending on `echo_orchestration` directly.

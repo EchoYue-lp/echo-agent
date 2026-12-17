@@ -55,6 +55,8 @@
 
 `CronTaskStore::from_store` 显式接收后端而不读取或采用旧文件；它与仍供显式消费者选择的文件/迁移构造分开。Echo 的 definition adapter 将集合式接口拆成逐条 schedule 当前行，退休行保留被 occurrence 引用的身份，不把整个集合存入单个 KV。
 
+调度配置与触发实例的通用 SQLite 后端 `SqliteScheduleStore` 位于 `echo_orchestration::scheduler` 的 `sqlite` feature（`echo_agent::sqlite` 透传）；调用方显式传入业务 `scope_id`，表名与 DDL 保持不变，详见[运行时与任务系统](29-long-running-tasks.md)与 [ADR 0119](../adr/0119-scheduler-weekday-timezone-metadata.md)。
+
 `SqliteRunStore` 保存 Trace 头部与分条事件；`JsonlRunStore` 是框架保留的显式文件选项。Trace 的成功、失败或缺失均不替代任务、聊天或投递当前状态。`SchemaScope::Core` 只初始化共享内容/会话/runtime 基础；独立 journal 消费者另选 `Full` 或 `ensure_journal_schema`。选择 Core 的宿主不必创建通用 journal 表。
 
 契约与取舍见 [ADR 0113](../adr/0113-business-storage-contracts.md)。本节说明当前接口与边界；各产品的装配、完整门禁和运行资格由其自身验收，不由框架文档代签。

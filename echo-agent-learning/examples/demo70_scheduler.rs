@@ -91,6 +91,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 name: "daily-backup".into(),
                 cron_expr: "0 2 * * *".into(),
                 prompt: "Run nightly database backup and report its result".into(),
+                timezone: None,
+                metadata: None,
             },
         )
         .await?;

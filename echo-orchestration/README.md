@@ -43,6 +43,7 @@ let _tasks = TaskRevisionService::new(
 | Flag | Description |
 |------|-------------|
 | `websocket` | Enable WebSocket-based human-loop approvals |
+| `sqlite` | Enable the SQLite schedule store (`SqliteScheduleStore`) |
 
 ## License
 
