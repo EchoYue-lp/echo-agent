@@ -34,6 +34,7 @@
 //! not publish either half, and recovery only reads current business rows.
 
 use super::cron_task::{CronTask, CronTaskStatus};
+use super::definition_sqlite::{ScheduleAdmissionHost, payload_with_host_snapshot};
 use super::schedule_store::{
     ScheduleAdmission, ScheduleClaim, ScheduleConfig, ScheduleOccurrence, ScheduleOccurrenceDraft,
     ScheduleOccurrenceRecord, ScheduleOccurrenceStatus, ScheduleSettlement, ScheduleStore,
@@ -50,6 +51,7 @@ use echo_state::sqlite::rusqlite::{Connection, OptionalExtension, Row, params};
 use echo_state::sqlite::{
     CODEC_JSON, SqliteDatabase, decode_sequence, encode_sequence, get_content, put_json,
 };
+use std::sync::Arc;
 
 /// Stable delivery route of the scheduler's internal deliveries.
 const SCHEDULER_DELIVERY_ROUTE: &str = "cron-scheduler";
@@ -128,6 +130,7 @@ pub struct SqliteScheduleStore {
     database: SqliteDatabase,
     scope_id: String,
     definitions_are_authoritative: bool,
+    admission_host: Option<Arc<dyn ScheduleAdmissionHost>>,
 }
 
 /// Open a schedule store for an explicit business scope.
@@ -151,6 +154,7 @@ pub fn open_schedule_store(
         database: database.clone(),
         scope_id,
         definitions_are_authoritative: false,
+        admission_host: None,
     })
 }
 
@@ -206,6 +210,18 @@ impl SqliteScheduleStore {
     /// The runner may update a due time only for the exact current incarnation.
     pub fn with_authoritative_definitions(mut self) -> Self {
         self.definitions_are_authoritative = true;
+        self
+    }
+
+    /// Attach the optional same-transaction admission host extension.
+    ///
+    /// The host is called once for every newly admitted occurrence, inside the
+    /// admission transaction, and its returned snapshot is stored under the
+    /// reserved [`super::definition_sqlite::HOST_SNAPSHOT_FIELD`] payload key
+    /// in both the occurrence and its internal delivery record. Existing
+    /// occurrences and stores without a host keep their original payload bytes.
+    pub fn with_admission_host(mut self, host: Arc<dyn ScheduleAdmissionHost>) -> Self {
+        self.admission_host = Some(host);
         self
     }
 
@@ -266,10 +282,22 @@ impl SqliteScheduleStore {
                     return Err(ScheduleStoreError::RevisionConflict { schedule_id: draft.schedule_id.clone(), expected: expected_revision, actual: Some(definition.revision) }.into());
                 }
             }
+            // The host extension runs in this same transaction, after the
+            // definition checks and before either occurrence-owned row exists.
+            // A refusal (Err) rolls the whole admission back.
+            let host_configured = self.admission_host.is_some();
+            let snapshot = match self.admission_host.as_deref() {
+                Some(host) => host
+                    .snapshot(transaction, &self.scope_id, draft)
+                    .map_err(|error| ScheduleStoreError::Host(error.to_string()))?,
+                None => None,
+            };
+            let payload =
+                payload_with_host_snapshot(&draft.payload, snapshot.as_ref(), host_configured);
             self.delivery(&occurrence_id).enqueue_in_transaction(transaction,
-                DeliveryEnvelope::new(occurrence_id.clone(), SCHEDULER_DELIVERY_ROUTE.to_string(), draft.payload.clone()),
+                DeliveryEnvelope::new(occurrence_id.clone(), SCHEDULER_DELIVERY_ROUTE.to_string(), payload.clone()),
                 draft.scheduled_at).map_err(delivery_error)?;
-            let payload_content_id = put_json(transaction, CODEC_JSON, &draft.payload)?;
+            let payload_content_id = put_json(transaction, CODEC_JSON, &payload)?;
             transaction.execute("INSERT INTO echo_agent_schedule_occurrence
                 (scope_id, occurrence_id, schedule_id, schedule_generation, scheduled_at, status, delivery_id, payload_content_id)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?2, ?7)",

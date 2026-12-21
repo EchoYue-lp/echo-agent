@@ -21,6 +21,8 @@ pub(crate) struct DeliveryReceipt {
     pub outcome: OutboundSendOutcome,
     pub result: Result<()>,
     service_stopped: bool,
+    platform_message_id: Option<String>,
+    platform_code: Option<String>,
 }
 impl DeliveryReceipt {
     pub fn attempted(result: Result<()>) -> Self {
@@ -31,6 +33,8 @@ impl DeliveryReceipt {
                 OutboundSendOutcome::Unknown
             },
             result,
+            platform_message_id: None,
+            platform_code: None,
             service_stopped: false,
         }
     }
@@ -38,6 +42,8 @@ impl DeliveryReceipt {
         Self {
             outcome: OutboundSendOutcome::NotSent,
             result,
+            platform_message_id: None,
+            platform_code: None,
             service_stopped: false,
         }
     }
@@ -47,7 +53,32 @@ impl DeliveryReceipt {
             result: Err(ReactError::Other(
                 "Channel stopped before network admission".into(),
             )),
+            platform_message_id: None,
+            platform_code: None,
             service_stopped: true,
+        }
+    }
+
+    /// Project the original queue result into the public evidence-backed shape.
+    ///
+    /// 只透传原始发送者确认的回执字段。缺少业务确认时保留未知。
+    fn into_outbound_receipt(self) -> OutboundReceipt {
+        match self.outcome {
+            OutboundSendOutcome::Accepted => OutboundReceipt::accepted(self.platform_message_id),
+            OutboundSendOutcome::Rejected => OutboundReceipt::rejected(self.platform_code),
+            OutboundSendOutcome::Unknown => {
+                OutboundReceipt::unconfirmed(SafeReason::MissingReceipt)
+            }
+            OutboundSendOutcome::NotSent => {
+                if self.service_stopped {
+                    OutboundReceipt::not_sent(SendPhase::BeforeNetwork, SafeReason::ChannelStopped)
+                } else {
+                    OutboundReceipt::not_sent(
+                        SendPhase::BeforeNetwork,
+                        SafeReason::BeforeNetworkDenied,
+                    )
+                }
+            }
         }
     }
 }
@@ -143,6 +174,18 @@ async fn deliver_admitted(
     deliver_recorded(send_tx, message, permit, None)
         .await
         .result
+}
+
+/// Same queue admission as [`deliver_admitted`], returning the evidence-backed
+/// public receipt instead of a bare `Result<()>`.
+pub(crate) async fn deliver_admitted_receipt(
+    send_tx: &DeliverySender,
+    message: OutboundMessage,
+    permit: Option<ChannelDeliveryPermit>,
+) -> OutboundReceipt {
+    deliver_recorded(send_tx, message, permit, None)
+        .await
+        .into_outbound_receipt()
 }
 
 async fn deliver_recorded(

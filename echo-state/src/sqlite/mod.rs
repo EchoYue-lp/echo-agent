@@ -17,6 +17,7 @@
 
 mod backup;
 mod content;
+mod content_inventory;
 mod db;
 mod schema;
 pub(crate) mod transcript;
@@ -26,6 +27,15 @@ pub use content::{
     CODEC_JSON, CODEC_MESSAGE_CONTENT, CODEC_PROVIDER_SOURCE, CODEC_TEXT,
     CONTENT_HASH_WINDOW_BYTES, StoredMessageVersion, decode_sequence, encode_sequence, get_content,
     load_message, put_content, put_json, put_text, read_verified_content_range, store_message,
+};
+pub use content_inventory::{
+    CONTENT_HASH_WINDOW_REFERENCE, CodecSummary, ContentFault, ContentFaultKind,
+    ContentInventoryAudit, ContentInventoryScope, ContentMetadata, ContentPoolCheck,
+    ContentReferenceAction, ContentReferenceColumn, ContentRoots, ContentView, ContentVisitScope,
+    ContentVisitStats, ContentVisitor, FRAMEWORK_WORKSPACE_CORE_CONTENT_REFERENCE_COLUMNS,
+    FRAMEWORK_WORKSPACE_FULL_CONTENT_REFERENCE_COLUMNS, ForeignKeyCheck, ForeignKeyViolation,
+    InventoryStats, MAX_INVENTORY_SAMPLES, ObservedContentReference, ReferenceColumnsCheck,
+    VerifiedContent, VerifiedSnapshot, visit, visit_content,
 };
 pub use db::{DatabaseKind, SqliteDatabase};
 pub use schema::{

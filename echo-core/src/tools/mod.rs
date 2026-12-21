@@ -1694,6 +1694,25 @@ pub trait ToolExecutionScope: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// 在实际工具调用前为本次物理尝试取得可选资源。首次尝试编号为 0，
+    /// 每次重试独立申请。缓存命中不会进入此处。默认不获取额外资源。
+    /// capabilities 取自本次已选定工具的 [`Tool::capabilities`]。
+    /// 宿主可据此区分读写，不能用请求参数或同名工具替代原实例的声明。
+    ///
+    /// 等待可以被取消或超时，不得在这里记录已开始或产生工具副作用。
+    /// 返回的 guard 只追加到本次尝试的上下文，供 `before_effect` 和工具
+    /// 使用。派生的阻塞或异步生产者应克隆该上下文的资源并保留到物理结束。
+    /// 此回调不授予权限，也不替代原工具准入和宿主的持久化检查。
+    fn acquire_effect<'a>(
+        &'a self,
+        _context: &'a ToolContext,
+        _invocation: &'a crate::agent::ToolInvocation,
+        _attempt: usize,
+        _capabilities: ToolCapabilities,
+    ) -> BoxFuture<'a, Result<Option<InvocationResourceGuard>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Await the host's durable admission for this final invocation before a
     /// physical attempt can call the selected tool. The manager has already
     /// validated input, permissions and permits; cached results do not enter

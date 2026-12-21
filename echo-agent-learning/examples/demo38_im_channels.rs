@@ -12,7 +12,15 @@
 //! bounded claimed long outputs stay with the original host, while transport
 //! admits return without a response stream. Pressure/runtime/native checks need
 //! separate evidence; these comments do not qualify login or delivery.
-
+//!
+//! Recorded outbound receipts: `ChannelHandle::management_snapshot()` yields
+//! the current `mutation_epoch`, and `ChannelHandle::send_observed(epoch,
+//! message)` returns an `OutboundReceipt` (`SendPhase` + the existing
+//! `OutboundSendOutcome` + optional platform code/message id). It reaches the
+//! plugin's optional `ChannelPlugin::send_recorded`; adapters without a recorded
+//! path report `Local`/`NotSent`/`Unsupported` and send nothing. The legacy
+//! `send`/`OutboundSendObserver` path used by the live session flow below is
+//! unchanged.
 //!
 //! 如已配置外部 HTTPS 转发，可设置 QQ_WEBHOOK_BIND 或 FEISHU_WEBHOOK_BIND
 //! 选择回调方式。飞书还需 FEISHU_VERIFICATION_TOKEN，加密时设置 FEISHU_ENCRYPT_KEY。

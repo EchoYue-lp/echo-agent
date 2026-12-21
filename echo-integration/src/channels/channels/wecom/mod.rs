@@ -442,4 +442,57 @@ impl ChannelPlugin for WecomChannel {
             Err(error("企业微信未确认发送"))
         }
     }
+
+    /// Recorded variant of [`Self::send`]: same pre-checks and observed push,
+    /// but the original `SendResult` (including `Rejected(code)`) becomes the
+    /// public receipt instead of a bare `Result<()>`.
+    async fn send_recorded(&self, msg: OutboundMessage) -> OutboundReceipt {
+        if msg.channel_id != "wecom" || msg.reply_to.is_some() || !msg.attachments.is_empty() {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+        }
+        let config = &self.sender.config;
+        // 开放模式没有预先枚举的收件人，仍须精确匹配原机器人、会话类型与交互记录。
+        let Ok([_, _, _, peer]) = serde_json::from_str::<[String; 4]>(&msg.to) else {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+        };
+        if target(&config.bot_id, msg.chat_type, &peer) != msg.to {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+        }
+        if !matches!(self.sender.interacted(msg.chat_type, &peer).await, Ok(true)) {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+        }
+        let _permit = match msg.begin_delivery() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+            }
+        };
+        let observer = msg.send_observer.as_ref();
+        if let Some(guard) = observer
+            && !matches!(guard.started().await, Ok(true))
+        {
+            return OutboundReceipt::not_sent(
+                SendPhase::BeforeNetwork,
+                SafeReason::BeforeNetworkDenied,
+            );
+        }
+        let result = self
+            .sender
+            .push_observed(msg.chat_type, &peer, &msg.text, observer)
+            .await;
+        let outcome = result.as_ref().copied().unwrap_or(SendResult::NotSent);
+        super::observe_receipt(observer, outcome.outcome()).await;
+        send_result_receipt(outcome)
+    }
+}
+
+fn send_result_receipt(result: SendResult) -> OutboundReceipt {
+    match result {
+        SendResult::NotSent => {
+            OutboundReceipt::not_sent(SendPhase::BeforeNetwork, SafeReason::BeforeNetworkDenied)
+        }
+        SendResult::Accepted => OutboundReceipt::accepted(None),
+        SendResult::Rejected(code) => OutboundReceipt::rejected(Some(code.to_string())),
+        SendResult::Unknown => OutboundReceipt::unconfirmed(SafeReason::MissingReceipt),
+    }
 }

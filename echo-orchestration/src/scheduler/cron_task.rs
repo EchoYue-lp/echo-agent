@@ -1,6 +1,6 @@
 //! Cron task definition and persistence.
 
-use chrono::{DateTime, FixedOffset, Local, Utc};
+use chrono::{DateTime, Utc};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -12,9 +12,7 @@ use tracing::debug;
 
 // ── CronTask ───────────────────────────────────────────────────────
 
-const DEFAULT_TIMEZONE: &str = "local";
-const MIN_FIXED_OFFSET_SECONDS: i32 = -12 * 3600;
-const MAX_FIXED_OFFSET_SECONDS: i32 = 14 * 3600;
+use super::timezone::{DEFAULT_TIMEZONE, normalize_cron_expression, parse_timezone};
 
 fn default_timezone() -> String {
     DEFAULT_TIMEZONE.to_string()
@@ -147,8 +145,15 @@ impl std::error::Error for SchedulerEditError {
     }
 }
 
-pub(super) enum LastRunUpdate {
+/// Outcome of updating the last-run summary of one exact definition row.
+///
+/// `Superseded` means the captured definition generation no longer matches
+/// (for example a callback from an older definition); no summary was written.
+#[derive(Debug)]
+pub enum LastRunUpdate {
+    /// The summary was written for the still-current definition.
     Applied(Box<CronTask>),
+    /// The captured definition generation no longer matches; nothing was written.
     Superseded,
 }
 
@@ -217,204 +222,6 @@ impl CronTask {
     }
 }
 
-/// Parsed task timezone used for cron evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TaskTimezone {
-    Local,
-    Utc,
-    Fixed(FixedOffset),
-}
-
-impl TaskTimezone {
-    fn next_after(&self, schedule: &Schedule, after: &DateTime<Utc>) -> Option<DateTime<Utc>> {
-        match self {
-            Self::Local => {
-                let local_after = after.with_timezone(&Local);
-                schedule
-                    .after(&local_after)
-                    .next()
-                    .map(|next| next.with_timezone(&Utc))
-            }
-            Self::Utc => schedule.after(after).next(),
-            Self::Fixed(offset) => {
-                let offset_after = after.with_timezone(offset);
-                schedule
-                    .after(&offset_after)
-                    .next()
-                    .map(|next| next.with_timezone(&Utc))
-            }
-        }
-    }
-}
-
-fn parse_timezone(value: &str) -> Option<TaskTimezone> {
-    if value == DEFAULT_TIMEZONE {
-        return Some(TaskTimezone::Local);
-    }
-    if value.eq_ignore_ascii_case("utc") || value.eq_ignore_ascii_case("z") {
-        return Some(TaskTimezone::Utc);
-    }
-    parse_fixed_offset_value(value).map(TaskTimezone::Fixed)
-}
-
-fn parse_fixed_offset_value(value: &str) -> Option<FixedOffset> {
-    let candidate = value
-        .get(..3)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("utc"))
-        .and_then(|_| value.get(3..))
-        .unwrap_or(value);
-    parse_fixed_offset(candidate)
-}
-
-fn parse_fixed_offset(value: &str) -> Option<FixedOffset> {
-    let sign = match value.as_bytes().first() {
-        Some(b'+') => 1,
-        Some(b'-') => -1,
-        _ => return None,
-    };
-    let rest = value.get(1..)?;
-    let (hours_text, minutes_text) = rest.split_once(':')?;
-    if hours_text.len() != 2 || minutes_text.len() != 2 {
-        return None;
-    }
-    if !hours_text.bytes().all(|byte| byte.is_ascii_digit())
-        || !minutes_text.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let hours = hours_text.parse::<i32>().ok()?;
-    let minutes = minutes_text.parse::<i32>().ok()?;
-    if minutes > 59 {
-        return None;
-    }
-    let seconds = sign
-        * (hours
-            .checked_mul(3600)?
-            .checked_add(minutes.checked_mul(60)?)?);
-    if !(MIN_FIXED_OFFSET_SECONDS..=MAX_FIXED_OFFSET_SECONDS).contains(&seconds) {
-        return None;
-    }
-    FixedOffset::east_opt(seconds)
-}
-
-/// Normalize a cron expression into the 7-field form expected by the `cron`
-/// crate, rewriting the weekday field from standard cron numbering
-/// (`0`/`7` = Sunday, `1` = Monday ... `6` = Saturday) to the crate's
-/// `1 = Sunday ... 7 = Saturday` ordinal set.
-fn normalize_cron_expression(expression: &str) -> Option<String> {
-    let fields: Vec<&str> = expression.split_whitespace().collect();
-    match fields.as_slice() {
-        [minute, hour, day_of_month, month, day_of_week] => {
-            let day_of_week = normalize_day_of_week(day_of_week)?;
-            Some(format!(
-                "0 {minute} {hour} {day_of_month} {month} {day_of_week} *"
-            ))
-        }
-        [second, minute, hour, day_of_month, month, day_of_week] => {
-            let day_of_week = normalize_day_of_week(day_of_week)?;
-            Some(format!(
-                "{second} {minute} {hour} {day_of_month} {month} {day_of_week} *"
-            ))
-        }
-        [second, minute, hour, day_of_month, month, day_of_week, year] => {
-            let day_of_week = normalize_day_of_week(day_of_week)?;
-            Some(format!(
-                "{second} {minute} {hour} {day_of_month} {month} {day_of_week} {year}"
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// Expand the weekday field into a canonical sorted cron ordinal set.
-///
-/// `*`, `?`, single days, comma lists, ranges and steps are accepted. Numeric
-/// days use `0`/`7` = Sunday and `1` = Monday ... `6` = Saturday; English
-/// three-letter names and full names are case-insensitive. The returned set
-/// uses the `cron` crate's numbering: Sunday = 1, Monday = 2 ... Saturday = 7.
-fn normalize_day_of_week(field: &str) -> Option<String> {
-    let mut selected = [false; 7];
-    for item in field.split(',') {
-        if item.is_empty() {
-            return None;
-        }
-        let (base, step) = match item.split_once('/') {
-            Some((base, step)) => (base, Some(parse_step(step)?)),
-            None => (item, None),
-        };
-        let (first, last) = parse_day_range(base, step.is_some())?;
-        let step = step.unwrap_or(1);
-        let mut day = first;
-        while day <= last {
-            // Day 7 is the standard Sunday alias; day 0 is also Sunday.
-            let ordinal = if day == 7 { 1 } else { day + 1 };
-            let slot = selected.get_mut(usize::try_from(ordinal).ok()?.checked_sub(1)?)?;
-            *slot = true;
-            let Some(next) = day.checked_add(step) else {
-                break;
-            };
-            day = next;
-        }
-    }
-    let mut normalized = String::new();
-    for (index, is_selected) in selected.iter().enumerate() {
-        if *is_selected {
-            if !normalized.is_empty() {
-                normalized.push(',');
-            }
-            normalized.push_str(&(index + 1).to_string());
-        }
-    }
-    (!normalized.is_empty()).then_some(normalized)
-}
-
-fn parse_day_range(base: &str, has_step: bool) -> Option<(u32, u32)> {
-    if base == "*" || base == "?" {
-        // Standard weekday ranges cover 0..=7 so `*/2` is Sun/Tue/Thu/Sat and
-        // a single-day step extends through day 7.
-        return Some((0, 7));
-    }
-    if let Some((start, end)) = base.split_once('-') {
-        let start = parse_day_value(start)?;
-        let end = parse_day_value(end)?;
-        return (start <= end).then_some((start, end));
-    }
-    let value = parse_day_value(base)?;
-    if has_step {
-        Some((value, 7))
-    } else {
-        Some((value, value))
-    }
-}
-
-fn parse_day_value(text: &str) -> Option<u32> {
-    match text.to_ascii_lowercase().as_str() {
-        "sun" | "sunday" => Some(0),
-        "mon" | "monday" => Some(1),
-        "tue" | "tuesday" => Some(2),
-        "wed" | "wednesday" => Some(3),
-        "thu" | "thursday" => Some(4),
-        "fri" | "friday" => Some(5),
-        "sat" | "saturday" => Some(6),
-        _ => {
-            let value = parse_u32(text)?;
-            (value <= 7).then_some(value)
-        }
-    }
-}
-
-fn parse_step(text: &str) -> Option<u32> {
-    let value = parse_u32(text)?;
-    (value > 0).then_some(value)
-}
-
-fn parse_u32(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<u32>().ok()
-}
-
 // ── CronTaskStore ──────────────────────────────────────────────────
 
 /// Persistent store for cron task definitions.
@@ -463,8 +270,8 @@ impl CronTaskStoreHealth {
 #[derive(Clone)]
 pub(super) struct SchedulerMutationOwner(Arc<()>);
 
-const STORE_NAMESPACE: &[&str] = &["scheduler", "cron_tasks"];
-const STORE_KEY: &str = "all_cron_tasks";
+pub(super) const STORE_NAMESPACE: &[&str] = &["scheduler", "cron_tasks"];
+pub(super) const STORE_KEY: &str = "all_cron_tasks";
 
 fn cron_store_mutation_lock() -> Arc<Mutex<()>> {
     static LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
@@ -1039,7 +846,7 @@ impl CronTaskStore {
         Ok(tasks)
     }
 
-    fn poison_authority(&self, reason: String) -> echo_core::error::ReactError {
+    pub(super) fn poison_authority(&self, reason: String) -> echo_core::error::ReactError {
         *self
             .health
             .poison

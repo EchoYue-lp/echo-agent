@@ -357,6 +357,8 @@ pub enum ScheduleStoreError {
     RevisionExhausted { schedule_id: String },
     /// The caller supplied data the contract cannot represent.
     Invalid(String),
+    /// The admission-time host extension rejected the snapshot or failed.
+    Host(String),
     /// The backend failed. The real cause is retained in the message.
     Backend(String),
 }
@@ -392,6 +394,7 @@ impl std::fmt::Display for ScheduleStoreError {
                 "schedule '{schedule_id}' control revision is exhausted"
             ),
             Self::Invalid(message) => write!(formatter, "invalid schedule data: {message}"),
+            Self::Host(message) => write!(formatter, "schedule admission host failed: {message}"),
             Self::Backend(message) => write!(formatter, "schedule store backend failed: {message}"),
         }
     }

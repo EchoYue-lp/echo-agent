@@ -353,6 +353,122 @@ pub enum OutboundSendOutcome {
     Unknown,
 }
 
+/// Farthest boundary a send receipt can evidence.
+///
+/// A receipt must never claim a phase beyond what the original sender proved:
+/// `Local` means no queue or network admission happened; `Queued` means only
+/// local admission; `BeforeNetwork` covers queue/token waits that ended before
+/// submission; `Response` means an authoritative platform response was
+/// classified; `Unconfirmed` means the effect cannot be determined. `Submitted`
+/// is the last boundary when a request was submitted but no response was
+/// observed. `Accepted` never means the user read the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendPhase {
+    Local,
+    Queued,
+    BeforeNetwork,
+    Submitted,
+    Response,
+    Unconfirmed,
+}
+
+/// Stable, non-sensitive reason classification for one send receipt.
+///
+/// The enum never carries raw error text, credentials, addresses or platform
+/// bodies; detailed errors stay on the legacy `Result<()>` path and logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SafeReason {
+    /// This adapter has no recorded path; no send was attempted.
+    Unsupported,
+    EpochMismatch,
+    ChannelIdMismatch,
+    GenerationInactive,
+    ChannelStopped,
+    InvalidMessage,
+    NotQueued,
+    QueueClosed,
+    BeforeNetworkDenied,
+    TransportError,
+    Timeout,
+    MissingReceipt,
+    PlatformRejected,
+    Unknown,
+}
+
+/// Evidence-backed result of one recorded outbound send.
+///
+/// It reuses the single four-state [`OutboundSendOutcome`] enum and adds only
+/// facts the original sender could actually prove: the farthest boundary, an
+/// optional platform code/message id (never invented), and a safe reason code.
+/// `Unsupported` is reported as `Local`/`NotSent` and guarantees zero send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundReceipt {
+    pub phase: SendPhase,
+    pub outcome: OutboundSendOutcome,
+    pub platform_code: Option<String>,
+    pub platform_message_id: Option<String>,
+    pub reason: Option<SafeReason>,
+}
+
+impl OutboundReceipt {
+    /// No send was attempted: recorded send is unsupported for this adapter.
+    pub fn unsupported() -> Self {
+        Self {
+            phase: SendPhase::Local,
+            outcome: OutboundSendOutcome::NotSent,
+            platform_code: None,
+            platform_message_id: None,
+            reason: Some(SafeReason::Unsupported),
+        }
+    }
+
+    /// The send was provably not submitted; `phase` is the farthest proven boundary.
+    pub fn not_sent(phase: SendPhase, reason: SafeReason) -> Self {
+        Self {
+            phase,
+            outcome: OutboundSendOutcome::NotSent,
+            platform_code: None,
+            platform_message_id: None,
+            reason: Some(reason),
+        }
+    }
+
+    /// A platform response confirmed acceptance; optional message id only when real.
+    pub fn accepted(platform_message_id: Option<String>) -> Self {
+        Self {
+            phase: SendPhase::Response,
+            outcome: OutboundSendOutcome::Accepted,
+            platform_code: None,
+            platform_message_id,
+            reason: None,
+        }
+    }
+
+    /// The platform explicitly rejected the send; the real code is kept if present.
+    pub fn rejected(platform_code: Option<String>) -> Self {
+        Self {
+            phase: SendPhase::Response,
+            outcome: OutboundSendOutcome::Rejected,
+            platform_code,
+            platform_message_id: None,
+            reason: Some(SafeReason::PlatformRejected),
+        }
+    }
+
+    /// The effect could not be determined; never retried automatically.
+    pub fn unconfirmed(reason: SafeReason) -> Self {
+        Self {
+            phase: SendPhase::Unconfirmed,
+            outcome: OutboundSendOutcome::Unknown,
+            platform_code: None,
+            platform_message_id: None,
+            reason: Some(reason),
+        }
+    }
+}
+
 /// Message to be sent to an IM platform
 #[derive(Debug, Clone)]
 pub struct OutboundMessage {
@@ -724,6 +840,22 @@ pub trait ChannelPlugin: Send + Sync {
 
     /// Send a message
     async fn send(&self, msg: OutboundMessage) -> Result<()>;
+
+    /// Send one message and report the farthest evidence-backed receipt.
+    ///
+    /// Optional additive entry point: the default reports
+    /// `Local`/`NotSent`/`Unsupported` and sends nothing. It never falls back to
+    /// [`Self::send`], so an adapter that does not implement it cannot cause an
+    /// unrecorded side effect here. Implementations keep the existing `send`
+    /// path intact and map only evidence the original sender really produced:
+    /// `Accepted`/`Rejected` come from an authoritative platform response,
+    /// `NotSent` only from a proven pre-submission failure, and everything
+    /// else is `Unknown`/`Unconfirmed`. `platform_code` and
+    /// `platform_message_id` are filled only when actually provided.
+    async fn send_recorded(&self, msg: OutboundMessage) -> OutboundReceipt {
+        let _ = msg;
+        OutboundReceipt::unsupported()
+    }
 
     /// Subscribe to facts from this adapter's current start generation.
     /// None means observations are unsupported/unknown, never implicitly Ready.

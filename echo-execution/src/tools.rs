@@ -45,11 +45,15 @@ async fn admit_host_tool_effect(
     tool: &dyn Tool,
     parameters: &ToolParameters,
     admission: Option<&ToolAdmissionFn<'_>>,
-) -> Result<()> {
+    attempt: u32,
+    timeout: Option<Duration>,
+) -> Result<(Option<Box<ToolContext>>, Option<Duration>)> {
     reject_cancelled(context, tool.name())?;
     if let Some(check) = admission {
         check(tool)?;
     }
+    let mut guarded = None;
+    let mut remaining = timeout;
     if let Some(scope) = context.tool_execution_scope.as_ref() {
         let args = serde_json::to_value(parameters)?;
         let direct;
@@ -75,6 +79,47 @@ async fn admit_host_tool_effect(
             };
             &direct
         };
+        // 许可等待仍在副作用边界之前。即使调用方要求排空已启动的生产者，
+        // 此时也必须能撤回等待，不能提早发布 before_effect。
+        let attempt = usize::try_from(attempt)
+            .map_err(|_| ReactError::Other("tool attempt number overflow".into()))?;
+        let started = tokio::time::Instant::now();
+        let mut acquire = scope.acquire_effect(context, invocation, attempt, tool.capabilities());
+        // 默认实现同步返回 None，保留旧宿主的检查次数和执行时限。
+        let (result, waited) = match futures::poll!(&mut acquire) {
+            std::task::Poll::Ready(result) => (result, false),
+            std::task::Poll::Pending => {
+                let wait = cancel_aware(acquire, context, tool.name(), false);
+                let result = match timeout {
+                    Some(limit) => {
+                        tokio::time::timeout(limit.saturating_sub(started.elapsed()), wait)
+                            .await
+                            .map_err(|_| ToolError::Timeout(tool.name().to_owned()))?
+                    }
+                    None => wait.await,
+                };
+                (result, true)
+            }
+        };
+        reject_cancelled(context, tool.name())?;
+        let guard = result?;
+        let recheck = waited || guard.is_some();
+        if recheck && let Some(check) = admission {
+            check(tool)?;
+        }
+        if let Some(guard) = guard {
+            // 只对选择了资源许可的宿主构造本次尝试的上下文。原上下文用于
+            // 委派作用域和超时观察，不能让新许可泄漏到下一次重试或缓存。
+            let mut active = Box::new(context.clone());
+            active.resource_guards.push(guard);
+            guarded = Some(active);
+        }
+        let context = guarded.as_deref().unwrap_or(context);
+        reject_cancelled(context, tool.name())?;
+        // 同一轮轮询中许可和计时器可能同时就绪。进入持久化前复核期限。
+        if recheck && timeout.is_some_and(|limit| started.elapsed() >= limit) {
+            return Err(ToolError::Timeout(tool.name().to_owned()).into());
+        }
         scope.before_effect(context, invocation).await?;
         // The asynchronous host operation may outlive a cancellation or
         // policy change. Recheck both before the lazy tool future is polled.
@@ -82,8 +127,18 @@ async fn admit_host_tool_effect(
         if let Some(check) = admission {
             check(tool)?;
         }
+        // 普通调用不能因为等过一次许可而得到第二个完整超时窗口。
+        // 流式调用已由外层计时覆盖从准入到原 EOF 的全部过程。
+        if recheck && let Some(limit) = timeout {
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(ToolError::Timeout(tool.name().to_owned()).into());
+            }
+            remaining = Some(left);
+        }
     }
-    reject_cancelled(context, tool.name())
+    reject_cancelled(context, tool.name())?;
+    Ok((guarded, remaining))
 }
 
 async fn acquire_permit(
@@ -265,6 +320,29 @@ impl StartedToolResources {
             },
             unsettled: false,
         })
+    }
+
+    fn start(&mut self, context: &ToolContext) {
+        if self.projection.is_some() {
+            // 只补本次新增的许可，原 invocation guards 始终归原 manager 持有。
+            self.guards.extend(
+                context
+                    .resource_guards
+                    .iter()
+                    .skip(self.guards.len())
+                    .cloned(),
+            );
+            self.unsettled = true;
+        }
+    }
+
+    fn finish(&mut self, original: &ToolContext, result: &Result<ToolResult>) {
+        self.unsettled = self.projection.is_some()
+            && matches!(result, Err(ReactError::ExecutionNotSettled { .. }));
+        if !self.unsettled {
+            // 重试等待期间不占用前一次尝试的宿主资源。
+            self.guards.truncate(original.resource_guards.len());
+        }
     }
 }
 
@@ -1436,13 +1514,21 @@ impl ToolManager {
                 attempt_context.native_execution_admission = Some(provider);
             }
             let attempt_context = &attempt_context;
+            let timeout = (self.config.timeout_ms > 0 && !tool.manages_own_timeout())
+                .then(|| Duration::from_millis(self.config.timeout_ms));
             let execution = async {
-                admit_host_tool_effect(attempt_context, tool.as_ref(), &parameters, admission)
-                    .await?;
-                physical.unsettled = drain_started;
+                let (guarded, timeout) = admit_host_tool_effect(
+                    attempt_context,
+                    tool.as_ref(),
+                    &parameters,
+                    admission,
+                    attempt,
+                    timeout,
+                )
+                .await?;
+                let attempt_context = guarded.as_deref().unwrap_or(attempt_context);
+                physical.start(attempt_context);
                 if drain_started {
-                    let timeout = (self.config.timeout_ms > 0 && !tool.manages_own_timeout())
-                        .then(|| Duration::from_millis(self.config.timeout_ms));
                     return await_started_execution(
                         tool.execute_with_context(parameters.clone(), attempt_context),
                         attempt_context,
@@ -1452,9 +1538,9 @@ impl ToolManager {
                     )
                     .await;
                 }
-                if self.config.timeout_ms > 0 && !tool.manages_own_timeout() {
+                if let Some(timeout) = timeout {
                     match tokio::time::timeout(
-                        Duration::from_millis(self.config.timeout_ms),
+                        timeout,
                         tool.execute_with_context(parameters.clone(), attempt_context),
                     )
                     .await
@@ -1471,8 +1557,7 @@ impl ToolManager {
                 cancel_aware(execution, ctx, tool_name, drain_started).await
             })
             .await;
-            physical.unsettled =
-                drain_started && matches!(&result, Err(ReactError::ExecutionNotSettled { .. }));
+            physical.finish(ctx, &result);
 
             match result {
                 Ok(result) if result.success => {
@@ -1689,12 +1774,22 @@ impl ToolManager {
                 attempt_context.native_execution_admission = Some(provider);
             }
             let attempt_context = &attempt_context;
+            let timeout = (self.config.timeout_ms > 0 && !tool.manages_own_timeout())
+                .then(|| Duration::from_millis(self.config.timeout_ms));
             let consume_stream = async {
                 use futures::StreamExt;
 
-                admit_host_tool_effect(attempt_context, tool.as_ref(), &parameters, admission)
-                    .await?;
-                physical.unsettled = drain_started;
+                let (guarded, _) = admit_host_tool_effect(
+                    attempt_context,
+                    tool.as_ref(),
+                    &parameters,
+                    admission,
+                    attempt,
+                    timeout,
+                )
+                .await?;
+                let attempt_context = guarded.as_deref().unwrap_or(attempt_context);
+                physical.start(attempt_context);
 
                 let mut stream = tool
                     .execute_stream_with_context(parameters.clone(), attempt_context)
@@ -1784,8 +1879,6 @@ impl ToolManager {
 
             let execution = async {
                 if drain_started {
-                    let timeout = (self.config.timeout_ms > 0 && !tool.manages_own_timeout())
-                        .then(|| Duration::from_millis(self.config.timeout_ms));
                     return await_started_execution(
                         consume_stream,
                         attempt_context,
@@ -1795,13 +1888,8 @@ impl ToolManager {
                     )
                     .await;
                 }
-                if self.config.timeout_ms > 0 && !tool.manages_own_timeout() {
-                    match tokio::time::timeout(
-                        Duration::from_millis(self.config.timeout_ms),
-                        consume_stream,
-                    )
-                    .await
-                    {
+                if let Some(timeout) = timeout {
+                    match tokio::time::timeout(timeout, consume_stream).await {
                         Ok(result) => result,
                         Err(_) => Err(ToolError::Timeout(tool_name.to_string()).into()),
                     }
@@ -1813,8 +1901,7 @@ impl ToolManager {
                 cancel_aware(execution, ctx, tool_name, drain_started).await
             })
             .await;
-            physical.unsettled =
-                drain_started && matches!(&result, Err(ReactError::ExecutionNotSettled { .. }));
+            physical.finish(ctx, &result);
 
             match result {
                 Ok(result) if result.success => {
@@ -2106,6 +2193,438 @@ mod execute_with_context_tests {
         settled: Arc<tokio::sync::Notify>,
     }
 
+    // 对每次实际尝试使用容量为一的原始 semaphore。等待期间不提交 started。
+    struct EffectScope {
+        capacity: Arc<Semaphore>,
+        waiting: tokio::sync::Notify,
+        attempts: Mutex<Vec<usize>>,
+        capabilities: Mutex<Vec<ToolCapabilities>>,
+        starts: AtomicUsize,
+    }
+
+    impl EffectScope {
+        fn new(slots: usize) -> Arc<Self> {
+            Arc::new(Self {
+                capacity: Arc::new(Semaphore::new(slots)),
+                waiting: tokio::sync::Notify::new(),
+                attempts: Mutex::new(Vec::new()),
+                capabilities: Mutex::new(Vec::new()),
+                starts: AtomicUsize::new(0),
+            })
+        }
+
+        fn context(self: &Arc<Self>) -> ToolContext {
+            ToolContext {
+                call_id: Some("original".into()),
+                tool_execution_scope: Some(self.clone()),
+                cancel: Some(Arc::new(tokio_util::sync::CancellationToken::new())),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl echo_core::tools::ToolExecutionScope for EffectScope {
+        fn acquire_effect<'a>(
+            &'a self,
+            ctx: &'a ToolContext,
+            invocation: &'a echo_core::agent::ToolInvocation,
+            attempt: usize,
+            capabilities: ToolCapabilities,
+        ) -> futures::future::BoxFuture<'a, Result<Option<InvocationResourceGuard>>> {
+            Box::pin(async move {
+                assert!(
+                    !ctx.resource_guards
+                        .iter()
+                        .any(|g| g.retains::<OwnedSemaphorePermit>())
+                );
+                if let Some(expected) = ctx.canonical_invocation.as_deref() {
+                    assert_eq!(expected, invocation);
+                    assert_eq!(invocation.requested_name, "original-alias");
+                }
+                self.attempts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(attempt);
+                self.capabilities
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(capabilities);
+                self.waiting.notify_one();
+                let permit = self
+                    .capacity
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ReactError::Other("effect admission closed".into()))?;
+                Ok(Some(InvocationResourceGuard::new_identified(
+                    permit, attempt,
+                )))
+            })
+        }
+
+        fn before_effect<'a>(
+            &'a self,
+            ctx: &'a ToolContext,
+            _: &'a echo_core::agent::ToolInvocation,
+        ) -> futures::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let attempt = self.starts.fetch_add(1, AtomicOrdering::SeqCst);
+                assert!(
+                    ctx.resource_guards
+                        .last()
+                        .is_some_and(|g| g.matches_identity(&attempt))
+                );
+                assert_eq!(self.capacity.available_permits(), 0);
+                Ok(())
+            })
+        }
+
+        fn scope<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            future: futures::future::BoxFuture<'a, Result<ToolResult>>,
+        ) -> futures::future::BoxFuture<'a, Result<ToolResult>> {
+            future
+        }
+    }
+
+    #[tokio::test]
+    async fn effect_admission_uses_selected_instance_capabilities() -> Result<()> {
+        use echo_core::tools::permission::ToolPermission;
+
+        struct Probe(ToolCapabilities);
+
+        impl Tool for Probe {
+            fn name(&self) -> &str {
+                "capability_probe"
+            }
+
+            fn description(&self) -> &str {
+                "Report which instance executed"
+            }
+
+            fn parameters(&self) -> Value {
+                json!({"type":"object","properties":{"access":{"type":"string"}}})
+            }
+
+            fn capabilities(&self) -> ToolCapabilities {
+                self.0.clone()
+            }
+
+            fn execute<'a>(
+                &'a self,
+                _: ToolParameters,
+            ) -> futures::future::BoxFuture<'a, Result<ToolResult>> {
+                Box::pin(async move {
+                    Ok(ToolResult::success(if self.0.is_read_only() {
+                        "read"
+                    } else {
+                        "write"
+                    }))
+                })
+            }
+        }
+
+        // 与 ToolSearchTool 一样，访问类型可以是只读而风险等级仍为 Standard。
+        // 两个实现收到完全相同的请求，按名称、默认 risk_level() 或参数猜测均无法区分。
+        let read = ToolCapabilities {
+            access: ToolAccess::ReadOnly,
+            risk: ToolRiskLevel::Standard,
+            permissions: vec![ToolPermission::Read],
+        };
+        let write = ToolCapabilities::mutating(
+            ToolRiskLevel::Dangerous,
+            vec![ToolPermission::Write, ToolPermission::Network],
+        );
+        for stream in [false, true] {
+            for (expected, replacement, result_text) in
+                [(&read, &write, "read"), (&write, &read, "write")]
+            {
+                let manager = ToolManager::new();
+                let host = EffectScope::new(1);
+                let name = "capability_probe";
+                manager.try_register(Box::new(Probe(expected.clone())))?;
+                let selected = manager
+                    .get_tool(name)
+                    .ok_or_else(|| ToolError::NotFound(name.into()))?;
+                let params = ToolParameters::from([("access".into(), json!("read_only"))]);
+                let ctx = ToolContext {
+                    canonical_invocation: Some(Arc::new(echo_core::agent::ToolInvocation {
+                        requested_name: "original-alias".into(),
+                        requested_args: json!({"access":"mutating"}),
+                        name: name.into(),
+                        args: serde_json::to_value(&params)?,
+                        rewrites: vec![echo_core::agent::ToolInvocationRewrite::Approval],
+                    })),
+                    ..host.context()
+                };
+                // 选择完成后、申请宿主许可前替换注册项，检测按名称二次查找。
+                let replaced = AtomicBool::new(false);
+                let check = |_: &dyn Tool| {
+                    if !replaced.swap(true, AtomicOrdering::SeqCst) {
+                        let prior = manager.replace(Box::new(Probe(replacement.clone())));
+                        assert!(prior.is_some_and(|tool| Arc::ptr_eq(&tool, &selected)));
+                    }
+                    Ok(())
+                };
+                let result = if stream {
+                    manager
+                        .execute_tool_stream_with_context_draining_started_checked(
+                            name, params, &ctx, None, &selected, &check,
+                        )
+                        .await?
+                } else {
+                    manager
+                        .execute_tool_with_context_draining_started_checked(
+                            name, params, &ctx, &selected, &check,
+                        )
+                        .await?
+                };
+                assert!(replaced.load(AtomicOrdering::SeqCst));
+                assert!(result.success);
+                assert_eq!(result.output, result_text);
+                assert_eq!(
+                    host.capabilities
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_slice(),
+                    std::slice::from_ref(expected)
+                );
+                assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn effect_wait_cancellation_deadline_closure_and_revocation_precede_start() -> Result<()>
+    {
+        for stream in [false, true] {
+            for reason in ["cancel", "deadline", "closed", "revoked"] {
+                let host = EffectScope::new(0);
+                let ctx = host.context();
+                let manager = ToolManager::new_with_config(ToolExecutionConfig {
+                    max_concurrency: Some(1),
+                    retry_on_fail: false,
+                    timeout_ms: if reason == "deadline" { 50 } else { 0 },
+                    ..Default::default()
+                });
+                let calls = Arc::new(AtomicUsize::new(0));
+                manager.try_register(Box::new(AdmissionCountingTool {
+                    calls: calls.clone(),
+                }))?;
+                let name = "admission_target";
+                let tool = manager
+                    .get_tool(name)
+                    .ok_or_else(|| ToolError::NotFound(name.into()))?;
+                let revoked = AtomicBool::new(false);
+                let check = |_: &dyn Tool| {
+                    if revoked.load(AtomicOrdering::SeqCst) {
+                        Err(ReactError::Other("policy revoked".into()))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let run = async {
+                    if stream {
+                        manager
+                            .execute_tool_stream_with_context_draining_started_checked(
+                                name,
+                                ToolParameters::new(),
+                                &ctx,
+                                None,
+                                &tool,
+                                &check,
+                            )
+                            .await
+                    } else {
+                        manager
+                            .execute_tool_with_context_draining_started_checked(
+                                name,
+                                ToolParameters::new(),
+                                &ctx,
+                                &tool,
+                                &check,
+                            )
+                            .await
+                    }
+                };
+                tokio::pin!(run);
+                tokio::select! {
+                    _ = host.waiting.notified() => {}
+                    _ = &mut run => return Err(ReactError::Other("tool skipped permission wait".into())),
+                }
+                assert_eq!(
+                    manager.semaphore.as_ref().map(|s| s.available_permits()),
+                    Some(0)
+                );
+                assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 0);
+                match reason {
+                    "cancel" => ctx
+                        .cancel
+                        .as_ref()
+                        .ok_or_else(|| ReactError::Other("missing cancel".into()))?
+                        .cancel(),
+                    "closed" => host.capacity.close(),
+                    "revoked" => {
+                        revoked.store(true, AtomicOrdering::SeqCst);
+                        host.capacity.add_permits(1);
+                    }
+                    _ => {}
+                }
+                let result = tokio::time::timeout(Duration::from_secs(2), run)
+                    .await
+                    .map_err(|_| {
+                        ReactError::Other(format!("effect wait did not end for {reason}"))
+                    })?;
+                match reason {
+                    "cancel" => assert!(
+                        matches!(result, Err(ReactError::Agent(e)) if matches!(*e, AgentError::Cancelled(_)))
+                    ),
+                    "deadline" => assert!(
+                        matches!(result, Err(ReactError::Tool(e)) if matches!(*e, ToolError::Timeout(_)))
+                    ),
+                    "closed" => assert!(
+                        matches!(result, Err(ReactError::Other(s)) if s == "effect admission closed")
+                    ),
+                    _ => assert!(
+                        matches!(result, Err(ReactError::Other(s)) if s == "policy revoked")
+                    ),
+                }
+                assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(
+                    host.capacity.available_permits(),
+                    usize::from(reason == "revoked")
+                );
+                assert_eq!(
+                    manager.semaphore.as_ref().map(|s| s.available_permits()),
+                    Some(1)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_effect(
+        manager: &ToolManager,
+        name: &str,
+        ctx: &ToolContext,
+        stream: bool,
+    ) -> Result<ToolResult> {
+        if stream {
+            manager
+                .execute_tool_stream_with_context_draining_started(
+                    name,
+                    ToolParameters::new(),
+                    ctx,
+                    None,
+                )
+                .await
+        } else {
+            manager
+                .execute_tool_with_context_draining_started(name, ToolParameters::new(), ctx)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn effect_permit_reacquires_for_retry_and_skips_cache_hit() -> Result<()> {
+        for stream in [false, true] {
+            for cached in [false, true] {
+                let host = EffectScope::new(1);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let manager = ToolManager::new_with_config(ToolExecutionConfig {
+                    timeout_ms: 0,
+                    retry_on_fail: true,
+                    max_retries: 1,
+                    retry_delay_ms: 1,
+                    ..Default::default()
+                });
+                let name = if cached {
+                    manager.try_register(Box::new(ReadCountingTool {
+                        calls: calls.clone(),
+                        output: "cached",
+                    }))?;
+                    "read_counting"
+                } else {
+                    manager.try_register(Box::new(RetryOnceTool {
+                        calls: calls.clone(),
+                    }))?;
+                    "retry_once"
+                };
+                let ctx = ToolContext {
+                    canonical_invocation: Some(Arc::new(echo_core::agent::ToolInvocation {
+                        name: name.into(),
+                        args: json!({}),
+                        requested_name: "original-alias".into(),
+                        requested_args: json!({"old":true}),
+                        rewrites: vec![echo_core::agent::ToolInvocationRewrite::Approval],
+                    })),
+                    ..host.context()
+                };
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    execute_effect(&manager, name, &ctx, stream),
+                )
+                .await
+                .map_err(|_| ReactError::Other("previous attempt held the only slot".into()))??;
+                assert!(result.success);
+                if cached {
+                    assert!(execute_effect(&manager, name, &ctx, stream).await?.success);
+                }
+                let expected = if cached { vec![0] } else { vec![0, 1] };
+                assert_eq!(
+                    *host.attempts.lock().unwrap_or_else(|e| e.into_inner()),
+                    expected
+                );
+                assert_eq!(calls.load(AtomicOrdering::SeqCst), expected.len());
+                assert_eq!(host.starts.load(AtomicOrdering::SeqCst), expected.len());
+                assert!(ctx.resource_guards.is_empty());
+                assert_eq!(host.capacity.available_permits(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn effect_permit_follows_original_tool_context_clones() -> Result<()> {
+        for stream in [false, true] {
+            let host = EffectScope::new(1);
+            let manager = ToolManager::new();
+            let captured = Arc::new(Mutex::new(None));
+            manager.try_register(Box::new(CtxCapturingTool {
+                captured: captured.clone(),
+            }))?;
+            let mut ctx = host.context();
+            ctx.resource_guards
+                .push(InvocationResourceGuard::new("original"));
+            assert!(
+                execute_effect(&manager, "capture", &ctx, stream)
+                    .await?
+                    .success
+            );
+            let actual = captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| ReactError::Other("no producer context".into()))?;
+            assert_eq!(actual.call_id, ctx.call_id);
+            assert_eq!(ctx.resource_guards.len(), 1);
+            assert_eq!(actual.resource_guards.len(), 2);
+            assert!(
+                actual
+                    .resource_guards
+                    .last()
+                    .is_some_and(|g| g.matches_identity(&0_usize))
+            );
+            assert_eq!(host.capacity.available_permits(), 0);
+            drop(actual);
+            assert_eq!(host.capacity.available_permits(), 1);
+        }
+        Ok(())
+    }
+
     struct GuardDropCounter(Arc<AtomicUsize>);
 
     impl Drop for GuardDropCounter {
@@ -2386,7 +2905,9 @@ mod execute_with_context_tests {
             effect: effect.clone(),
         }))?;
         let parent = Arc::new(tokio_util::sync::CancellationToken::new());
+        let host = EffectScope::new(1);
         let ctx = ToolContext {
+            tool_execution_scope: Some(host.clone()),
             cancel: Some(parent.clone()),
             ..Default::default()
         };
@@ -2409,6 +2930,7 @@ mod execute_with_context_tests {
             .semaphore
             .as_ref()
             .map(|permit| permit.available_permits());
+        let host_available_while_held = host.capacity.available_permits();
         let drops_while_held = source_drops.load(AtomicOrdering::SeqCst);
         let signal_while_held = signalled.load(AtomicOrdering::SeqCst);
         let parent_cancelled = parent.is_cancelled();
@@ -2437,6 +2959,9 @@ mod execute_with_context_tests {
         );
         assert_eq!(permit_while_held, Some(0));
         assert_eq!(drops_while_held, 0);
+        assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(host_available_while_held, 0);
+        assert_eq!(host.capacity.available_permits(), 1);
         assert!(
             signal_while_held,
             "configured timeout must signal original attempt cleanup"
@@ -2499,7 +3024,9 @@ mod execute_with_context_tests {
             effect: effect.clone(),
         }))?;
         let parent = Arc::new(tokio_util::sync::CancellationToken::new());
+        let host = EffectScope::new(1);
         let ctx = ToolContext {
+            tool_execution_scope: Some(host.clone()),
             cancel: Some(parent.clone()),
             ..Default::default()
         };
@@ -2535,6 +3062,7 @@ mod execute_with_context_tests {
             .semaphore
             .as_ref()
             .map(|permit| permit.available_permits());
+        let host_available_while_held = host.capacity.available_permits();
         let drops_while_held = source_drops.load(AtomicOrdering::SeqCst);
         let effect_while_held = tokio::fs::read(&effect).await;
         let cleanup = finish_physical_cleanup(&release, &producer).await;
@@ -2565,6 +3093,9 @@ mod execute_with_context_tests {
         );
         assert_eq!(permit_while_held, Some(0));
         assert_eq!(drops_while_held, 0);
+        assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(host_available_while_held, 0);
+        assert_eq!(host.capacity.available_permits(), 1);
         assert_eq!(effect_while_held?, b"producer-entered");
         assert_eq!(final_effect?, b"producer-physically-closed");
         let result = result??;
@@ -2613,7 +3144,9 @@ mod execute_with_context_tests {
             producer: producer.clone(),
             effect: effect.clone(),
         }))?;
+        let host = EffectScope::new(1);
         let ctx = ToolContext {
+            tool_execution_scope: Some(host.clone()),
             resource_guards: vec![InvocationResourceGuard::new(GuardDropCounter(
                 resources_dropped.clone(),
             ))],
@@ -2635,6 +3168,7 @@ mod execute_with_context_tests {
         let effect_while_held = tokio::fs::read(&effect).await;
         let cleanup = finish_physical_cleanup(&release, &producer).await;
         let final_effect = tokio::fs::read(&effect).await;
+        let host_available_after_producer_join = host.capacity.available_permits();
         let resources_before_authority_drop = resources_dropped.load(AtomicOrdering::SeqCst);
         drop(manager);
         let resources_after_authority_drop = resources_dropped.load(AtomicOrdering::SeqCst);
@@ -2667,6 +3201,9 @@ mod execute_with_context_tests {
             "no closure receipt has reached the original manager authority"
         );
         assert_eq!(resources_after_authority_drop, 1);
+        assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(host_available_after_producer_join, 0);
+        assert_eq!(host.capacity.available_permits(), 1);
         Ok(())
     }
 
@@ -2706,7 +3243,9 @@ mod execute_with_context_tests {
             effect: effect.clone(),
         }))?;
         let parent = Arc::new(tokio_util::sync::CancellationToken::new());
+        let host = EffectScope::new(1);
         let ctx = ToolContext {
+            tool_execution_scope: Some(host.clone()),
             cancel: Some(parent.clone()),
             ..Default::default()
         };
@@ -2732,6 +3271,7 @@ mod execute_with_context_tests {
             .semaphore
             .as_ref()
             .map(|permit| permit.available_permits());
+        let host_available_while_held = host.capacity.available_permits();
         let drops_while_held = source_drops.load(AtomicOrdering::SeqCst);
         let effect_while_held = tokio::fs::read(&effect).await;
         let cleanup = finish_physical_cleanup(&release, &producer).await;
@@ -2758,6 +3298,9 @@ mod execute_with_context_tests {
         );
         assert_eq!(permit_while_held, Some(0));
         assert_eq!(drops_while_held, 0);
+        assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(host_available_while_held, 0);
+        assert_eq!(host.capacity.available_permits(), 1);
         assert_eq!(effect_while_held?, b"producer-entered");
         assert_eq!(final_effect?, b"producer-physically-closed");
         assert!(!parent.is_cancelled());
@@ -3512,6 +4055,7 @@ mod execute_with_context_tests {
 
     #[tokio::test]
     async fn tool_owned_spawn_retains_guards_after_caller_abort() -> echo_core::error::Result<()> {
+        let host = EffectScope::new(1);
         let manager = Arc::new(ToolManager::new());
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -3523,6 +4067,7 @@ mod execute_with_context_tests {
             settled: Arc::clone(&settled),
         }));
         let context = ToolContext {
+            tool_execution_scope: Some(host.clone()),
             resource_guards: vec![InvocationResourceGuard::new(GuardDropCounter(Arc::clone(
                 &drops,
             )))],
@@ -3541,12 +4086,16 @@ mod execute_with_context_tests {
         caller.abort();
         let _ = caller.await;
         assert_eq!(drops.load(AtomicOrdering::SeqCst), 0);
+        let available_after_abort = host.capacity.available_permits();
 
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(1), settled.notified())
             .await
             .map_err(|_| ToolError::Timeout("spawn_retaining settlement".to_string()))?;
         assert_eq!(drops.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(host.starts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(available_after_abort, 0);
+        assert_eq!(host.capacity.available_permits(), 1);
         Ok(())
     }
 

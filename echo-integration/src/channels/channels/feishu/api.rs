@@ -336,6 +336,33 @@ pub async fn send_message(
     msg_type: &str,
     content: &str,
 ) -> Result<String> {
+    send_message_ack(
+        client,
+        domain,
+        token,
+        receive_id,
+        receive_id_type,
+        msg_type,
+        content,
+    )
+    .await?
+    .result
+}
+
+pub(super) struct MessageAck {
+    pub result: Result<String>,
+    pub rejection_code: Option<i64>,
+}
+
+pub(super) async fn send_message_ack(
+    client: &Client,
+    domain: &str,
+    token: &str,
+    receive_id: &str,
+    receive_id_type: &str,
+    msg_type: &str,
+    content: &str,
+) -> Result<MessageAck> {
     let url = format!(
         "{}{}?receive_id_type={}",
         domain, "/im/v1/messages", receive_id_type
@@ -383,26 +410,30 @@ pub async fn send_message(
         ))
     })?;
 
-    let code = json["code"].as_i64().unwrap_or(-1);
+    let code = json["code"]
+        .as_i64()
+        .ok_or_else(|| ChannelError::SendError("Feishu response missing business code".into()))?;
     if code != 0 {
-        let msg = json["msg"].as_str().unwrap_or("unknown error").to_string();
-        return Err(ReactError::Channel(Box::new(ChannelError::SendError(
-            format!(
-                "Send API error (code {}): {}",
-                code,
-                text_with_secrets(&msg, [token])
-            ),
-        ))));
+        let msg = json["msg"].as_str().unwrap_or("unknown error");
+        return Ok(MessageAck {
+            rejection_code: Some(code),
+            result: Err(ReactError::Channel(Box::new(ChannelError::SendError(
+                format!(
+                    "Send API error (code {}): {}",
+                    code,
+                    text_with_secrets(msg, [token])
+                ),
+            )))),
+        });
     }
-
-    // Return message ID
     let message_id = json["data"]["message_id"]
         .as_str()
-        .unwrap_or("")
+        .unwrap_or_default()
         .to_string();
-
-    debug!("Feishu: message sent, message_id={}", message_id);
-    Ok(message_id)
+    Ok(MessageAck {
+        result: Ok(message_id),
+        rejection_code: None,
+    })
 }
 
 /// Send a text message
