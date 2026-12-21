@@ -539,6 +539,8 @@ impl ChannelPlugin for DingTalkChannel {
                     DeliveryReceipt {
                         outcome,
                         result,
+                        platform_message_id: None,
+                        platform_code: None,
                         service_stopped: false,
                     }
                 }

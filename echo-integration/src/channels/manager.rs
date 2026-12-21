@@ -2,7 +2,7 @@
 
 use super::types::{
     ChannelCapabilities, ChannelPlugin, ChannelTransportSnapshot, InboundMessage, MessageHandler,
-    OutboundMessage,
+    OutboundMessage, OutboundReceipt, SafeReason, SendPhase,
 };
 use async_trait::async_trait;
 use echo_core::agent::CancellationToken;
@@ -766,6 +766,44 @@ impl ChannelHandle {
     pub fn send(&self, message: OutboundMessage) -> BoxFuture<'static, Result<()>> {
         let channel = self.clone();
         Box::pin(async move { channel.entry.state.read().await.plugin.send(message).await })
+    }
+
+    /// Send one message while fencing the original generation and epoch, and
+    /// return a receipt rather than a bare `Result<()>`.
+    ///
+    /// The caller passes the `mutation_epoch` observed from
+    /// [`Self::management_snapshot`]. The epoch is rechecked before and after
+    /// the entry's state read lock is taken; an epoch change, a stopped or
+    /// replaced handler generation, or a message addressed to another channel
+    /// reports `Local`/`NotSent` without invoking the plugin. While the plugin's
+    /// [`ChannelPlugin::send_recorded`] runs, the original generation counts
+    /// one active invocation, so stop/replacement waits for this physical send
+    /// to settle. The legacy [`Self::send`] entry point is unchanged.
+    pub fn send_observed(
+        &self,
+        expected_mutation_epoch: u64,
+        message: OutboundMessage,
+    ) -> BoxFuture<'static, OutboundReceipt> {
+        let channel = self.clone();
+        Box::pin(async move {
+            if channel.entry.mutation_epoch.load(Ordering::Acquire) != expected_mutation_epoch {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::EpochMismatch);
+            }
+            if message.channel_id.as_str() != channel.entry.id.as_str() {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::ChannelIdMismatch);
+            }
+            let state = channel.entry.state.read().await;
+            if channel.entry.mutation_epoch.load(Ordering::Acquire) != expected_mutation_epoch {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::EpochMismatch);
+            }
+            let Some(generation) = channel.generation() else {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::GenerationInactive);
+            };
+            let Ok(_active) = generation.begin(channel.entry.clone()) else {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::GenerationInactive);
+            };
+            state.plugin.send_recorded(message).await
+        })
     }
 
     pub fn health_check(&self) -> BoxFuture<'static, Result<()>> {
@@ -2799,6 +2837,264 @@ mod owned_tests {
             ))
             .await?;
         channel.stop().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod send_observed_tests {
+    use super::*;
+    use crate::channels::types::{ChatType, OutboundSendOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DummyHandler;
+
+    #[async_trait]
+    impl MessageHandler for DummyHandler {
+        async fn handle(&self, msg: InboundMessage) -> Result<OutboundMessage> {
+            Ok(OutboundMessage::new(
+                &msg.channel_id,
+                msg.reply_target(),
+                msg.chat_type,
+                "ok",
+            ))
+        }
+
+        async fn reply(&self, _msg: OutboundMessage) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct UnrecordedPlugin {
+        legacy_sends: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ChannelPlugin for UnrecordedPlugin {
+        fn id(&self) -> &str {
+            "unrecorded"
+        }
+        fn capabilities(&self) -> &ChannelCapabilities {
+            static CAPS: ChannelCapabilities = ChannelCapabilities {
+                chat_types: &[ChatType::Direct],
+                supports_media: false,
+                supports_threads: false,
+            };
+            &CAPS
+        }
+        async fn start(&mut self, _handler: Arc<dyn MessageHandler>) -> Result<()> {
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn send(&self, _message: OutboundMessage) -> Result<()> {
+            self.legacy_sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct RecordedPlugin {
+        recorded_sends: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ChannelPlugin for RecordedPlugin {
+        fn id(&self) -> &str {
+            "recorded"
+        }
+        fn capabilities(&self) -> &ChannelCapabilities {
+            static CAPS: ChannelCapabilities = ChannelCapabilities {
+                chat_types: &[ChatType::Direct],
+                supports_media: false,
+                supports_threads: false,
+            };
+            &CAPS
+        }
+        async fn start(&mut self, _handler: Arc<dyn MessageHandler>) -> Result<()> {
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn send(&self, _message: OutboundMessage) -> Result<()> {
+            self.recorded_sends.fetch_add(100, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn send_recorded(&self, _message: OutboundMessage) -> OutboundReceipt {
+            self.recorded_sends.fetch_add(1, Ordering::SeqCst);
+            OutboundReceipt::accepted(Some("platform-message".into()))
+        }
+    }
+
+    fn handler() -> Arc<dyn MessageHandler> {
+        Arc::new(DummyHandler)
+    }
+
+    async fn started_handle(plugin: Box<dyn ChannelPlugin>) -> Result<ChannelHandle> {
+        let mut manager = ChannelManager::new();
+        manager.register(plugin)?;
+        let id = manager.snapshot()[0].id().to_string();
+        let handle = manager
+            .get_owned(&id)
+            .ok_or_else(|| channel_error("missing handle".to_string()))?;
+        handle.start(handler()).await?;
+        Ok(handle)
+    }
+
+    #[tokio::test]
+    async fn default_send_recorded_is_unsupported_and_never_calls_legacy_send() -> Result<()> {
+        let legacy_sends = Arc::new(AtomicUsize::new(0));
+        let handle = started_handle(Box::new(UnrecordedPlugin {
+            legacy_sends: Arc::clone(&legacy_sends),
+        }))
+        .await?;
+        let epoch = handle.management_snapshot().await.mutation_epoch;
+        let receipt = handle
+            .send_observed(
+                epoch,
+                OutboundMessage::new("unrecorded", "peer", ChatType::Direct, "hello"),
+            )
+            .await;
+        assert_eq!(receipt.outcome, OutboundSendOutcome::NotSent);
+        assert_eq!(receipt.phase, SendPhase::Local);
+        assert_eq!(receipt.reason, Some(SafeReason::Unsupported));
+        assert_eq!(legacy_sends.load(Ordering::SeqCst), 0);
+        // The legacy entry point still has its original behaviour.
+        handle
+            .send(OutboundMessage::new(
+                "unrecorded",
+                "peer",
+                ChatType::Direct,
+                "legacy",
+            ))
+            .await?;
+        assert_eq!(legacy_sends.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_observed_fences_epoch_channel_and_generation_before_plugin_send() -> Result<()> {
+        let recorded = Arc::new(AtomicUsize::new(0));
+        let handle = started_handle(Box::new(RecordedPlugin {
+            recorded_sends: Arc::clone(&recorded),
+        }))
+        .await?;
+        let epoch = handle.management_snapshot().await.mutation_epoch;
+
+        let accepted = handle
+            .send_observed(
+                epoch,
+                OutboundMessage::new("recorded", "peer", ChatType::Direct, "hello"),
+            )
+            .await;
+        assert_eq!(accepted.outcome, OutboundSendOutcome::Accepted);
+        assert_eq!(accepted.phase, SendPhase::Response);
+        assert_eq!(
+            accepted.platform_message_id.as_deref(),
+            Some("platform-message")
+        );
+        assert_eq!(recorded.load(Ordering::SeqCst), 1);
+
+        let stale = handle
+            .send_observed(
+                epoch.wrapping_add(1),
+                OutboundMessage::new("recorded", "peer", ChatType::Direct, "stale"),
+            )
+            .await;
+        assert_eq!(stale.outcome, OutboundSendOutcome::NotSent);
+        assert_eq!(stale.reason, Some(SafeReason::EpochMismatch));
+
+        let wrong_channel = handle
+            .send_observed(
+                epoch,
+                OutboundMessage::new("other", "peer", ChatType::Direct, "wrong"),
+            )
+            .await;
+        assert_eq!(wrong_channel.outcome, OutboundSendOutcome::NotSent);
+        assert_eq!(wrong_channel.reason, Some(SafeReason::ChannelIdMismatch));
+
+        // A replaced plugin advances the mutation epoch; the old epoch cannot
+        // reach the new generation.
+        handle.stop().await?;
+        let replacement_sends = Arc::new(AtomicUsize::new(0));
+        handle
+            .replace_stopped_plugin(Box::new(RecordedPlugin {
+                recorded_sends: Arc::clone(&replacement_sends),
+            }))
+            .await?;
+        let old_epoch = handle
+            .send_observed(
+                epoch,
+                OutboundMessage::new("recorded", "peer", ChatType::Direct, "old"),
+            )
+            .await;
+        assert_eq!(old_epoch.reason, Some(SafeReason::EpochMismatch));
+        assert_eq!(recorded.load(Ordering::SeqCst), 1);
+        assert_eq!(replacement_sends.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_observed_counts_the_original_generation_until_the_send_returns() -> Result<()> {
+        struct GatedPlugin {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait]
+        impl ChannelPlugin for GatedPlugin {
+            fn id(&self) -> &str {
+                "gated"
+            }
+            fn capabilities(&self) -> &ChannelCapabilities {
+                static CAPS: ChannelCapabilities = ChannelCapabilities {
+                    chat_types: &[ChatType::Direct],
+                    supports_media: false,
+                    supports_threads: false,
+                };
+                &CAPS
+            }
+            async fn start(&mut self, _handler: Arc<dyn MessageHandler>) -> Result<()> {
+                Ok(())
+            }
+            async fn stop(&mut self) -> Result<()> {
+                Ok(())
+            }
+            async fn send(&self, _message: OutboundMessage) -> Result<()> {
+                Ok(())
+            }
+            async fn send_recorded(&self, _message: OutboundMessage) -> OutboundReceipt {
+                self.entered.notify_one();
+                self.release.notified().await;
+                OutboundReceipt::accepted(None)
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let handle = started_handle(Box::new(GatedPlugin {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }))
+        .await?;
+        let epoch = handle.management_snapshot().await.mutation_epoch;
+        let sends = handle.clone();
+        let task = tokio::spawn(async move {
+            sends
+                .send_observed(
+                    epoch,
+                    OutboundMessage::new("gated", "peer", ChatType::Direct, "hello"),
+                )
+                .await
+        });
+        entered.notified().await;
+        assert_eq!(handle.management_snapshot().await.active_invocations, 1);
+        release.notify_one();
+        let receipt = task
+            .await
+            .map_err(|error| channel_error(error.to_string()))?;
+        assert_eq!(receipt.outcome, OutboundSendOutcome::Accepted);
+        assert_eq!(handle.management_snapshot().await.active_invocations, 0);
         Ok(())
     }
 }

@@ -666,19 +666,7 @@ impl Tool for AgentDispatchTool {
     }
 
     fn description(&self) -> &str {
-        "Dispatch tasks to specialized Subagents in an isolated context. \
-         Default is fresh context (no parent conversation). Use mode=fork only when \
-         the Subagent needs shared background from this session. Set background=true \
-         to start the Subagent without blocking (returns started + execution_id; \
-         completion arrives via events / chat note). One call delegates one bounded \
-         task. Use the formal task planner only when explicitly choosing enforced dependencies, \
-         node acceptance, controlled retries or resumable orchestration. Ordinary Todo work and delegation do not require a task graph. Synchronous completion returns a \
-         JSON result with status, summary, artifacts, evidence, remaining_work, \
-         and evidence. Use only agent_name values listed in the schema.\n\
-         The Subagent's result is not visible to the user — summarize it in your reply to the user.\n\
-         Tell the Subagent clearly whether to write code or only do research, and the expected result format.\n\
-         Do not duplicate work the Subagent is already doing (same searches, edits, or checks).\n\
-         To run multiple independent Subagents in parallel, send a single message with multiple agent_tool calls."
+        "Delegate work to a listed Subagent. sync=fresh; fork=filtered context. Background returns IDs, completion follows events. Reuse session_id for related work. Specify scope, constraints and output. Summarize results for the user. Avoid duplicate work. Todo needs no DAG."
     }
 
     /// `agent_tool` dispatches a subagent that runs its own multi-step ReAct
@@ -740,25 +728,25 @@ impl Tool for AgentDispatchTool {
                 "agent_name": agent_name_schema,
                 "task": {
                     "type": "string",
-                    "description": "Specific task description to assign to the Subagent. Write its natural-language prose in the user's current language, then include relevant paths, scope, constraints, and required result format."
+                    "description": "Task, scope and output in user's current language."
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "Optional child session identity returned by an earlier invocation. Reuse it for related follow-up work with the same Agent context; omit to start an independent child session."
+                    "description": "Returned session for follow-up; omit for new."
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["sync", "fork", "teammate", "team"],
-                    "description": "Optional. Omit or \"sync\" = fresh context. \"fork\", \"teammate\", and \"team\" may receive only filtered recent user/final-assistant messages; parent system prompts, tool traffic, and reasoning are never transferred. Worktree/workspace isolation is automatic for roles that declare it. \"teammate\" returns a join/cancel handle. \"team\" executes the role's TeamSpec through the canonical revisioned task DAG."
+                    "description": "sync=fresh; others inherit user/final history only. Role isolation applies. teammate=join/cancel; team=canonical TeamSpec DAG."
                 },
                 "constraints": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional. Explicit constraints or boundary rules the Subagent must respect — scope limits, files/dirs to avoid, verification expectations, output format. Rendered into the task context even for fresh-context dispatches."
+                    "description": "Boundaries and verification, included in fresh context."
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "Optional. When true, start the Subagent without blocking this turn; returns {status:\"accepted\", session_id, execution_id, agent_name}. Also true when the target role declares is_background."
+                    "description": "Return accepted and IDs without waiting; mandatory for background roles."
                 }
             },
             "required": ["agent_name", "task"]

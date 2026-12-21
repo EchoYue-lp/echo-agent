@@ -220,3 +220,95 @@ callback、物理未结算、投影和提交边界及已知身份。未知观察
 不代表完成。poisoned file journal须沿原verified reopen恢复后才提供可信历史页。
 应用run/artifact链接只能由应用真实owner提供，不解析callback文案。精确失败边界见[ADR0093](../adr/0093-cron-management-receipts.md)。
 调度定义与 SQLite 后端边界见[ADR0119](../adr/0119-scheduler-weekday-timezone-metadata.md)。
+
+### 类型化时间合同（`preview`）
+
+同一套时区解析和星期规范化现在由 `scheduler::timezone` 单点持有；`CronTask` 的
+`validate_cron`、`validate_timezone`、`next_run_after` 仍保持原签名和原行为，只是
+委托给这一实现。面向调用方的新合同是：
+
+```rust
+pub enum ScheduleInput<'a> {
+    Cron(&'a str),
+    At(&'a str),
+    EveryMinutes(u64),
+}
+pub fn preview(
+    input: ScheduleInput<'_>,
+    timezone: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<SchedulePreview, PreviewError>;
+```
+
+`SchedulePreview` 给出 `kind`（`Cron`/`Once`/`Interval`，与现有 `schedule_kind`
+元数据的 `cron`/`once`/`interval` 一致）、要写入 `CronTask::cron_expr` 的
+`cron_expr`、要写入 `CronTask::timezone` 的 `timezone`、用于展示的
+`display_timezone`，以及严格晚于 `now_utc` 的 `next_utc`、请求时区下的
+`next_local` 和 `offset_seconds`。
+
+- `Cron` 保持调用方原文（trim 后），只做已有 5/6/7 段与标准星期（0/7 周日、1 周一）
+  规范化；语法非法为 `InvalidCron`，合法但之后没有下一次为 `Expired`（例如已过期的
+  单年表达式或 `2 月 30 日`）。
+- `EveryMinutes` 沿用既有对齐规则：`<=60` 且整除 60 的整分，或 `%60==0` 且整除 24
+  的整小时；`30` → `*/30 * * * *`、`120` → `0 */2 * * *`，`90` 返回
+  `UnsupportedInterval`，不再被改写成错误的 Cron。
+- `At` 接受 RFC 3339（带偏移，按绝对时刻）或已有 4 种无偏移 ISO 格式（在显式
+  `timezone` 中解释）。无偏移 `local` 时间落在 DST 空隙或重叠时分别返回
+  `NonexistentLocalTime` / `AmbiguousLocalTime`，要求调用方给出明确偏移，不擅自
+  移动时刻。带偏移的 `at` 若请求时区的墙上时间重叠、无法用该时区的 7 段 Cron 唯一
+  表达，则改用 UTC 7 段表达式持久化（`preview.timezone == "UTC"`），
+  `display_timezone`、`next_local` 和 `offset_seconds` 仍按请求时区展示。生成后用
+  统一求值回验；秒以下精度不静默截断。
+- 应用侧 `management::parse_timezone`、`one_off_cron`、`interval_cron` 在本轮保留，
+  S/U 的后续切换再改为调用 `preview` / `TaskTimezone`；不要新增第三份解析实现。
+
+### 按行定义更新与同事务宿主扩展点
+
+`SqliteDefinitionStore`（`sqlite` feature）把一条定义当作 `echo_agent_schedule` 的
+一行：`load` 只解码目标行，`list` 是启动/重载的显式全量读，`update_last_run` 只改写
+该行 payload（不推进 revision）。版本化写入只有一个入口：
+
+```rust
+pub enum DefinitionChange {
+    Create(CronTask),
+    Update { expected: ExpectedDefinition, edit: Option<CronTaskEdit>,
+             status: Option<CronTaskStatus> },
+    Retire(ExpectedDefinition),
+}
+let receipt = store.compare_and_apply(change, &cancel, |tx, scope, before, proposed| {
+    // 同一 SQLite 事务内写宿主绑定表/版本；禁止 await、另开库、联网、HITL
+    Ok((HostChange::Changed, host_receipt))
+})?;
+```
+
+`ExpectedDefinition` 携带 `id`、`generation` 与 `control_revision`；注意 generation
+仍用既有 `definition_generation` 规则（空 `definition_id` 退回 `created_at`）。
+`compare_and_apply` 在 `BEGIN IMMEDIATE` 单事务内比较期望版本、应用编辑/启停/退休、
+调用一次宿主闭包，再统一提交；冲突、校验失败、宿主拒绝或提交前取消都回滚整笔
+（定义、内容与宿主写入一起回滚），零写入。没有任何实际差异且宿主返回
+`HostChange::Unchanged` 时零写；只有宿主变更时只推进一次 `control_revision`、不产生
+新 `definition_id`；定义变更才赋予新 generation 并清空执行摘要。复合变化只加一。
+提交观察不明返回 `DefinitionError::CommitOutcomeUnknown`，runner 会 poison 定义权威
+并清空任务缓存，只允许 `reload()` 重读后恢复，调用方不得盲重试。
+
+`SchedulerRunner::new_with_sqlite_definitions(store, cancel, fire_fn, host)` 打开该
+模式；`SchedulerRunner::compare_and_apply` 负责 `control_lock`、事务与提交后的缓存
+更新；`run_once_if_current(expected)` 在手工接纳的同一 `control_lock` 内比较期望
+定义，失配返回 `SchedulerManualCause::DefinitionConflict` 且零副作用。该模式下的旧
+`add_task`/`edit_task`/`set_status`/`remove_task_exact` 明确拒绝，避免绕过宿主校验；
+旧构造器与旧 `CronTaskStore` 聚合路径完全不变。
+
+触发接纳的同一事务扩展点由 `SqliteScheduleStore::with_admission_host` 注入：
+`ScheduleAdmissionHost::snapshot(tx, scope, draft)` 在定义校验之后、写 occurrence 与
+内部 delivery 之前调用。返回的 JSON 以保留键 `host_snapshot` 同时写入两类 payload；
+`None` 不写该键，无宿主时 payload 与旧字节一致。回调方通过
+`SchedulerInvocation::host_snapshot()` 读取；旧记录缺少该字段仍为 `None`，宿主必须按
+“旧格式未知”保守处理。`SchedulerOccurrenceSnapshot` 等公开历史 DTO 不新增字段，
+`host_snapshot` 不进入数据库列或 DDL，不改变格式版本。
+
+### 规范与验证入口
+
+上述设计见 [ADR 0123](../adr/0123-scheduler-contract.md)。`echo_agent` facade 的独立
+消费者在 `tests/scheduler_sqlite_facade.rs`（`sqlite`）与
+`tests/scheduler_contract.rs`（默认配置，含本地 DST 用例）；示例
+`demo70_scheduler.rs` 展示 `preview` 与（开启 `sqlite` 时）一次行级版本化创建。

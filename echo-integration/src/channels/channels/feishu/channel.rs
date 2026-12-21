@@ -15,7 +15,7 @@ use super::super::super::types::*;
 use super::super::{DeliveryReceipt, DeliveryRequest, DeliverySender};
 use super::api::{
     FEISHU_API_BASE, FEISHU_WS_BASE, LARK_API_BASE, LARK_WS_BASE, TokenManager, add_reaction,
-    http_client, patch_card_message, reply_message, send_card_message,
+    http_client, patch_card_message, reply_message, send_message_ack,
 };
 use super::long_poll::WsClient;
 use super::webhook;
@@ -331,16 +331,15 @@ impl ChannelPlugin for FeishuChannel {
                         }
                     }
 
-                    DeliveryReceipt::attempted(
-                        send_feishu_message_internal(
-                            &http,
-                            &api_domain,
-                            &token,
-                            message.clone(),
-                            running_cards.clone(),
-                        )
-                        .await,
+                    send_feishu_message_internal(
+                        &http,
+                        &api_domain,
+                        &token,
+                        message.clone(),
+                        running_cards.clone(),
                     )
+                    .await
+                    .unwrap_or_else(|error| DeliveryReceipt::attempted(Err(error)))
                 }
                 .await;
                 super::super::finish_delivery(request, result).await;
@@ -498,6 +497,20 @@ impl ChannelPlugin for FeishuChannel {
         super::super::deliver_admitted(send_tx, msg, permit).await
     }
 
+    /// 同一发送队列保留飞书主动消息确认的消息 ID 或明确拒绝码。
+    async fn send_recorded(&self, msg: OutboundMessage) -> OutboundReceipt {
+        let permit = match msg.begin_delivery() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+            }
+        };
+        let Some(send_tx) = self.send_tx.as_ref() else {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::ChannelStopped);
+        };
+        super::super::deliver_admitted_receipt(send_tx, msg, permit).await
+    }
+
     fn transport_status(&self) -> Option<tokio::sync::watch::Receiver<ChannelTransportSnapshot>> {
         Some(self.transport.subscribe())
     }
@@ -522,7 +535,7 @@ async fn send_feishu_message_internal(
     token: &str,
     msg: OutboundMessage,
     running_cards: Arc<dashmap::DashMap<String, (String, std::time::Instant)>>,
-) -> Result<()> {
+) -> Result<DeliveryReceipt> {
     let receive_id_type = match msg.chat_type {
         ChatType::Direct => "open_id",
         ChatType::Group => "chat_id",
@@ -555,21 +568,30 @@ async fn send_feishu_message_internal(
             running_cards.insert(reply_to.clone(), (card_msg_id, std::time::Instant::now()));
             debug!("Feishu: sent card reply to {}", reply_to);
         }
+        Ok(DeliveryReceipt::attempted(Ok(())))
     } else {
-        // 发送新消息
-        send_card_message(
+        let ack = send_message_ack(
             http,
             api_domain,
             token,
             &msg.to,
             receive_id_type,
+            "interactive",
             &card_content,
         )
         .await?;
-        debug!("Feishu: sent new card message to {}", msg.to);
+        Ok(match ack.result {
+            Ok(id) => DeliveryReceipt {
+                platform_message_id: (!id.trim().is_empty()).then_some(id),
+                ..DeliveryReceipt::attempted(Ok(()))
+            },
+            Err(error) => DeliveryReceipt {
+                outcome: OutboundSendOutcome::Rejected,
+                platform_code: ack.rejection_code.map(|code| code.to_string()),
+                ..DeliveryReceipt::attempted(Err(error))
+            },
+        })
     }
-
-    Ok(())
 }
 
 /// Wrapper Handler：处理消息并自动发送回复
@@ -618,6 +640,85 @@ impl MessageHandler for FeishuMessageHandler {
 mod config_tests {
     use super::*;
     use crate::channels::types::ChannelDeliveryFence;
+
+    #[tokio::test]
+    async fn proactive_card_preserves_business_ack_and_never_invents_one()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (kind, body, outcome, message_id, code) in [
+            (
+                ChatType::Direct,
+                r#"{"code":0,"data":{"message_id":"real-id"}}"#,
+                OutboundSendOutcome::Accepted,
+                Some("real-id"),
+                None,
+            ),
+            (
+                ChatType::Group,
+                r#"{"code":0}"#,
+                OutboundSendOutcome::Accepted,
+                None,
+                None,
+            ),
+            (
+                ChatType::Group,
+                r#"{"code":123,"msg":"rejected"}"#,
+                OutboundSendOutcome::Rejected,
+                None,
+                Some("123"),
+            ),
+            (
+                ChatType::Direct,
+                r#"{}"#,
+                OutboundSendOutcome::Unknown,
+                None,
+                None,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let domain = format!("http://{}", listener.local_addr()?);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if stream.read_buf(&mut request).await? == 0 {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await?;
+                Ok::<_, std::io::Error>(String::from_utf8_lossy(&request).to_string())
+            });
+            let target = if kind == ChatType::Direct {
+                "open_id"
+            } else {
+                "chat_id"
+            };
+            let ack = send_feishu_message_internal(
+                &reqwest::Client::builder().no_proxy().build()?,
+                &domain,
+                "fixture",
+                OutboundMessage::new("feishu", "peer", kind, "notice"),
+                Default::default(),
+            )
+            .await
+            .unwrap_or_else(|err| DeliveryReceipt::attempted(Err(err)))
+            .into_outbound_receipt();
+            assert!(
+                server
+                    .await??
+                    .contains(&format!("receive_id_type={target}"))
+            );
+            assert_eq!(ack.outcome, outcome);
+            assert_eq!(ack.platform_message_id.as_deref(), message_id);
+            assert_eq!(ack.platform_code.as_deref(), code);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn stopped_health_is_not_readiness_and_dropping_observer_has_no_side_effect() -> Result<()>

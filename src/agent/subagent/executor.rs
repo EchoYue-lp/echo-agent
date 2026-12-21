@@ -9261,11 +9261,13 @@ mod tests {
     };
     use std::sync::Mutex as StdMutex;
 
+    #[cfg(feature = "files")]
     struct FileIsolationProvider {
         root: std::path::PathBuf,
         producer: Option<String>,
         finalized: Arc<AtomicUsize>,
     }
+    #[cfg(feature = "files")]
     impl IsolationProvider for FileIsolationProvider {
         fn isolate(
             &self,
@@ -9338,6 +9340,7 @@ mod tests {
             })
         }
     }
+    #[cfg(feature = "files")]
     async fn execute_real_file_isolation(
         execution: Option<&str>,
         producer: Option<&str>,
@@ -9433,6 +9436,7 @@ mod tests {
         .map_err(|error| ReactError::Other(error.to_string()))?;
         Ok((result, root, creations, finalized, llm))
     }
+    #[cfg(feature = "files")]
     #[tokio::test]
     async fn trusted_isolation_finalizer_binds_actual_factory_file_but_not_model_claims()
     -> Result<()> {
@@ -9486,6 +9490,7 @@ mod tests {
         assert_eq!(llm.call_count(), 2);
         Ok(())
     }
+    #[cfg(feature = "files")]
     #[tokio::test]
     async fn trusted_isolation_finalizer_rejects_foreign_producer_without_reassigning_effects()
     -> Result<()> {
@@ -9508,6 +9513,7 @@ mod tests {
         assert_eq!(llm.call_count(), 2);
         Ok(())
     }
+    #[cfg(feature = "files")]
     #[tokio::test]
     async fn standalone_isolation_finalizer_preserves_absent_execution_identity() -> Result<()> {
         let (result, _root, created, finalized, llm) =

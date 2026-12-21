@@ -1798,6 +1798,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS echo_agent_memory_kv_fts USING fts5(
 
 const MEMORY_KV_DEFAULT_IMPORTANCE: f32 = 5.0;
 
+// FTS5 只按主行的 rowid 定位。两个 UNINDEXED 字段仅用于核对归属。
+const DELETE_MEMORY_KV_FTS_ROW: &str = "DELETE FROM echo_agent_memory_kv_fts
+    WHERE rowid=?1 AND scope_id=?2 AND storage_key=?3";
+
 fn default_memory_kv_importance() -> f32 {
     MEMORY_KV_DEFAULT_IMPORTANCE
 }
@@ -2614,6 +2618,36 @@ impl SqliteMemoryKv {
         })
     }
 
+    fn current_row_id(
+        transaction: &Transaction<'_>,
+        scope_id: &str,
+        storage_key: &str,
+    ) -> Result<i64> {
+        transaction
+            .query_row(
+                "SELECT rowid FROM echo_agent_memory_kv WHERE scope_id=?1 AND key=?2",
+                params![scope_id, storage_key],
+                |row| row.get(0),
+            )
+            .map_err(|error| memory_kv_sql_error("read current memory KV row id", error))
+    }
+
+    // 只移除归属一致的旧行。额外的重复行由打开和搜索时的完整校验发现。
+    fn remove_search_cache_row(
+        transaction: &Transaction<'_>,
+        row_id: i64,
+        scope_id: &str,
+        storage_key: &str,
+    ) -> Result<bool> {
+        let removed = transaction
+            .execute(
+                DELETE_MEMORY_KV_FTS_ROW,
+                params![row_id, scope_id, storage_key],
+            )
+            .map_err(|error| memory_kv_sql_error("delete memory KV keyword index row", error))?;
+        Ok(removed == 1)
+    }
+
     fn write_entry(
         transaction: &Transaction<'_>,
         scope_id: &str,
@@ -2652,19 +2686,23 @@ impl SqliteMemoryKv {
                 ],
             )
             .map_err(|error| memory_kv_sql_error("write memory KV row", error))?;
-        transaction
-            .execute(
-                "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id = ?1 AND storage_key = ?2",
-                params![scope_id, storage_key],
-            )
-            .map_err(|error| memory_kv_sql_error("clear memory KV keyword index", error))?;
-        let row_id: i64 = transaction
-            .query_row(
-                "SELECT rowid FROM echo_agent_memory_kv WHERE scope_id=?1 AND key=?2",
-                params![scope_id, storage_key],
-                |row| row.get(0),
-            )
-            .map_err(|error| memory_kv_sql_error("read written memory KV row id", error))?;
+        // UPSERT 的 UPDATE 分支保留原 rowid。新插入可能复用已经删除的行号。
+        let row_id = Self::current_row_id(transaction, scope_id, storage_key)?;
+        let needs_rebuild = if current_head.present {
+            !Self::remove_search_cache_row(transaction, row_id, scope_id, storage_key)?
+        } else {
+            transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM echo_agent_memory_kv_fts WHERE rowid=?1)",
+                    [row_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| memory_kv_sql_error("check memory keyword cache slot", error))?
+        };
+        if needs_rebuild {
+            // 缺行、错位或新行号被占用时，原事务内重建的缓存已经包含新值。
+            return Self::rebuild_search_cache(transaction, scope_id);
+        }
         Self::write_search_cache_row(
             transaction,
             row_id,
@@ -2683,21 +2721,27 @@ impl SqliteMemoryKv {
         storage_key: &str,
     ) -> Result<bool> {
         let current_head = Self::read_key_witness(transaction, scope_id, storage_key)?;
-        if current_head.present {
-            Self::advance_key_head(transaction, scope_id, storage_key, &current_head, false)?;
+        if !current_head.present {
+            return Ok(false);
         }
+        let row_id = Self::current_row_id(transaction, scope_id, storage_key)?;
+        if !Self::remove_search_cache_row(transaction, row_id, scope_id, storage_key)? {
+            // 在语义头与主行仍一致时修复，以便按原 rowid 找回错位项。
+            Self::rebuild_search_cache(transaction, scope_id)?;
+            if !Self::remove_search_cache_row(transaction, row_id, scope_id, storage_key)? {
+                return Err(MemoryError::SerializationError(
+                    "rebuilt memory keyword cache does not match the current row".into(),
+                )
+                .into());
+            }
+        }
+        Self::advance_key_head(transaction, scope_id, storage_key, &current_head, false)?;
         let removed = transaction
             .execute(
                 "DELETE FROM echo_agent_memory_kv WHERE scope_id = ?1 AND key = ?2",
                 params![scope_id, storage_key],
             )
             .map_err(|error| memory_kv_sql_error("delete memory KV row", error))?;
-        transaction
-            .execute(
-                "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id = ?1 AND storage_key = ?2",
-                params![scope_id, storage_key],
-            )
-            .map_err(|error| memory_kv_sql_error("delete memory KV keyword index", error))?;
         Ok(removed > 0)
     }
 
@@ -3620,6 +3664,413 @@ mod memory_kv_tests {
                 .map_err(|error|memory_kv_sql_error("damage a valid JSON authority row",error))?;
             Ok(())
         })
+    }
+
+    fn check_cache(database: &SqliteDatabase, scope: &str) -> Result<()> {
+        database.read_blocking(None, |connection| {
+            let stale = SqliteMemoryKv::search_cache_out_of_sync(connection, scope)
+                .map_err(|error| memory_kv_sql_error("check cache after memory write", error))?;
+            assert!(!stale, "unexpected stale cache in {scope}");
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn rowid_write_rebuilds_missing_or_displaced_rows_in_the_original_transaction()
+    -> Result<()> {
+        for damage in ["missing", "moved", "wrong_scope", "wrong_key"] {
+            for delete in [false, true] {
+                let database = integrity_database()?;
+                let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+                let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+                let ns = &["notes"];
+                store.put(ns, "one", json!("original")).await?;
+                store.put(ns, "two", json!("neighbor")).await?;
+                peer.put(ns, "one", json!("foreign")).await?;
+                let peer_before = peer.key_snapshot(ns, "one")?;
+                let key = memory_kv_storage_key(ns, "one")?;
+                database.transaction_blocking(None, |tx| {
+                    let row_id = SqliteMemoryKv::current_row_id(tx, store.scope_id(), &key)?;
+                    let sql = match damage {
+                        "missing" => "DELETE FROM echo_agent_memory_kv_fts WHERE rowid=?1",
+                        "moved" => {
+                            "UPDATE echo_agent_memory_kv_fts SET rowid=900000 WHERE rowid=?1"
+                        }
+                        "wrong_scope" => {
+                            "UPDATE echo_agent_memory_kv_fts SET scope_id='scope-b' WHERE rowid=?1"
+                        }
+                        _ => {
+                            "UPDATE echo_agent_memory_kv_fts SET storage_key='stale' WHERE rowid=?1"
+                        }
+                    };
+                    assert_eq!(
+                        tx.execute(sql, [row_id])
+                            .map_err(|e| memory_kv_sql_error("damage one FTS row", e))?,
+                        1
+                    );
+                    // 第二个缺口区分实际重建与仅覆盖目标行。
+                    tx.execute(
+                        "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id=?1 AND storage_key=?2",
+                        params![store.scope_id(), memory_kv_storage_key(ns, "two")?],
+                    )
+                    .map_err(|e| memory_kv_sql_error("remove neighboring FTS row", e))?;
+                    if delete {
+                        assert!(store.delete_in_transaction(tx, ns, "one")?);
+                        assert!(!store.delete_in_transaction(tx, ns, "one")?);
+                    } else {
+                        store.put_in_transaction(tx, ns, "one", json!("updated"))?;
+                        assert_eq!(
+                            SqliteMemoryKv::current_row_id(tx, store.scope_id(), &key)?,
+                            row_id
+                        );
+                    }
+                    let witness = store.key_witness_in_transaction(tx, ns, "one")?;
+                    assert_eq!(witness.semantic_revision, 2);
+                    assert_eq!(witness.present, !delete);
+                    Ok(())
+                })?;
+                // 在 search 有机会自愈前检查，不能以搜索成功替代写路径校验。
+                check_cache(&database, store.scope_id())?;
+                check_cache(&database, peer.scope_id())?;
+                assert_eq!(peer.key_snapshot(ns, "one")?, peer_before);
+                assert_eq!(peer.search(ns, "foreign", 5).await?.len(), 1);
+                assert!(store.search(ns, "foreign", 5).await?.is_empty());
+                assert!(store.search(ns, "original", 5).await?.is_empty());
+                assert_eq!(store.search(ns, "neighbor", 5).await?.len(), 1);
+                assert_eq!(store.search(ns, "updated", 5).await?.is_empty(), delete);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rowid_duplicate_is_repaired_on_search_or_reopen_and_reused_slot_is_safe() -> Result<()>
+    {
+        for delete in [false, true] {
+            let database = integrity_database()?;
+            let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            let ns = &["notes"];
+            store.put(ns, "one", json!("original")).await?;
+            database.transaction_blocking(None, |tx| {
+                tx.execute(
+                    "INSERT INTO echo_agent_memory_kv_fts
+                    (rowid,scope_id,namespace,storage_key,value_content_id,content)
+                    SELECT 900000,scope_id,json_extract(key,'$[0]'),key,value_content_id,'phantom'
+                    FROM echo_agent_memory_kv WHERE scope_id=?1",
+                    [store.scope_id()],
+                )
+                .map_err(|e| memory_kv_sql_error("duplicate FTS entry", e))?;
+                Ok(())
+            })?;
+            if delete {
+                assert!(store.delete(ns, "one").await?);
+            } else {
+                assert_eq!(
+                    store
+                        .compare_and_put(ns, "one", Some(json!("original")), json!("updated"))
+                        .await?,
+                    StoreCompareAndPutOutcome::Applied
+                );
+            }
+            let before = store.key_snapshot(ns, "one")?;
+            if delete {
+                let _reopened = SqliteMemoryKv::new(database.clone(), store.scope_id())?;
+                check_cache(&database, store.scope_id())?;
+            }
+            assert!(store.search(ns, "phantom", 5).await?.is_empty());
+            check_cache(&database, store.scope_id())?;
+            assert_eq!(store.key_snapshot(ns, "one")?, before);
+            assert_eq!(store.search(ns, "updated", 5).await?.is_empty(), delete);
+        }
+
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        database.transaction_blocking(None, |tx| {
+            // 空主表的下一个 rowid 被损坏的派生行占用。
+            tx.execute(
+                "INSERT INTO echo_agent_memory_kv_fts
+                (rowid,scope_id,namespace,storage_key,value_content_id,content)
+                VALUES (1,'scope-a','[]','stale','missing','phantom')",
+                [],
+            )
+            .map_err(|e| memory_kv_sql_error("occupy next memory row id", e))?;
+            store.put_in_transaction(tx, &["notes"], "new", json!("replacement"))
+        })?;
+        check_cache(&database, store.scope_id())?;
+        assert_eq!(store.search(&["notes"], "replacement", 5).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rowid_rebuild_failure_rolls_back_cache_value_and_head() -> Result<()> {
+        let database = integrity_database()?;
+        let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+        let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+        let ns = &["notes"];
+        store.put(ns, "one", json!("original")).await?;
+        store.put(ns, "bad", json!("cargo one")).await?;
+        peer.put(ns, "one", json!("foreign")).await?;
+        let before = store.key_snapshot(ns, "one")?;
+        let authority = live_scope_authority_refs(&database)?;
+        damage_memory_payload(&database, store.scope_id(), ns, "bad")?;
+        database.transaction_blocking(None, |tx| {
+            let row_id = SqliteMemoryKv::current_row_id(
+                tx,
+                store.scope_id(),
+                &memory_kv_storage_key(ns, "one")?,
+            )?;
+            tx.execute(
+                "DELETE FROM echo_agent_memory_kv_fts WHERE rowid=?1",
+                [row_id],
+            )
+            .map_err(|e| memory_kv_sql_error("force repair before commit", e))?;
+            Ok(())
+        })?;
+        assert!(store.put(ns, "one", json!("changed")).await.is_err());
+        assert!(store.delete(ns, "one").await.is_err());
+        assert_eq!(store.key_snapshot(ns, "one")?, before);
+        assert_eq!(live_scope_authority_refs(&database)?, authority);
+        check_cache(&database, peer.scope_id())?;
+        database.read_blocking(None, |connection| {
+            let texts = connection
+                .query_row(
+                    "SELECT group_concat(content) FROM echo_agent_memory_kv_fts WHERE scope_id=?1",
+                    [store.scope_id()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|e| memory_kv_sql_error("check rolled-back FTS repair", e))?;
+            assert_eq!(texts, "cargo one");
+            Ok(())
+        })
+    }
+
+    // 用同一合法值批量填充两个作用域，避免把逐条建夹具的耗时算给被测写入。
+    fn seed_fts_cost_rows(tx: &Transaction<'_>, total: i64) -> Result<()> {
+        let entry = StoredMemoryEntry::new(json!("initial"), 1, 1);
+        let content_id = crate::sqlite::put_json(tx, crate::sqlite::CODEC_JSON, &entry)?;
+        let revision = crate::sqlite::encode_sequence(1);
+        for scope in ["scope-a", "scope-b"] {
+            tx.execute(
+                "WITH RECURSIVE seq(n) AS (
+                        VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1
+                     )
+                     INSERT INTO echo_agent_memory_kv_head(scope_id,key,semantic_revision,present)
+                     SELECT ?2,json_array(json_array('notes'),printf('k%05d',n)),?3,1 FROM seq",
+                params![total / 2, scope, revision.as_slice()],
+            )
+            .map_err(|e| memory_kv_sql_error("seed memory key heads", e))?;
+        }
+        tx.execute(
+            "INSERT INTO echo_agent_memory_kv(scope_id,key,revision,value_content_id,updated_at)
+                 SELECT scope_id,key,semantic_revision,?1,?2 FROM echo_agent_memory_kv_head
+                 ORDER BY scope_id,key",
+            params![content_id, memory_kv_timestamp()],
+        )
+        .map_err(|e| memory_kv_sql_error("seed memory cost rows", e))?;
+        let count = tx
+            .execute(
+                "INSERT INTO echo_agent_memory_kv_fts
+                    (rowid,scope_id,namespace,storage_key,value_content_id,content)
+                 SELECT rowid,scope_id,json_extract(key,'$[0]'),key,value_content_id,'initial'
+                 FROM echo_agent_memory_kv ORDER BY rowid",
+                [],
+            )
+            .map_err(|e| memory_kv_sql_error("seed memory cost index", e))?;
+        assert_eq!(i64::try_from(count).ok(), Some(total));
+        Ok(())
+    }
+
+    // progress_handler 需要独占可变连接。先在独立内存库完成同一套建库和填充，
+    // 再装探针并开始测量事务。应用连接的原 owner 和 deadline 回调保持不变。
+    fn fts_cost_connection(total: i64) -> Result<Connection> {
+        let mut connection = Connection::open_in_memory()
+            .map_err(|e| memory_kv_sql_error("open FTS cost database", e))?;
+        connection
+            .execute_batch("PRAGMA foreign_keys=ON")
+            .map_err(|e| memory_kv_sql_error("enable FTS fixture foreign keys", e))?;
+        crate::sqlite::ensure_core_schema(
+            &connection,
+            crate::sqlite::DatabaseKind::Workspace,
+            "memory-integrity-test",
+            Some("integrity-workspace"),
+        )?;
+        let tx = connection
+            .transaction()
+            .map_err(|e| memory_kv_sql_error("start FTS fixture transaction", e))?;
+        tx.execute_batch(MEMORY_KV_DDL)
+            .map_err(|e| memory_kv_sql_error("initialize FTS cost rows", e))?;
+        SqliteMemoryKv::ensure_search_cache_shape(&tx)?;
+        seed_fts_cost_rows(&tx, total)?;
+        tx.commit()
+            .map_err(|e| memory_kv_sql_error("commit FTS cost fixture", e))?;
+        Ok(connection)
+    }
+
+    fn assert_cost_snapshot(
+        tx: &Transaction<'_>,
+        scope: &str,
+        storage_key: &str,
+        expected: &SqliteMemoryKeySnapshot,
+    ) -> Result<()> {
+        let witness = SqliteMemoryKv::read_key_witness(tx, scope, storage_key)?;
+        let value =
+            SqliteMemoryKv::read_existing(tx, scope, storage_key)?.map(|(_, entry)| entry.value);
+        assert_eq!(witness, expected.witness);
+        assert_eq!(value, expected.value);
+        Ok(())
+    }
+
+    #[test]
+    fn rowid_hot_write_keeps_peer_scope_and_scales() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const LEGACY_DELETE: &str =
+            "DELETE FROM echo_agent_memory_kv_fts WHERE scope_id=?1 AND storage_key=?2";
+        let ns = &["notes"];
+        let mut baseline = None;
+        for total in [1_000_i64, 10_000, 50_000] {
+            let database = integrity_database()?;
+            let store = SqliteMemoryKv::new(database.clone(), "scope-a")?;
+            let peer = SqliteMemoryKv::new(database.clone(), "scope-b")?;
+            database.transaction_blocking(None, |tx| seed_fts_cost_rows(tx, total))?;
+
+            let mut connection = fts_cost_connection(total)?;
+            let steps = Arc::new(AtomicU64::new(0));
+            let counter = steps.clone();
+            connection
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }),
+                )
+                .map_err(|e| memory_kv_sql_error("install memory cost probe", e))?;
+            let measured = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| memory_kv_sql_error("start FTS measurement", e))?;
+
+            // 只统计闭包中执行的 SQL。两库的探针外校验、准备和提交不计入步数。
+            let measure = |operation: &dyn Fn() -> Result<()>| -> Result<u64> {
+                steps.store(0, Ordering::Relaxed);
+                operation()?;
+                let count = steps.load(Ordering::Relaxed);
+                assert!(
+                    count > 0,
+                    "SQLite progress probe did not observe any operations"
+                );
+                Ok(count)
+            };
+            let costs = database.transaction_blocking(None, |owner_tx| {
+                let tx = &measured;
+                let scope = store.scope_id();
+                let storage_key = memory_kv_storage_key(ns, "k00001")?;
+                let row_id = SqliteMemoryKv::current_row_id(tx, scope, &storage_key)?;
+                for (sql, args) in [
+                    (LEGACY_DELETE, params![scope, storage_key]),
+                    (DELETE_MEMORY_KV_FTS_ROW, params![row_id, scope, storage_key]),
+                ] {
+                    let detail: String = tx
+                        .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), args, |row| row.get(3))
+                        .map_err(|e| memory_kv_sql_error("explain cache removal", e))?;
+                    eprintln!("V13 rows={total} sql={sql} plan={detail}");
+                }
+
+                // 在同一夹具执行原删除并回滚，保留原始的健康索引。
+                tx.execute_batch("SAVEPOINT legacy_scan")
+                    .map_err(|e| memory_kv_sql_error("save FTS cost fixture", e))?;
+                let legacy = measure(&|| {
+                    let changed = tx.execute(LEGACY_DELETE, params![scope, storage_key])
+                        .map_err(|e| memory_kv_sql_error("legacy FTS scan", e))?;
+                    assert_eq!(changed, 1);
+                    Ok(())
+                })?;
+                tx.execute_batch("ROLLBACK TO legacy_scan; RELEASE legacy_scan")
+                    .map_err(|e| memory_kv_sql_error("restore FTS cost fixture", e))?;
+
+                let mut max_update = 0_u64;
+                let mut max_delete = 0_u64;
+                for index in [1, total / 4, total / 2] {
+                    let key = format!("k{index:05}");
+                    let peer_before = peer.key_snapshot_in_transaction(owner_tx, ns, &key)?;
+                    assert_eq!(peer_before.value, Some(json!("initial")));
+                    // 原 owner 上走公开入口。独立连接上计量相同的生产写入函数，
+                    // 逐步比较值、语义头及另一作用域，禁止借用外库事务调用公开入口。
+                    let encoded = memory_kv_storage_key(ns, &key)?;
+                    assert_cost_snapshot(tx, peer.scope_id(), &encoded, &peer_before)?;
+                    let update = measure(&|| {
+                        SqliteMemoryKv::require_head_table(tx)?;
+                        SqliteMemoryKv::put_value(tx, scope, ns, &encoded, json!("updated"))
+                    })?;
+                    store.put_in_transaction(owner_tx, ns, &key, json!("updated"))?;
+                    let updated = store.key_snapshot_in_transaction(owner_tx, ns, &key)?;
+                    assert_eq!(updated.value, Some(json!("updated")));
+                    assert_eq!(updated.witness.semantic_revision, 2);
+                    assert_cost_snapshot(tx, scope, &encoded, &updated)?;
+                    assert_cost_snapshot(tx, peer.scope_id(), &encoded, &peer_before)?;
+                    assert_eq!(peer.key_snapshot_in_transaction(owner_tx, ns, &key)?, peer_before);
+                    let delete = measure(&|| {
+                        SqliteMemoryKv::require_head_table(tx)?;
+                        assert!(SqliteMemoryKv::delete_row(tx, scope, &encoded)?);
+                        Ok(())
+                    })?;
+                    assert!(store.delete_in_transaction(owner_tx, ns, &key)?);
+                    let deleted = store.key_snapshot_in_transaction(owner_tx, ns, &key)?;
+                    assert_eq!(deleted.value, None);
+                    assert_eq!(deleted.witness.semantic_revision, 3);
+                    assert_cost_snapshot(tx, scope, &encoded, &deleted)?;
+                    assert_cost_snapshot(tx, peer.scope_id(), &encoded, &peer_before)?;
+                    assert_eq!(peer.key_snapshot_in_transaction(owner_tx, ns, &key)?, peer_before);
+                    eprintln!(
+                        "V13 rows={total} key={key} steps legacy={legacy} update={update} delete={delete}"
+                    );
+                    max_update = max_update.max(update);
+                    max_delete = max_delete.max(delete);
+                }
+                assert!(!store.delete_in_transaction(owner_tx, ns, "absent")?);
+                let miss = measure(&|| {
+                    SqliteMemoryKv::require_head_table(tx)?;
+                    let absent = memory_kv_storage_key(ns, "absent")?;
+                    assert!(!SqliteMemoryKv::delete_row(tx, scope, &absent)?);
+                    Ok(())
+                })?;
+                eprintln!("V13 rows={total} steps missing_delete={miss}");
+                Ok((legacy, max_update, max_delete, miss))
+            })?;
+            measured
+                .commit()
+                .map_err(|e| memory_kv_sql_error("commit FTS measurement", e))?;
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .map_err(|e| memory_kv_sql_error("remove memory cost probe", e))?;
+            for scope in [store.scope_id(), peer.scope_id()] {
+                let stale = SqliteMemoryKv::search_cache_out_of_sync(&connection, scope)
+                    .map_err(|e| memory_kv_sql_error("verify measured FTS cache", e))?;
+                assert!(!stale, "unexpected stale measured cache in {scope}");
+            }
+            check_cache(&database, store.scope_id())?;
+            check_cache(&database, peer.scope_id())?;
+            let (legacy, update, delete, miss) = costs;
+            let (old, put0, delete0, miss0) = *baseline.get_or_insert(costs);
+            if total > 1_000 {
+                // 总行数放大 10/50 倍。原扫描应明显增长，实际单行写允许
+                // B-tree 层数、缓存和 FTS 分段差异，不允许同阶增长。
+                assert!(legacy >= old.saturating_mul(if total == 10_000 { 5 } else { 25 }));
+                assert!(
+                    update <= put0.saturating_mul(3),
+                    "rows={total}, update={update}, base={put0}"
+                );
+                assert!(
+                    delete <= delete0.saturating_mul(3),
+                    "rows={total}, delete={delete}, base={delete0}"
+                );
+                assert!(
+                    miss <= miss0.saturating_mul(3),
+                    "rows={total}, missing={miss}, base={miss0}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

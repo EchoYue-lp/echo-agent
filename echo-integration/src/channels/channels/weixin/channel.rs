@@ -470,6 +470,37 @@ impl ChannelPlugin for WeixinChannel {
         )
     }
 
+    /// Recorded variant of [`Self::send`]: same capture/enqueue path, but the
+    /// original `WeixinSendOutcome` (including a real code or message id) is
+    /// mapped into the public receipt instead of being collapsed to `Result<()>`.
+    async fn send_recorded(&self, message: OutboundMessage) -> OutboundReceipt {
+        if message.text.is_empty() && message.attachments.is_empty() {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+        }
+        let Some(handle) = self.handle.as_ref() else {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::ChannelStopped);
+        };
+        let context = match handle.capture_context(&message.to).await {
+            Ok(context) => context,
+            Err(_) => {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+            }
+        };
+        match handle
+            .enqueue(
+                message,
+                context,
+                format!("eko-weixin-{}", uuid::Uuid::new_v4()),
+            )
+            .await
+        {
+            Ok(outcome) => outcome_receipt(outcome),
+            Err(_) => {
+                OutboundReceipt::not_sent(SendPhase::BeforeNetwork, SafeReason::BeforeNetworkDenied)
+            }
+        }
+    }
+
     fn transport_status(&self) -> Option<tokio::sync::watch::Receiver<ChannelTransportSnapshot>> {
         Some(self.transport.subscribe())
     }
@@ -590,6 +621,19 @@ fn validate_outbound(
         ));
     }
     Ok(())
+}
+
+fn outcome_receipt(outcome: WeixinSendOutcome) -> OutboundReceipt {
+    match outcome {
+        WeixinSendOutcome::NotSent { .. } => {
+            OutboundReceipt::not_sent(SendPhase::BeforeNetwork, SafeReason::BeforeNetworkDenied)
+        }
+        WeixinSendOutcome::Accepted { message_id, .. } => OutboundReceipt::accepted(message_id),
+        WeixinSendOutcome::Rejected { code } => OutboundReceipt::rejected(Some(code.to_string())),
+        WeixinSendOutcome::Unknown { .. } => {
+            OutboundReceipt::unconfirmed(SafeReason::MissingReceipt)
+        }
+    }
 }
 
 fn outcome_result(outcome: WeixinSendOutcome) -> Result<()> {

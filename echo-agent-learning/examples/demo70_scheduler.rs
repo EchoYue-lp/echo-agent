@@ -6,7 +6,8 @@
 //! Run: cargo run -p echo-agent-learning --example demo70_scheduler
 
 use echo_agent::scheduler::{
-    CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, OccurrenceFireFn, SchedulerRunner,
+    CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, OccurrenceFireFn, ScheduleInput,
+    SchedulerRunner,
 };
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -61,6 +62,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!("   '{}' → {:?}\n", bad.name, bad.next_run());
+
+    // ── 4b. Typed preview contract: cron / one-off / aligned interval ──
+    println!("🔎 Typed preview (same parser as CronTask::next_run_after):");
+    let now = chrono::Utc::now();
+    for (label, input) in [
+        ("cron", ScheduleInput::Cron("0 9 * * 1")),
+        ("once", ScheduleInput::At("2099-01-02T03:04:05")),
+        ("interval", ScheduleInput::EveryMinutes(30)),
+    ] {
+        match echo_agent::scheduler::preview(input, "UTC", now) {
+            Ok(preview) => println!(
+                "   {label}: {} -> {} [{}, {}]",
+                preview.cron_expr,
+                preview.next_utc,
+                preview.kind.as_str(),
+                preview.next_local
+            ),
+            Err(error) => println!("   {label}: rejected ({error})"),
+        }
+    }
+    println!();
+
+    // ── 4c. Row-level definition change (sqlite feature only) ─────────
+    #[cfg(feature = "sqlite")]
+    {
+        use echo_agent::scheduler::{DefinitionChange, HostChange, open_schedule_store};
+        use echo_agent::sqlite::{DatabaseKind, SqliteDatabase};
+        let database = SqliteDatabase::open_in_memory(
+            DatabaseKind::Workspace,
+            "demo70-row-level",
+            Some("workspace"),
+        )?;
+        let schedule_store = open_schedule_store(&database, "workspace")?;
+        let row_cancel = tokio_util::sync::CancellationToken::new();
+        let row_fire: OccurrenceFireFn =
+            Arc::new(|_invocation| Box::pin(async { Ok("row-level fire".to_string()) }));
+        let row_runner = SchedulerRunner::new_with_sqlite_definitions(
+            schedule_store,
+            row_cancel.clone(),
+            row_fire,
+            None,
+        )
+        .await?;
+        let mut row_task = CronTask::new("row-level", "0 9 * * *", "row prompt");
+        row_task.status = CronTaskStatus::Disabled;
+        let receipt = row_runner
+            .compare_and_apply(DefinitionChange::Create(row_task), row_cancel, {
+                |_transaction, _scope, before, proposed| {
+                    assert!(before.is_none() && proposed.is_some());
+                    Ok((HostChange::Unchanged, ()))
+                }
+            })
+            .await?;
+        println!(
+            "🧱 Row-level create: changed={}, revision={:?}\n",
+            receipt.changed,
+            receipt.current.as_ref().map(|task| task.control_revision)
+        );
+    }
 
     // ── 5. Create a SchedulerRunner with a simple fire function ───────
     let cancel = CancellationToken::new();

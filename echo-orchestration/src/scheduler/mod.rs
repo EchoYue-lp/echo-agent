@@ -36,12 +36,22 @@
 //! ```
 
 mod cron_task;
+#[cfg(feature = "sqlite")]
+mod definition_sqlite;
 mod runner;
 #[cfg(feature = "sqlite")]
 mod schedule_sqlite;
 mod schedule_store;
+mod timezone;
 
-pub use cron_task::{CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, SchedulerEditError};
+pub use cron_task::{
+    CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, LastRunUpdate, SchedulerEditError,
+};
+#[cfg(feature = "sqlite")]
+pub use definition_sqlite::{
+    DefinitionChange, DefinitionError, DefinitionReceipt, ExpectedDefinition, HOST_SNAPSHOT_FIELD,
+    HostChange, ScheduleAdmissionHost, SqliteDefinitionStore,
+};
 pub use runner::{
     FireFn, OccurrenceFireFn, SCHEDULER_HISTORY_DEFAULT_LIMIT, SCHEDULER_HISTORY_MAX_LIMIT,
     SchedulerCommitOutcome, SchedulerHandle, SchedulerHistoryCursor, SchedulerHistoryEvent,
@@ -59,4 +69,8 @@ pub use schedule_store::{
     ScheduleOccurrenceDraft, ScheduleOccurrenceRecord, ScheduleOccurrenceStatus,
     ScheduleSettlement, ScheduleStore, ScheduleStoreError, definition_generation,
     scheduled_occurrence_id,
+};
+pub use timezone::{
+    DEFAULT_TIMEZONE, PreviewError, ScheduleInput, ScheduleKind, SchedulePreview, TaskTimezone,
+    preview,
 };

@@ -7,6 +7,13 @@ use super::cron_task::{
     CronTask, CronTaskEdit, CronTaskStatus, CronTaskStore, LastRunUpdate, SchedulerEditError,
     SchedulerMutationOwner,
 };
+#[cfg(feature = "sqlite")]
+use super::definition_sqlite::{
+    DefinitionChange, DefinitionError, DefinitionReceipt, ExpectedDefinition, HostChange,
+    ScheduleAdmissionHost, SqliteDefinitionStore,
+};
+#[cfg(feature = "sqlite")]
+use super::schedule_sqlite::SqliteScheduleStore;
 use super::schedule_store::{
     ScheduleClaim, ScheduleConfig, ScheduleOccurrence, ScheduleOccurrenceDraft,
     ScheduleOccurrenceStatus, ScheduleSettlement, ScheduleStore, ScheduleStoreError,
@@ -163,6 +170,9 @@ pub enum SchedulerManualCause {
     NotFound,
     Disabled,
     Closed,
+    /// The caller's observed definition identity no longer matches the
+    /// current definition before manual admission.
+    DefinitionConflict,
     Authority(echo_core::error::ReactError),
     Callback(echo_core::error::ReactError),
     PhysicalSettlement(echo_core::error::ReactError),
@@ -215,6 +225,10 @@ impl SchedulerManualError {
             SchedulerManualCause::Closed => {
                 ledger_error("manual run", "scheduler is cancelled before admission")
             }
+            SchedulerManualCause::DefinitionConflict => ledger_error(
+                "manual run",
+                "cron task definition changed before manual admission",
+            ),
             SchedulerManualCause::Authority(error)
             | SchedulerManualCause::Callback(error)
             | SchedulerManualCause::PhysicalSettlement(error)
@@ -230,6 +244,9 @@ impl std::fmt::Display for SchedulerManualError {
             SchedulerManualCause::NotFound => f.write_str("cron task not found"),
             SchedulerManualCause::Disabled => f.write_str("cron task is disabled"),
             SchedulerManualCause::Closed => f.write_str("scheduler is cancelled before admission"),
+            SchedulerManualCause::DefinitionConflict => {
+                f.write_str("cron task definition changed before manual admission")
+            }
             SchedulerManualCause::Authority(error)
             | SchedulerManualCause::Callback(error)
             | SchedulerManualCause::PhysicalSettlement(error)
@@ -375,6 +392,12 @@ pub struct SchedulerInvocation {
     pub trigger: SchedulerTrigger,
     /// True when a prior callback owner disappeared after effect admission.
     pub recovered_after_owner_loss: bool,
+    /// Host-owned snapshot captured inside the occurrence admission transaction.
+    ///
+    /// `None` for legacy records and when no admission host was configured; the
+    /// framework never interprets this opaque value.
+    #[doc(hidden)]
+    pub host_snapshot: Option<serde_json::Value>,
 }
 
 impl SchedulerInvocation {
@@ -398,7 +421,17 @@ impl SchedulerInvocation {
             scheduled_at,
             trigger,
             recovered_after_owner_loss: false,
+            host_snapshot: None,
         }
+    }
+
+    /// Host-owned snapshot captured inside the occurrence admission transaction.
+    ///
+    /// Returns `None` for legacy records (field absent) and when the host chose
+    /// not to record a snapshot. An explicit "no destination" fact is encoded by
+    /// the host as a value (for example `{"kind":"none"}`), never as this `None`.
+    pub fn host_snapshot(&self) -> Option<&serde_json::Value> {
+        self.host_snapshot.as_ref()
     }
 }
 
@@ -412,6 +445,11 @@ struct OccurrencePayload {
     scheduled_at: DateTime<Utc>,
     trigger: SchedulerTrigger,
     control_revision: u64,
+    /// Host snapshot written by the admission host inside the admission
+    /// transaction. Absent (`None`, skipped) for legacy records and when no
+    /// host is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_snapshot: Option<serde_json::Value>,
 }
 
 impl From<OccurrencePayload> for SchedulerOccurrenceSnapshot {
@@ -596,6 +634,7 @@ impl OccurrenceAuthority {
                         scheduled_at: Utc::now(),
                         trigger: SchedulerTrigger::Manual,
                         control_revision: 0,
+                        host_snapshot: None,
                     },
                 ))),
                 ..SchedulerManualError::before(SchedulerManualCause::Internal(operation_error(
@@ -858,6 +897,7 @@ fn scheduled_payload(
         scheduled_at,
         trigger,
         control_revision: task.control_revision,
+        host_snapshot: None,
     }
 }
 
@@ -901,6 +941,11 @@ pub struct SchedulerRunner {
     last_tick_at: Arc<RwLock<DateTime<Utc>>>,
     control_lock: Arc<Mutex<()>>,
     cancel: CancellationToken,
+    /// Present only for a runner created by
+    /// [`SchedulerRunner::new_with_sqlite_definitions`]; enables the row-level
+    /// definition path (`compare_and_apply`, `run_once_if_current`).
+    #[cfg(feature = "sqlite")]
+    sqlite_definitions: Option<SqliteDefinitionStore>,
 }
 
 struct AdmittedOccurrence {
@@ -916,6 +961,8 @@ struct CallbackSettlementOwner {
     occurrence_authority: Arc<OccurrenceAuthority>,
     tasks: Arc<RwLock<Vec<CronTask>>>,
     control_lock: Arc<Mutex<()>>,
+    #[cfg(feature = "sqlite")]
+    sqlite_definitions: Option<SqliteDefinitionStore>,
 }
 
 impl CallbackSettlementOwner {
@@ -933,6 +980,7 @@ impl CallbackSettlementOwner {
             scheduled_at: payload.scheduled_at,
             trigger: payload.trigger,
             recovered_after_owner_loss,
+            host_snapshot: payload.host_snapshot.clone(),
         })
         .await;
         let (outcome, result_text, callback_error) = match callback_result {
@@ -960,13 +1008,34 @@ impl CallbackSettlementOwner {
             let tasks = Arc::clone(&self.tasks);
             let task = payload.task.clone();
             let result = result_text.clone();
+            #[cfg(feature = "sqlite")]
+            let sqlite_definitions = self.sqlite_definitions.clone();
             run_owned_mutation("last-run projection owner", async move {
                 let _control = control.lock().await;
                 let mut tasks = tasks.write().await;
-                let updated = match store
-                    .update_last_run_for_task(&task, &result, Some(&owner))
-                    .await
-                {
+                let projection = {
+                    #[cfg(feature = "sqlite")]
+                    let row_update = sqlite_definitions
+                        .as_ref()
+                        .map(|definitions| definitions.update_last_run(&task, &result));
+                    #[cfg(feature = "sqlite")]
+                    let projection = match row_update {
+                        Some(update) => update.map_err(|error| {
+                            echo_core::error::ReactError::Other(error.to_string())
+                        }),
+                        None => {
+                            store
+                                .update_last_run_for_task(&task, &result, Some(&owner))
+                                .await
+                        }
+                    };
+                    #[cfg(not(feature = "sqlite"))]
+                    let projection = store
+                        .update_last_run_for_task(&task, &result, Some(&owner))
+                        .await;
+                    projection
+                };
+                let updated = match projection {
                     Ok(LastRunUpdate::Applied(updated)) => *updated,
                     Ok(LastRunUpdate::Superseded) => return Ok(()),
                     Err(error) => {
@@ -1039,6 +1108,25 @@ impl CallbackSettlementOwner {
     }
 }
 
+#[cfg(feature = "sqlite")]
+fn sqlite_definition_mode_rejection() -> echo_core::error::ReactError {
+    echo_core::error::ReactError::Other(
+        "row-level sqlite definition mode requires SchedulerRunner::compare_and_apply".into(),
+    )
+}
+
+/// Caller-observed definition identity checked before a manual admission.
+///
+/// Only the sqlite definition mode constructs it; in other builds the type is
+/// still named by `admit_manual` but never instantiated.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedManualDefinition {
+    id: String,
+    generation: String,
+    control_revision: u64,
+}
+
 impl SchedulerRunner {
     /// Create a scheduler with the source-compatible task-only callback.
     ///
@@ -1098,6 +1186,8 @@ impl SchedulerRunner {
             last_tick_at: Arc::new(RwLock::new(Utc::now())),
             control_lock: Arc::new(Mutex::new(())),
             cancel,
+            #[cfg(feature = "sqlite")]
+            sqlite_definitions: None,
         };
         runner.recover_schedules_at_startup().await?;
         Ok(runner)
@@ -1113,6 +1203,125 @@ impl SchedulerRunner {
         let occurrence_fire_fn: OccurrenceFireFn =
             Arc::new(move |invocation| (fire_fn)(invocation.task));
         Self::new_with_schedule_store(store, cancel, occurrence_fire_fn, schedule_store).await
+    }
+
+    /// Create a scheduler whose definitions are authoritative schedule rows.
+    ///
+    /// Available only with the `sqlite` feature. Definition writes must go
+    /// through [`Self::compare_and_apply`]; the legacy `add_task`/`edit_task`/
+    /// `set_status`/`remove_task_exact` entry points reject in this mode. The
+    /// optional `host` is called inside occurrence admission transactions.
+    #[cfg(feature = "sqlite")]
+    pub async fn new_with_sqlite_definitions(
+        store: SqliteScheduleStore,
+        cancel: CancellationToken,
+        fire_fn: OccurrenceFireFn,
+        host: Option<Arc<dyn ScheduleAdmissionHost>>,
+    ) -> echo_core::error::Result<Self> {
+        let database = store.database().clone();
+        let scope_id = store.scope_id().to_string();
+        let definitions = SqliteDefinitionStore::open(&database, scope_id)?;
+        let mut cron_store = CronTaskStore::from_store(Arc::new(definitions.clone()));
+        // `with_path` shares mutation ownership/health by path. Every
+        // in-memory SQLite database reports the same ":memory:" path, so
+        // anchoring those would make unrelated in-memory runners look like
+        // handles of one authority. Only real file databases get the anchor;
+        // in-memory stores keep the per-backend health from `from_store`.
+        if database.path() != std::path::Path::new(":memory:") {
+            cron_store = cron_store.with_path(database.path().to_path_buf());
+        }
+        let store = store.with_authoritative_definitions();
+        let store = match host {
+            Some(host) => store.with_admission_host(host),
+            None => store,
+        };
+        let schedule_store: Arc<dyn ScheduleStore> = Arc::new(store);
+        let mut runner =
+            Self::new_with_schedule_store(cron_store, cancel, fire_fn, schedule_store).await?;
+        runner.sqlite_definitions = Some(definitions);
+        Ok(runner)
+    }
+
+    /// Apply one versioned definition change in a single SQLite transaction.
+    ///
+    /// The optional `apply` callback runs inside that transaction and may
+    /// change host-owned rows in the same database. Its `before`/`proposed`
+    /// arguments are `None` for create (`before`) and retire (`proposed`).
+    /// Returning `Err` rolls back the definition row, content and host writes.
+    /// The runner cache is updated only after a confirmed commit, and an
+    /// unobserved commit outcome poisons the authority until `reload()`.
+    ///
+    /// Returns [`DefinitionError::Unsupported`] for a runner created with an
+    /// old constructor (no authoritative row-level definition mode).
+    #[cfg(feature = "sqlite")]
+    pub async fn compare_and_apply<T, H>(
+        &self,
+        change: DefinitionChange,
+        cancel: CancellationToken,
+        apply: H,
+    ) -> Result<DefinitionReceipt<T>, DefinitionError>
+    where
+        T: Send + 'static,
+        H: FnOnce(
+                &echo_state::sqlite::rusqlite::Transaction<'_>,
+                &str,
+                Option<&CronTask>,
+                Option<&CronTask>,
+            ) -> Result<(HostChange, T), DefinitionError>
+            + Send
+            + 'static,
+    {
+        let definitions = self
+            .sqlite_definitions
+            .as_ref()
+            .ok_or(DefinitionError::Unsupported)?;
+        if cancel.is_cancelled() {
+            return Err(DefinitionError::Closed);
+        }
+        let _control = self.control_lock.lock().await;
+        if cancel.is_cancelled() {
+            return Err(DefinitionError::Closed);
+        }
+        let receipt = match definitions.compare_and_apply(change, &cancel, apply) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                if matches!(error, DefinitionError::CommitOutcomeUnknown(_)) {
+                    // The write may have committed; block ticks/manual admission
+                    // and discard the stale cache until `reload()` re-reads.
+                    let _ = self.store.poison_authority(format!(
+                        "sqlite definition change outcome unknown: {error}"
+                    ));
+                    self.tasks.write().await.clear();
+                    self.last_fired.write().await.clear();
+                }
+                return Err(error);
+            }
+        };
+        if receipt.changed {
+            {
+                let mut tasks = self.tasks.write().await;
+                match receipt.current.as_ref() {
+                    Some(current) => {
+                        if let Some(cached) = tasks.iter_mut().find(|task| task.id == current.id) {
+                            *cached = current.clone();
+                        } else {
+                            tasks.push(current.clone());
+                        }
+                    }
+                    None => {
+                        if let Some(previous) = receipt.previous.as_ref() {
+                            tasks.retain(|task| task.id != previous.id);
+                        }
+                    }
+                }
+            }
+            if receipt.current.is_none()
+                && let Some(previous) = receipt.previous.as_ref()
+            {
+                self.last_fired.write().await.remove(&previous.id);
+            }
+        }
+        Ok(receipt)
     }
 
     /// Occurrence business store this runner was created with.
@@ -1172,6 +1381,8 @@ impl SchedulerRunner {
             occurrence_authority: self.occurrence_authority.clone(),
             tasks: self.tasks.clone(),
             control_lock: self.control_lock.clone(),
+            #[cfg(feature = "sqlite")]
+            sqlite_definitions: self.sqlite_definitions.clone(),
         };
         self.occurrence_authority
             .begin_effect(&claim)
@@ -1353,6 +1564,7 @@ impl SchedulerRunner {
             scheduled_at: occurrence.scheduled_at,
             trigger: SchedulerTrigger::Scheduled,
             control_revision: occurrence.task.control_revision,
+            host_snapshot: None,
         };
         {
             let _delivery = self.occurrence_authority.delivery_lock.lock().await;
@@ -1645,6 +1857,12 @@ impl SchedulerRunner {
         expected: CronTask,
         edit: CronTaskEdit,
     ) -> Result<CronTask, SchedulerEditError> {
+        #[cfg(feature = "sqlite")]
+        if self.sqlite_definitions.is_some() {
+            return Err(SchedulerEditError::NotCommitted(
+                sqlite_definition_mode_rejection(),
+            ));
+        }
         tokio::runtime::Handle::try_current().map_err(|error| {
             SchedulerEditError::AuthorityUnavailable(ledger_error("edit runtime", error))
         })?;
@@ -1689,6 +1907,10 @@ impl SchedulerRunner {
 
     /// Add a new cron task and persist it.
     pub async fn add_task(&self, task: CronTask) -> echo_core::error::Result<()> {
+        #[cfg(feature = "sqlite")]
+        if self.sqlite_definitions.is_some() {
+            return Err(sqlite_definition_mode_rejection());
+        }
         let store = self.store.clone();
         let owner = self.mutation_owner.clone();
         let control = Arc::clone(&self.control_lock);
@@ -1719,6 +1941,10 @@ impl SchedulerRunner {
 
     /// Remove exactly one cron task by its complete ID.
     pub async fn remove_task_exact(&self, id: &str) -> echo_core::error::Result<bool> {
+        #[cfg(feature = "sqlite")]
+        if self.sqlite_definitions.is_some() {
+            return Err(sqlite_definition_mode_rejection());
+        }
         let id = id.to_string();
         let store = self.store.clone();
         let owner = self.mutation_owner.clone();
@@ -1756,6 +1982,10 @@ impl SchedulerRunner {
         id: &str,
         status: CronTaskStatus,
     ) -> echo_core::error::Result<bool> {
+        #[cfg(feature = "sqlite")]
+        if self.sqlite_definitions.is_some() {
+            return Err(sqlite_definition_mode_rejection());
+        }
         let id = id.to_string();
         let store = self.store.clone();
         let owner = self.mutation_owner.clone();
@@ -1804,12 +2034,45 @@ impl SchedulerRunner {
         &self,
         id: &str,
     ) -> Result<SchedulerManualReceipt, SchedulerManualError> {
+        self.run_once_inner(id, None).await
+    }
+
+    /// Manually trigger one task only if its current definition still matches
+    /// the caller's observed identity (`id`, generation, control revision).
+    ///
+    /// The identity is checked inside the same `control_lock` that serializes
+    /// definition changes and manual admission, before any occurrence is
+    /// persisted. A mismatch returns the typed `DefinitionConflict` cause with
+    /// zero side effects; everything after admission matches
+    /// [`Self::run_once_with_receipt`].
+    #[cfg(feature = "sqlite")]
+    pub async fn run_once_if_current(
+        &self,
+        expected: ExpectedDefinition,
+    ) -> Result<SchedulerManualReceipt, SchedulerManualError> {
+        let id = expected.id.clone();
+        let expected = ExpectedManualDefinition {
+            id: expected.id,
+            generation: expected.generation,
+            control_revision: expected.control_revision,
+        };
+        self.run_once_inner(&id, Some(expected)).await
+    }
+
+    async fn run_once_inner(
+        &self,
+        id: &str,
+        expected: Option<ExpectedManualDefinition>,
+    ) -> Result<SchedulerManualReceipt, SchedulerManualError> {
         let requested_at = Utc::now();
         loop {
             if self.cancel.is_cancelled() {
                 return Err(SchedulerManualError::before(SchedulerManualCause::Closed));
             }
-            if let Some((occurrence_id, admitted)) = self.admit_manual(id, requested_at).await? {
+            if let Some((occurrence_id, admitted)) = self
+                .admit_manual(id, requested_at, expected.as_ref())
+                .await?
+            {
                 let claim = admitted.claim.clone();
                 return self
                     .drain_pending_with_admitted(Some(&occurrence_id), Some(admitted))
@@ -1841,6 +2104,7 @@ impl SchedulerRunner {
         &self,
         id: &str,
         requested_at: DateTime<Utc>,
+        expected: Option<&ExpectedManualDefinition>,
     ) -> Result<Option<(String, AdmittedOccurrence)>, SchedulerManualError> {
         self.store.check_authority().map_err(|error| {
             SchedulerManualError::before(SchedulerManualCause::Authority(error))
@@ -1859,6 +2123,15 @@ impl SchedulerRunner {
         if task.status != CronTaskStatus::Enabled {
             return Err(SchedulerManualError::before(SchedulerManualCause::Disabled));
         }
+        if let Some(expected) = expected
+            && (expected.id != task.id
+                || expected.generation != definition_generation(&task)
+                || expected.control_revision != task.control_revision)
+        {
+            return Err(SchedulerManualError::before(
+                SchedulerManualCause::DefinitionConflict,
+            ));
+        }
         if self.cancel.is_cancelled() {
             return Err(SchedulerManualError::before(SchedulerManualCause::Closed));
         }
@@ -1876,6 +2149,7 @@ impl SchedulerRunner {
             task,
             scheduled_at: requested_at,
             trigger: SchedulerTrigger::Manual,
+            host_snapshot: None,
         };
         let occurrence_id = self
             .occurrence_authority
@@ -2767,6 +3041,7 @@ mod tests {
                 scheduled_at: claim.payload.scheduled_at,
                 trigger: claim.payload.trigger,
                 recovered_after_owner_loss: false,
+                host_snapshot: claim.payload.host_snapshot.clone(),
             });
             assert_eq!(callback.await?, "effect completed");
             // The physical effect completed but the process died before
@@ -4506,6 +4781,212 @@ mod management_receipt_tests {
         assert!(matches!(
             runner.read_occurrence_history(Some(bad), None),
             Err(SchedulerHistoryReadError::InvalidCursor)
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod sqlite_definition_mode_tests {
+    use super::*;
+    use crate::scheduler::open_schedule_store;
+    use echo_state::sqlite::{DatabaseKind, SqliteDatabase};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn database() -> Result<SqliteDatabase, Box<dyn std::error::Error>> {
+        Ok(SqliteDatabase::open_in_memory(
+            DatabaseKind::Workspace,
+            "runner-definition-mode-test",
+            Some("workspace"),
+        )?)
+    }
+
+    fn task(id: &str) -> CronTask {
+        let mut task = CronTask::new("daily report", "0 9 * * *", "run the report");
+        task.id = id.to_string();
+        task.status = CronTaskStatus::Disabled;
+        task
+    }
+
+    fn edit(prompt: &str) -> CronTaskEdit {
+        CronTaskEdit {
+            name: "daily report".into(),
+            cron_expr: "0 9 * * *".into(),
+            prompt: prompt.into(),
+            timezone: None,
+            metadata: None,
+        }
+    }
+
+    fn fire_fn() -> OccurrenceFireFn {
+        Arc::new(|_invocation| Box::pin(async { Ok("ok".to_string()) }))
+    }
+
+    #[tokio::test]
+    async fn sqlite_definition_mode_applies_updates_cache_and_rejects_legacy_writes() -> TestResult
+    {
+        let database = database()?;
+        let store = open_schedule_store(&database, "workspace")?;
+        let runner = SchedulerRunner::new_with_sqlite_definitions(
+            store,
+            CancellationToken::new(),
+            fire_fn(),
+            None,
+        )
+        .await?;
+        let cancel = CancellationToken::new();
+        let created = runner
+            .compare_and_apply(DefinitionChange::Create(task("task-a")), cancel.clone(), {
+                |_transaction, _scope, before, proposed| {
+                    assert!(before.is_none());
+                    assert_eq!(proposed.map(|task| task.id.as_str()), Some("task-a"));
+                    Ok((HostChange::Unchanged, ()))
+                }
+            })
+            .await?
+            .current
+            .ok_or_else(|| std::io::Error::other("create returned no current task"))?;
+        assert_eq!(runner.list_tasks().await.len(), 1);
+        assert_eq!(
+            runner.list_tasks().await[0].definition_id,
+            created.definition_id
+        );
+
+        let edited = runner
+            .compare_and_apply(
+                DefinitionChange::Update {
+                    expected: ExpectedDefinition::from_task(&created),
+                    edit: Some(edit("edited prompt")),
+                    status: Some(CronTaskStatus::Enabled),
+                },
+                cancel.clone(),
+                |_transaction, _scope, before, proposed| {
+                    assert_eq!(
+                        before.map(|task| task.prompt.as_str()),
+                        Some("run the report")
+                    );
+                    assert_eq!(
+                        proposed.map(|task| task.prompt.as_str()),
+                        Some("edited prompt")
+                    );
+                    Ok((HostChange::Unchanged, ()))
+                },
+            )
+            .await?
+            .current
+            .ok_or_else(|| std::io::Error::other("update returned no current task"))?;
+        assert_eq!(edited.control_revision, 1);
+        let cached = runner.list_tasks().await;
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].prompt, "edited prompt");
+        assert_eq!(cached[0].status, CronTaskStatus::Enabled);
+
+        // The legacy aggregate write entry points reject in this mode so no
+        // caller can bypass the versioned transaction.
+        assert!(runner.add_task(task("task-b")).await.is_err());
+        assert!(
+            runner
+                .set_status("task-a", CronTaskStatus::Disabled)
+                .await
+                .is_err()
+        );
+        assert!(
+            runner
+                .edit_task(edited.clone(), edit("bypass"))
+                .await
+                .is_err()
+        );
+        assert!(runner.remove_task_exact("task-a").await.is_err());
+        assert_eq!(runner.list_tasks().await[0].prompt, "edited prompt");
+
+        let retired = runner
+            .compare_and_apply(
+                DefinitionChange::Retire(ExpectedDefinition::from_task(&edited)),
+                cancel,
+                |_transaction, _scope, before, proposed| {
+                    assert!(before.is_some());
+                    assert!(proposed.is_none());
+                    Ok((HostChange::Unchanged, ()))
+                },
+            )
+            .await?;
+        assert!(retired.current.is_none());
+        assert!(runner.list_tasks().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_once_if_current_rejects_stale_definition_and_host_snapshot_reaches_callback()
+    -> TestResult {
+        struct Host;
+        impl ScheduleAdmissionHost for Host {
+            fn snapshot(
+                &self,
+                _transaction: &echo_state::sqlite::rusqlite::Transaction<'_>,
+                _scope: &str,
+                draft: &ScheduleOccurrenceDraft,
+            ) -> Result<Option<serde_json::Value>, DefinitionError> {
+                Ok(Some(serde_json::json!({
+                    "binding_revision": 8,
+                    "task": draft.schedule_id,
+                })))
+            }
+        }
+
+        let database = database()?;
+        let store = open_schedule_store(&database, "workspace")?;
+        let seen: Arc<StdMutex<Option<serde_json::Value>>> = Arc::new(StdMutex::new(None));
+        let seen_for_fire = Arc::clone(&seen);
+        let fire: OccurrenceFireFn = Arc::new(move |invocation| {
+            let snapshot = invocation.host_snapshot().cloned();
+            let seen = Arc::clone(&seen_for_fire);
+            Box::pin(async move {
+                if let Ok(mut guard) = seen.lock() {
+                    *guard = snapshot;
+                }
+                Ok("done".to_string())
+            })
+        });
+        let runner = SchedulerRunner::new_with_sqlite_definitions(
+            store,
+            CancellationToken::new(),
+            fire,
+            Some(Arc::new(Host)),
+        )
+        .await?;
+        let cancel = CancellationToken::new();
+        let mut enabled = task("task-a");
+        enabled.status = CronTaskStatus::Enabled;
+        let created = runner
+            .compare_and_apply(
+                DefinitionChange::Create(enabled),
+                cancel,
+                |_tx, _scope, _, _| Ok((HostChange::Unchanged, ())),
+            )
+            .await?
+            .current
+            .ok_or_else(|| std::io::Error::other("create returned no current task"))?;
+
+        let receipt = runner
+            .run_once_if_current(ExpectedDefinition::from_task(&created))
+            .await?;
+        assert_eq!(receipt.result, "done");
+        assert_eq!(
+            seen.lock().ok().and_then(|guard| guard.clone()),
+            Some(serde_json::json!({"binding_revision": 8, "task": "task-a"}))
+        );
+
+        let mut stale = ExpectedDefinition::from_task(&created);
+        stale.control_revision = created.control_revision + 1;
+        let error = runner
+            .run_once_if_current(stale)
+            .await
+            .err()
+            .ok_or_else(|| std::io::Error::other("stale definition was accepted"))?;
+        assert!(matches!(
+            error.cause.as_ref(),
+            SchedulerManualCause::DefinitionConflict
         ));
         Ok(())
     }

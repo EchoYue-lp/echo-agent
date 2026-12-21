@@ -844,10 +844,76 @@ impl SkillMutationAuthority {
         self.apply_locked(request, approval)
     }
 
+    /// 在原 Skill 串行边界内，于 SQLite prepare 事务核对宿主受审来源。
+    /// 核对失败回滚整个准备事务，未建立可恢复的写入意图。
+    #[cfg(any(test, feature = "sqlite"))]
+    pub async fn apply_with_sqlite_prepare_check<F>(
+        &self,
+        request: SkillMutationRequest,
+        approval: SkillApprovalArtifact,
+        owner: &super::sqlite_audit::SqliteMutationOperations,
+        check: F,
+    ) -> Result<SkillMutationOutcome>
+    where
+        F: Fn(&echo_state::sqlite::rusqlite::Transaction<'_>) -> Result<()>,
+    {
+        let _serial = self.store.serial.lock().await;
+        if self.store.operations()?.durable_destination_identity()
+            != owner.durable_destination_identity()
+        {
+            return Ok(SkillMutationOutcome::Conflict {
+                reason: "review prepare owner differs from the Skill authority".into(),
+            });
+        }
+        let rejected = std::cell::RefCell::new(None);
+        let prepare = |batch: &SkillOperationBatch| {
+            let payload = serde_json::to_value(SkillOperationPayload {
+                authority_id: self.audit_authority_id.clone(),
+                batch: batch.clone(),
+            })?;
+            let digest = mutation_payload_digest(&payload)?;
+            owner.database().transaction_blocking(None, |transaction| {
+                if let Err(error) = check(transaction) {
+                    *rejected.borrow_mut() = Some(error.to_string());
+                    return Err(error);
+                }
+                if !owner.prepare_in_transaction(
+                    transaction,
+                    &batch.id,
+                    SKILL_OPERATION_KIND,
+                    &batch.request.entity_key,
+                    digest,
+                    &payload,
+                )? {
+                    return Err(ReactError::Other(
+                        "duplicate reviewed Skill operation".into(),
+                    ));
+                }
+                Ok(())
+            })
+        };
+        let result = self.apply_locked_with_prepare(request, approval, Some(&prepare));
+        if result.is_err()
+            && let Some(reason) = rejected.into_inner()
+        {
+            return Ok(SkillMutationOutcome::Conflict { reason });
+        }
+        result
+    }
+
     fn apply_locked(
         &self,
         request: SkillMutationRequest,
         approval: SkillApprovalArtifact,
+    ) -> Result<SkillMutationOutcome> {
+        self.apply_locked_with_prepare(request, approval, None)
+    }
+
+    fn apply_locked_with_prepare(
+        &self,
+        request: SkillMutationRequest,
+        approval: SkillApprovalArtifact,
+        prepare: Option<&dyn Fn(&SkillOperationBatch) -> Result<()>>,
     ) -> Result<SkillMutationOutcome> {
         self.reconcile_locked()?;
         let history = self.store.history(&self.audit_authority_id)?;
@@ -889,7 +955,11 @@ impl SkillMutationAuthority {
             audits,
             rollback_of,
         };
-        self.store.prepare(&self.audit_authority_id, &batch)?;
+        if let Some(prepare) = prepare {
+            prepare(&batch)?;
+        } else {
+            self.store.prepare(&self.audit_authority_id, &batch)?;
+        }
         #[cfg(test)]
         self.fail_if(SkillMutationFailPoint::Prepared)?;
         self.apply_batch(&batch)?;
@@ -3127,6 +3197,49 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn reviewed_sqlite_prepare_failure_keeps_history_and_files_unchanged() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("skills/reviewed/SKILL.md");
+        let curator = Curator::new(CuratorConfig::default(), root.path().join("curator.json"));
+        let (authority, _, operations) = open_authority(curator.clone(), root.path())?;
+        let before = curator.load_state()?;
+        let mut after = before.clone();
+        after.skills.insert(
+            "reviewed".into(),
+            skill_meta("reviewed", &path, SkillLifecycle::Draft),
+        );
+        let request = SkillMutationRequest {
+            request_id: "reviewed-prepare-check".into(),
+            entity_key: "reviewed".into(),
+            kind: SkillMutationKind::Draft,
+            reason: "reviewed draft".into(),
+            files: vec![SkillFileMutation::new(
+                &path,
+                None,
+                Some(b"---\nname: reviewed\n---\nbody\n".to_vec()),
+            )?],
+            curator_before: before.clone(),
+            curator_after: after,
+            rollback_of: None,
+        };
+        let preview = authority.preview(&request)?;
+        let result = authority
+            .apply_with_sqlite_prepare_check(
+                request,
+                approval(&preview, "reviewed-check"),
+                &operations,
+                |_| Err(ReactError::Other("reviewed source changed".into())),
+            )
+            .await?;
+        assert!(
+            matches!(result, SkillMutationOutcome::Conflict { reason } if reason.contains("reviewed source changed"))
+        );
+        assert!(!path.exists());
+        assert_eq!(curator.load_state()?, before);
+        assert!(operations.history(SKILL_OPERATION_KIND)?.is_empty());
         Ok(())
     }
 }

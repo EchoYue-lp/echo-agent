@@ -548,3 +548,62 @@ QR 状态请求到达原 35 秒请求 deadline 时，`WeixinApi` 保留既有 `R
 宿主自行决定扫码观察重试；框架不增加认证状态机或自动刷新凭据。EKO 复用原 AuthOwner，以同一二维码继续串行观察，保留原绝对过期时间、取消与配置/账号代次检查，不重放已提交的数字码。参考 ZCode 的“超时继续等待”机制，但当前 QR POST、完整账号身份、数码状态和 `-14` 合同保留，不退回其较早的 GET 路线。
 
 显式 `channel-test-support` 的 `WeixinApi::for_local_auth_fixture` 复用现有回环客户端，拒绝非回环地址，只在夹具中将 QR 状态请求 deadline 缩短到 50 毫秒。生产构造仍仅允许 HTTPS，35 秒 deadline 不变。响应头前和响应体中的真实超时回归均已通过，并验证错误不包含请求地址或二维码参数；这是本机回环证据，真实微信扫码和 GUI 验收仍需单独进行。
+
+## 可确认发送回执（`OutboundReceipt`）
+
+`ChannelPlugin::send` 与 `ChannelHandle::send` 继续以 `Result<()>` 工作；需要知道
+“到哪一步、平台是否明确拒绝、有没有平台码/消息 ID”的调用方使用新增的
+`ChannelPlugin::send_recorded` 与 `ChannelHandle::send_observed`。
+
+```rust
+pub struct OutboundReceipt {
+    pub phase: SendPhase,                    // Local|Queued|BeforeNetwork|Submitted|Response|Unconfirmed
+    pub outcome: OutboundSendOutcome,        // 沿用唯一四态 NotSent|Accepted|Rejected|Unknown
+    pub platform_code: Option<String>,       // 原回执确实提供时才填
+    pub platform_message_id: Option<String>, // 原回执确实提供时才填
+    pub reason: Option<SafeReason>,          // 稳定、非敏感的原因分类
+}
+
+pub trait ChannelPlugin {
+    // …原有方法不变…
+    async fn send_recorded(&self, msg: OutboundMessage) -> OutboundReceipt {
+        OutboundReceipt::unsupported()       // Local + NotSent + Unsupported，零发送
+    }
+}
+
+impl ChannelHandle {
+    pub fn send_observed(
+        &self,
+        expected_mutation_epoch: u64,
+        message: OutboundMessage,
+    ) -> BoxFuture<'static, OutboundReceipt>;
+}
+```
+
+- `send_recorded` 是**可选增量**：默认实现不上送任何内容，也**不回退**调用旧 `send`。
+  实现它的适配器必须让 `Accepted` 只来自原平台接受路径、`Rejected` 只来自平台明确
+  拒绝并保留真实 `platform_code`，其余状态为 `Unknown`/`Unconfirmed`；不得编造
+  平台码或消息 ID（钉钉的 `processQueryKey`、企微的 `req_id` 都不是消息 ID）。
+- `send_observed` 的 `expected_mutation_epoch` 取自 `management_snapshot()`。执行时
+  再次核对 epoch、`channel_id`、当前 handler generation 与 ready；任一不符返回
+  `Local`/`NotSent`（不调用插件）。发送期间在原 generation 上记一个活动调用，
+  `stop` / `stop_all_owned` / `replace_stopped_plugin` 会等这次真实发送结束。旧的
+  `ChannelHandle::send` 行为不变。
+- `DingTalkConfig::notify_text_observed(peer, group, text, observer)` 与
+  `notify_text` 使用同一令牌与 POST，返回 `OutboundReceipt`；旧 `notify_text` 仍返回
+  `NotificationReceipt` 三态并保留原有 `Err` 语义。`observer` 可选，收到
+  `started`/`before_network`/`finished` 原回调。
+- 内置映射（只用现有证据）：微信由 `WeixinSendOutcome` 映射（`Rejected.code` →
+  `platform_code`，`Accepted.message_id` → `platform_message_id`）；企微由
+  `SendResult` 映射（`Rejected(code)` → `platform_code`）；飞书主动卡片在 `code == 0`
+  时返回 `Accepted`，透传非空 `data.message_id`，明确非零时记录拒绝码，缺少业务码保持未知。QQ 仅检查 HTTP 成功、没有业务 ACK，
+  因此把队列 `Accepted` 保守降为 `Unknown`/`Unconfirmed`；钉钉会话 webhook 回复
+  （`DingTalkChannel`）保持默认 Unsupported，主动通知走 `notify_text_observed`。
+- 旧 `OutboundSendOutcome`、`OutboundSendObserver`（`started`/`before_network`/
+  `finished`）、`ChannelPlugin::send`、`ChannelHandle::send` 与五渠道专用结果枚举全部
+  保留；`send_recorded` 路径仍尊重 `OutboundMessage::send_observer`。旧接口与旧
+  适配器无需改动即可编译。
+
+设计与语义边界见 [ADR 0124](../adr/0124-notification-outcomes.md)；独立消费者断言在
+`echo-agent/tests/channel_receipt_contract.rs` 与 `echo-integration` 的
+`channels::manager::send_observed_tests`、`dingtalk::notification::observed_tests`。

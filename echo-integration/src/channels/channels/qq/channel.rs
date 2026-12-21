@@ -392,6 +392,31 @@ impl ChannelPlugin for QqChannel {
         super::super::deliver_admitted(send_tx, msg, permit).await
     }
 
+    /// Recorded variant of [`Self::send`]: same queue admission. The legacy QQ
+    /// sender currently treats any HTTP success as `Ok`, without reading a
+    /// business ACK; that is not sufficient evidence for `Accepted`, so an
+    /// `Accepted` queue outcome is conservatively reported as `Unknown`.
+    async fn send_recorded(&self, msg: OutboundMessage) -> OutboundReceipt {
+        let permit = match msg.begin_delivery() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::InvalidMessage);
+            }
+        };
+        let Some(send_tx) = self.send_tx.as_ref() else {
+            return OutboundReceipt::not_sent(SendPhase::Local, SafeReason::ChannelStopped);
+        };
+        let mut receipt = super::super::deliver_admitted_receipt(send_tx, msg, permit).await;
+        if receipt.outcome == OutboundSendOutcome::Accepted {
+            receipt.outcome = OutboundSendOutcome::Unknown;
+            receipt.phase = SendPhase::Unconfirmed;
+            receipt.platform_code = None;
+            receipt.platform_message_id = None;
+            receipt.reason = Some(SafeReason::MissingReceipt);
+        }
+        receipt
+    }
+
     fn transport_status(&self) -> Option<tokio::sync::watch::Receiver<ChannelTransportSnapshot>> {
         Some(self.transport.subscribe())
     }
