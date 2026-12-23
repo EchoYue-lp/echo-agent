@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, LazyLock, Mutex, TryLockError, Weak,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -88,6 +88,7 @@ struct DatabaseInner {
     file_guard: Option<ExistingRegularFileGuard>,
     connection: Mutex<Connection>,
     connection_identity: AtomicUsize,
+    committed_row_transactions: AtomicU64,
     // Fields drop in declaration order: close SQLite before releasing its lease.
     _lifetime_lease: Option<SharedFileLease>,
 }
@@ -629,6 +630,7 @@ impl SqliteDatabase {
                 file_guard,
                 connection: Mutex::new(connection),
                 connection_identity: AtomicUsize::new(0),
+                committed_row_transactions: AtomicU64::new(0),
                 _lifetime_lease: lifetime_lease.take(),
             }),
             resources: Vec::new(),
@@ -650,6 +652,14 @@ impl SqliteDatabase {
 
     pub(super) fn schema(&self) -> OwnerSchema {
         self.inner.schema
+    }
+
+    /// 当前物理 owner 创建后，经过本库事务入口且实际更改行的成功提交数。
+    /// 同一连接的克隆共享计数。用于观测，不是可恢复的业务序号或跨进程计数。
+    pub fn committed_row_transactions(&self) -> u64 {
+        self.inner
+            .committed_row_transactions
+            .load(Ordering::Relaxed)
     }
 
     /// Test whether this owner was opened with the given application schema.
@@ -899,6 +909,7 @@ impl DatabaseInner {
     ) -> Result<T> {
         let mut guard = self.lock(context)?;
         let deadline = apply_call_deadline(&mut guard, context)?;
+        let before = guard.total_changes();
         let transaction = match guard.transaction_with_behavior(TransactionBehavior::Immediate) {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -931,6 +942,10 @@ impl DatabaseInner {
         transaction
             .commit()
             .map_err(|e| memory_io_error("failed to commit SQLite transaction", e))?;
+        if guard.total_changes() != before {
+            self.committed_row_transactions
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(result)
     }
 }

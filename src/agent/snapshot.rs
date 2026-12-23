@@ -4012,13 +4012,15 @@ impl AgentRunSnapshot {
                         })
                     }
                     Err(error) => {
-                        let may_have_side_effects = self
-                            .tools
-                            .tool_manager
-                            .get_tool(tool_name)
-                            .is_none_or(|tool| {
-                                tool.risk_level() != crate::tools::ToolRiskLevel::ReadOnly
-                            });
+                        // 权限与参数阶段拒绝发生在实际工具启动之前，不能声称外部效果未知。
+                        let may_have_side_effects = ctx.execution_started
+                            && self
+                                .tools
+                                .tool_manager
+                                .get_tool(tool_name)
+                                .is_none_or(|tool| {
+                                    tool.risk_level() != crate::tools::ToolRiskLevel::ReadOnly
+                                });
                         let failure = ToolFailure::from_error(&error, may_have_side_effects);
                         let error_message = error.to_string();
                         let result = if !ctx.callback_started

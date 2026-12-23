@@ -42,6 +42,61 @@ pub trait NativeExecutionResourceAdmission: Send + Sync {
     ) -> BoxFuture<'a, std::result::Result<InvocationResourceGuard, NativeExecutionAdmissionError>>;
 }
 
+/// 一个进程或宿主共享的物理配额。宿主只决定容量及哪些入口共享该配额。
+/// 获取成功后，许可随原 guard 的最后一个持有者释放。
+#[derive(Clone, Debug)]
+pub struct ResourceAdmission {
+    capacity: Arc<tokio::sync::Semaphore>,
+}
+
+impl ResourceAdmission {
+    pub fn from_semaphore(capacity: Arc<tokio::sync::Semaphore>) -> Self {
+        Self { capacity }
+    }
+
+    pub fn available_permits(&self) -> usize {
+        self.capacity.available_permits()
+    }
+
+    pub async fn acquire(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<InvocationResourceGuard, NativeExecutionAdmissionError> {
+        let timeout = async {
+            match deadline {
+                Some(until) => tokio::time::sleep_until(until.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(NativeExecutionAdmissionError::Cancelled),
+            _ = timeout => return Err(NativeExecutionAdmissionError::Deadline),
+            result = self.capacity.clone().acquire_owned() =>
+                result.map_err(|_| NativeExecutionAdmissionError::Closed)?,
+        };
+        if cancel.is_cancelled() {
+            return Err(NativeExecutionAdmissionError::Cancelled);
+        }
+        if deadline.is_some_and(|until| Instant::now() >= until) {
+            return Err(NativeExecutionAdmissionError::Deadline);
+        }
+        Ok(InvocationResourceGuard::new(permit))
+    }
+}
+
+impl NativeExecutionResourceAdmission for ResourceAdmission {
+    fn admit<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+        deadline: Instant,
+    ) -> BoxFuture<'a, std::result::Result<InvocationResourceGuard, NativeExecutionAdmissionError>>
+    {
+        Box::pin(self.acquire(cancel, Some(deadline)))
+    }
+}
+
 /// 将同一 native provider 薄转换到原 cell Queued admission；调用这里只传引用，不取得许可。
 pub fn command_cell_resource_admission(
     provider: Arc<dyn NativeExecutionResourceAdmission>,

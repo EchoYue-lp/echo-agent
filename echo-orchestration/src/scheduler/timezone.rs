@@ -440,7 +440,7 @@ fn interval_expression(minutes: u64) -> Result<String, PreviewError> {
             value => format!("*/{value} * * * *"),
         });
     }
-    if minutes % 60 == 0 {
+    if minutes.is_multiple_of(60) {
         let hours = minutes / 60;
         if hours <= 24 && 24 % hours == 0 {
             return Ok(match hours {

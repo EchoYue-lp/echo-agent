@@ -2066,8 +2066,8 @@ where
 
 #[cfg(feature = "sqlite")]
 pub use sqlite_delivery::{
-    DELIVERY_DDL, SqliteDeliveryStore, delivery_target_keys, ensure_delivery_schema,
-    purge_delivery_target,
+    DELIVERY_DDL, SqliteDeliveryStore, SqliteDeliveryTables, delivery_target_keys,
+    ensure_delivery_schema, purge_delivery_target,
 };
 
 /// SQLite current-state backend for [`DeliveryStore`].
@@ -2114,6 +2114,44 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
     FOREIGN KEY (scope_id, delivery_id) REFERENCES echo_agent_delivery(scope_id, delivery_id) ON DELETE CASCADE
 );
 "#;
+
+    use crate::sqlite::SqliteTableName;
+
+    /// 一组投递义务和尝试表。独立消费者沿用默认布局。
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct SqliteDeliveryTables {
+        pub obligation: SqliteTableName,
+        pub attempt: SqliteTableName,
+    }
+
+    impl SqliteDeliveryTables {
+        pub const DEFAULT: Self = Self::new("echo_agent_delivery", "echo_agent_delivery_attempt");
+
+        pub const fn new(obligation: &'static str, attempt: &'static str) -> Self {
+            Self {
+                obligation: SqliteTableName::new(obligation),
+                attempt: SqliteTableName::new(attempt),
+            }
+        }
+
+        pub fn ddl(self) -> String {
+            SqliteTableName::bind(
+                DELIVERY_DDL,
+                &[
+                    ("echo_agent_delivery", self.obligation),
+                    ("echo_agent_delivery_attempt", self.attempt),
+                ],
+            )
+        }
+
+        pub fn ensure(self, database: &SqliteDatabase) -> Result<()> {
+            database.transaction_blocking(None, |connection| {
+                connection.execute_batch(&self.ddl()).map_err(|error| {
+                    ReactError::Other(format!("create delivery SQLite tables: {error}"))
+                })
+            })
+        }
+    }
 
     const DELIVERY_COLUMNS: &str = "delivery_id, status, revision, current_attempt_id, \
                                      next_attempt_at, envelope_content_id, updated_at";
@@ -2212,6 +2250,7 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
 
     /// SQLite-backed [`DeliveryStore`] for one `(scope_id, target_key)` inbox.
     pub struct SqliteDeliveryStore<Route = String, Payload = Value> {
+        tables: SqliteDeliveryTables,
         database: SqliteDatabase,
         scope_id: String,
         target_key: String,
@@ -2237,6 +2276,7 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
             target_key: impl Into<String>,
         ) -> Self {
             Self {
+                tables: SqliteDeliveryTables::DEFAULT,
                 database,
                 scope_id: scope_id.into(),
                 target_key: target_key.into(),
@@ -2244,6 +2284,12 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
                 retention: DeliveryLedgerConfig::default(),
                 _payload: std::marker::PhantomData,
             }
+        }
+
+        /// 与宿主创建该库时使用的投递表绑定。所有事务操作共用同一组表。
+        pub fn with_tables(mut self, tables: SqliteDeliveryTables) -> Self {
+            self.tables = tables;
+            self
         }
 
         /// Override the retained terminal window.
@@ -2317,13 +2363,22 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
             };
             let content_id = put_json(connection, CODEC_JSON, &stored)
                 .map_err(|error| store_error("store delivery envelope", error))?;
-            let (stamp, revision) = next_cursor(connection, &self.scope_id, &self.target_key, at)?;
+            let (stamp, revision) = next_cursor(
+                self.tables,
+                connection,
+                &self.scope_id,
+                &self.target_key,
+                at,
+            )?;
             connection
                 .execute(
-                    "INSERT INTO echo_agent_delivery
+                    &format!(
+                        "INSERT INTO {}
                         (scope_id, delivery_id, target_key, status, revision,
                          current_attempt_id, next_attempt_at, envelope_content_id, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
+                        self.tables.obligation
+                    ),
                     params![
                         self.scope_id,
                         message_id,
@@ -2578,9 +2633,10 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
             // `updated_at` cannot express it: a transition rewrites it, which
             // would move an older delivery behind a newer one.
             let sql = format!(
-                "SELECT {DELIVERY_COLUMNS} FROM echo_agent_delivery
+                "SELECT {DELIVERY_COLUMNS} FROM {}
                  WHERE scope_id = ?1 AND target_key = ?2 {filter}
-                 ORDER BY rowid ASC"
+                 ORDER BY rowid ASC",
+                self.tables.obligation
             );
             let mut statement = connection
                 .prepare(&sql)
@@ -2606,8 +2662,9 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
         ) -> std::result::Result<Option<DeliveryRow>, DeliveryStoreError> {
             let mut statement = connection
                 .prepare(&format!(
-                    "SELECT {DELIVERY_COLUMNS} FROM echo_agent_delivery
-                     WHERE scope_id = ?1 AND delivery_id = ?2"
+                    "SELECT {DELIVERY_COLUMNS} FROM {}
+                     WHERE scope_id = ?1 AND delivery_id = ?2",
+                    self.tables.obligation
                 ))
                 .map_err(|error| store_error("prepare delivery identity read", error))?;
             let mut queried = statement
@@ -2654,8 +2711,11 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
         ) -> std::result::Result<Option<StoredAttempt>, DeliveryStoreError> {
             let content_id: Option<String> = connection
                 .query_row(
-                    "SELECT payload_content_id FROM echo_agent_delivery_attempt
+                    &format!(
+                        "SELECT payload_content_id FROM {}
                      WHERE scope_id = ?1 AND delivery_id = ?2 AND attempt_id = ?3",
+                        self.tables.attempt
+                    ),
                     params![self.scope_id, delivery_id, attempt_id],
                     |row| row.get(0),
                 )
@@ -2775,7 +2835,10 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
                 };
                 connection
                     .execute(
-                        "DELETE FROM echo_agent_delivery WHERE scope_id = ?1 AND delivery_id = ?2",
+                        &format!(
+                            "DELETE FROM {} WHERE scope_id = ?1 AND delivery_id = ?2",
+                            self.tables.obligation
+                        ),
                         params![self.scope_id, delivery_id],
                     )
                     .map_err(|error| store_error("evict retained delivery", error))?;
@@ -2793,8 +2856,11 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
         ) -> std::result::Result<u32, DeliveryStoreError> {
             let maximum: Option<i64> = connection
                 .query_row(
-                    "SELECT MAX(attempt) FROM echo_agent_delivery_attempt
+                    &format!(
+                        "SELECT MAX(attempt) FROM {}
                      WHERE scope_id = ?1 AND delivery_id = ?2",
+                        self.tables.attempt
+                    ),
                     params![self.scope_id, delivery_id],
                     |row| row.get(0),
                 )
@@ -2817,9 +2883,12 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
                 .map_err(|error| store_error("store delivery attempt detail", error))?;
             connection
                 .execute(
-                    "INSERT INTO echo_agent_delivery_attempt
+                    &format!(
+                        "INSERT INTO {}
                         (scope_id, delivery_id, attempt_id, attempt, status, payload_content_id)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        self.tables.attempt
+                    ),
                     params![
                         self.scope_id,
                         delivery_id,
@@ -2844,9 +2913,12 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
                 .map_err(|error| store_error("store delivery attempt detail", error))?;
             let updated = connection
                 .execute(
-                    "UPDATE echo_agent_delivery_attempt
+                    &format!(
+                        "UPDATE {}
                      SET status = ?1, payload_content_id = ?2
                      WHERE scope_id = ?3 AND delivery_id = ?4 AND attempt_id = ?5",
+                        self.tables.attempt
+                    ),
                     params![
                         attempt.status.as_str(),
                         content_id,
@@ -2878,19 +2950,28 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
             next_attempt_at: Option<DateTime<Utc>>,
             at: DateTime<Utc>,
         ) -> std::result::Result<bool, DeliveryStoreError> {
-            let (stamp, revision) = next_cursor(connection, &self.scope_id, &self.target_key, at)?;
+            let (stamp, revision) = next_cursor(
+                self.tables,
+                connection,
+                &self.scope_id,
+                &self.target_key,
+                at,
+            )?;
             let deadline = match next_attempt_at {
                 Some(deadline) => Some(format_instant(deadline)?),
                 None => None,
             };
             let updated = connection
                 .execute(
-                    "UPDATE echo_agent_delivery
+                    &format!(
+                        "UPDATE {}
                      SET status = ?1, revision = ?2, current_attempt_id = ?3,
                          next_attempt_at = ?4, updated_at = ?5
                      WHERE scope_id = ?6 AND delivery_id = ?7
                        AND revision = ?8
                        AND current_attempt_id IS ?9",
+                        self.tables.obligation
+                    ),
                     params![
                         status.as_str(),
                         revision.as_slice(),
@@ -3067,8 +3148,11 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
             self.with_read(|connection| {
                 let latest: Option<String> = connection
                     .query_row(
-                        "SELECT MAX(updated_at) FROM echo_agent_delivery
+                        &format!(
+                            "SELECT MAX(updated_at) FROM {}
                          WHERE scope_id = ?1 AND target_key = ?2",
+                            self.tables.obligation
+                        ),
                         params![self.scope_id, self.target_key],
                         |row| row.get::<_, Option<String>>(0),
                     )
@@ -3086,7 +3170,10 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
             self.with_transaction(|connection| {
                 connection
                     .execute(
-                        "DELETE FROM echo_agent_delivery WHERE scope_id = ?1 AND target_key = ?2",
+                        &format!(
+                            "DELETE FROM {} WHERE scope_id = ?1 AND target_key = ?2",
+                            self.tables.obligation
+                        ),
                         params![self.scope_id, self.target_key],
                     )
                     .map_err(|error| store_error("purge delivery target", error))?;
@@ -3177,6 +3264,7 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
     /// increasing inside the target (instead of trusting the wall clock) makes
     /// `cursor()` a real commit sequence even when the host clock steps back.
     fn next_cursor(
+        tables: SqliteDeliveryTables,
         connection: &Connection,
         scope_id: &str,
         target_key: &str,
@@ -3184,8 +3272,11 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
     ) -> std::result::Result<(String, [u8; 8]), DeliveryStoreError> {
         let previous: Option<String> = connection
             .query_row(
-                "SELECT MAX(updated_at) FROM echo_agent_delivery
+                &format!(
+                    "SELECT MAX(updated_at) FROM {}
                  WHERE scope_id = ?1 AND target_key = ?2",
+                    tables.obligation
+                ),
                 params![scope_id, target_key],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -3205,14 +3296,7 @@ CREATE TABLE IF NOT EXISTS echo_agent_delivery_attempt (
     /// The application registers this from its business-schema entry point; the
     /// statement batch only creates the current format.
     pub fn ensure_delivery_schema(database: &SqliteDatabase) -> Result<()> {
-        database
-            .transaction_blocking(None, |connection| {
-                connection.execute_batch(DELIVERY_DDL).map_err(|error| {
-                    ReactError::Other(format!("create delivery SQLite tables: {error}"))
-                })?;
-                Ok(())
-            })
-            .map_err(|error| ReactError::Other(format!("create delivery SQLite tables: {error}")))
+        SqliteDeliveryTables::DEFAULT.ensure(database)
     }
 
     /// Remove every retained record of one target key.

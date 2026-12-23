@@ -59,3 +59,17 @@ kernel，就继续把能力留在 EKO。
 决策记录见 [ADR 0014](../adr/0014-framework-capability-placement.md) 和
 [ADR 0015](../adr/0015-keyed-execution-admission.md)，跨仓候选审计见
 顶层 `docs/2026-08-30-framework-capability-placement-audit.md`。
+
+## 执行回执与回放
+
+应用捕获工作区、会话和权限，框架持有物理执行、资源许可、取消和可验证的终态。一次取消请求只说明已接纳请求。后台命令仍须等进程和管道结束。模型流须读到 EOF 才能确认完整结束。原生产者消失时，未启动的执行可取消，已启动却没有终态回执的执行保留 `unknown`。
+
+| 场景 | 使用入口 |
+| --- | --- |
+| 在已有 SQLite 写者上登记通用执行 | `echo_agent::sqlite::ensure_execution_schema` 和 `SqliteExecutionStore`，需要 `sqlite` 特性 |
+| 管理物理请求和子调用 | `execution::ExecutionScope`、`llm::AdmittedLlmClient`、`execution::agent_execution_id` |
+| 按原租约提交输出与终态 | `ExecutionStore::append_output`、`SqliteExecutionStore::read_output_chunk` 和 `ExecutionStore::settle` |
+| 观察命令或读取工具原文 | `BackgroundCommandManager::prepare_persisted`、`CommandCellWatcher::drain_retained`、`sqlite::tool_execution::read_page` |
+| 限定回放范围 | `execution::replay::StreamAddress`、`StreamSnapshot::select` 和 `ReplayWindow::verify` |
+
+宿主只在已取得原库独占恢复权后调用 `reconcile_after_restart`。同一进程内的句柄重开不能证明失主。读取工具时，结果中的失败类别、退出码与外部效果分开保存。可恢复的展示丢失只补投影。运行 `cargo run -p echo-agent-learning --features sqlite --example execution_receipts --locked` 可以观察本地取消、二进制输出、收尾及幂等重读。

@@ -826,6 +826,22 @@ impl PipelineStage for InvocationStage {
 struct GuardedToolExecutionScope(std::sync::Arc<dyn echo_core::tools::ToolExecutionScope>);
 
 impl echo_core::tools::ToolExecutionScope for GuardedToolExecutionScope {
+    fn model_execution_scope(&self) -> Option<echo_core::execution::ExecutionScope> {
+        self.0.model_execution_scope()
+    }
+
+    fn acquire_effect<'a>(
+        &'a self,
+        context: &'a echo_core::tools::ToolContext,
+        invocation: &'a ToolInvocation,
+        attempt: usize,
+        capabilities: echo_core::tools::ToolCapabilities,
+    ) -> futures::future::BoxFuture<'a, Result<Option<echo_core::tools::InvocationResourceGuard>>>
+    {
+        self.0
+            .acquire_effect(context, invocation, attempt, capabilities)
+    }
+
     fn before_effect<'a>(
         &'a self,
         context: &'a echo_core::tools::ToolContext,
@@ -1822,7 +1838,8 @@ impl ToolExecutionPipeline {
                 ctx.emit_invocation().await?;
                 if ctx.callback_started {
                     let message = error.to_string();
-                    let failure = crate::tools::ToolFailure::from_error(&error, true);
+                    let failure =
+                        crate::tools::ToolFailure::from_error(&error, ctx.execution_started);
                     if let Some(result) = ctx.result.as_mut() {
                         result.success = false;
                         result.error = Some(message.clone());

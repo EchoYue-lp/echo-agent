@@ -17,6 +17,7 @@ pub(crate) async fn retry_llm_call<F, Fut, T>(
     retry_delay_ms: u64,
     circuit_breaker: &Option<std::sync::Arc<echo_core::circuit_breaker::CircuitBreaker>>,
     cancel: Option<&crate::agent::CancellationToken>,
+    durable_attempt: bool,
     call_fn: F,
 ) -> Result<T>
 where
@@ -84,7 +85,12 @@ where
                 }
                 break;
             }
-            Err(e) if attempt < policy.max_retries && is_retryable_llm_error(e) => {
+            Err(e)
+                if attempt < policy.max_retries && is_retryable_llm_error(e)
+                // 已登记的物理调用仅在提供商明确拒绝时允许新尝试。网络中断、5xx 不能证明未执行。
+                && (!durable_attempt || matches!(e, ReactError::Llm(source)
+                    if matches!(source.as_ref(), crate::error::LlmError::ApiError {status:429,..}))) =>
+            {
                 warn!(agent = %agent_name, error = %e, "LLM retryable error");
             }
             Err(_) => break,
@@ -202,7 +208,7 @@ mod tests {
         }));
         breaker.record_failure();
         let calls = Arc::new(AtomicUsize::new(0));
-        let result = retry_llm_call("test", 0, 0, &Some(breaker.clone()), None, || {
+        let result = retry_llm_call("test", 0, 0, &Some(breaker.clone()), None, false, || {
             let calls = calls.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -225,7 +231,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             cancel_task.cancel();
         });
-        let result = retry_llm_call("test", 3, 250, &None, Some(&cancel), || {
+        let result = retry_llm_call("test", 3, 250, &None, Some(&cancel), false, || {
             let calls = calls.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -249,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn typed_sse_provider_failure_does_not_repeat_the_original_call() -> Result<()> {
         let calls = Arc::new(AtomicUsize::new(0));
-        let result = retry_llm_call("provider-error", 3, 1, &None, None, || {
+        let result = retry_llm_call("provider-error", 3, 1, &None, None, false, || {
             calls.fetch_add(1, Ordering::SeqCst);
             async {
                 Err::<(), _>(

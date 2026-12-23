@@ -943,9 +943,10 @@ fn reject_unprefixed_tables(connection: &Connection) -> Result<()> {
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| memory_io_error("failed to inspect database tables", e))?;
     for name in names {
-        if !name
-            .map_err(|e| memory_io_error("failed to inspect database table", e))?
-            .starts_with("echo_agent_")
+        let name = name.map_err(|e| memory_io_error("failed to inspect database table", e))?;
+        if !["echo_agent_", "echo_exec_", "echo_product_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
         {
             return Err(MemoryError::Unsupported("SQLite database contains an unsupported table; use a fresh current-format scope; existing data preserved".into()).into());
         }

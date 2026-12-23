@@ -239,6 +239,8 @@ impl SkillUsageHandle {
     }
 }
 
+type SkillPreparation<'a> = &'a dyn Fn(&SkillOperationBatch) -> Result<()>;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SkillOperationBatch {
     id: String,
@@ -913,7 +915,7 @@ impl SkillMutationAuthority {
         &self,
         request: SkillMutationRequest,
         approval: SkillApprovalArtifact,
-        prepare: Option<&dyn Fn(&SkillOperationBatch) -> Result<()>>,
+        prepare: Option<SkillPreparation<'_>>,
     ) -> Result<SkillMutationOutcome> {
         self.reconcile_locked()?;
         let history = self.store.history(&self.audit_authority_id)?;

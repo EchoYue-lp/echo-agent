@@ -16,7 +16,8 @@
 //!   waiters — e.g. a main Agent and a deterministic watcher — can all observe the same
 //!   final state), and output is consumed via a byte-cursor the caller passes
 //!   back on the next call.
-//! - `stop` kills the underlying process; `list` snapshots every cell.
+//! - `cancel` checks the original owner and requests cancellation. Only the
+//!   supervisor can publish the terminal result after draining the backend.
 //!
 //! [`CommandCellSnapshot::total_output_bytes`] is a monotonically increasing
 //! byte offset into the full (logical) output stream; callers treat the
@@ -41,7 +42,7 @@ use super::artifact::{
 /// The generic cell runtime treats this as opaque correlation data. Product
 /// adapters can use it to project cell lifecycle events into their own run
 /// store without teaching the framework about an application TaskRun model.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandCellOwner {
     pub conversation_id: Option<String>,
     pub run_id: Option<String>,
@@ -380,6 +381,33 @@ pub struct CommandCellDelta {
     pub output_elided: bool,
 }
 
+impl CommandCellDelta {
+    /// 终态可以先于最后一页输出到达。只有完整排空后才能移交终态投影。
+    pub fn is_drained(&self) -> bool {
+        self.snapshot.phase.is_terminal() && self.next_cursor == self.snapshot.total_output_bytes
+    }
+}
+
+impl CommandCellSnapshot {
+    /// 等待或管道异常时，现有证据不足以断定外部效果。
+    pub fn effect_unknown(&self) -> bool {
+        matches!(
+            self.terminal_cause,
+            Some(
+                CommandCellTerminalCause::WaitFailed | CommandCellTerminalCause::OutputDrainFailed
+            )
+        )
+    }
+}
+
+/// 取消回执描述接纳时刻。不能据此宣告进程已退出或资源已释放。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandCellCancelReceipt {
+    Requested,
+    AlreadyRequested,
+    AlreadyTerminal,
+}
+
 /// Receipt returned after a prepared cell is accepted for execution.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +521,17 @@ pub trait CommandCellRegistry: Send + Sync {
 
     /// Close admission, cancel active cells, and wait for owned tasks.
     fn shutdown(&self) -> BoxFuture<'_, std::result::Result<(), CommandCellError>>;
+}
+
+/// 框架的原始命令执行者。沿用注册表的启动、观察和毫秒等待预算，
+/// 增加按完整启动身份取消的能力。宿主的权限投影不能替换原执行者。
+pub trait CommandCellRuntime: CommandCellRegistry {
+    /// 与原 owner 不符时按不存在处理，不透露另一个作用域的执行状态。
+    fn cancel(
+        &self,
+        cell_id: &str,
+        expected_owner: &CommandCellOwner,
+    ) -> BoxFuture<'_, Result<CommandCellCancelReceipt, CommandCellError>>;
 }
 
 #[cfg(test)]

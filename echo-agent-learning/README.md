@@ -9,6 +9,10 @@ The package depends on `echo_agent` through its public facade. It is therefore
 useful both for new contributors learning the framework and for checking that
 the documented public API remains usable by an external consumer.
 
+## 本地执行回执示例
+
+在框架根目录运行 `cargo run -p echo-agent-learning --example execution_receipts --features sqlite --locked`。示例使用内存数据库和本地合成字节，演示取消请求、输出排空、按原游标读取与重复结算，不连接模型或用户数据库。源码见 [execution_receipts.rs](examples/execution_receipts.rs)。
+
 ## Start Here
 
 From the `echo-agent` repository root:

@@ -152,6 +152,10 @@ impl SqliteBackupReceipt {
             .map_err(|error| memory_io_error("bind backup for validation", error))?;
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| memory_io_error("open backup read-only", error))?;
+        // 形状、原始内容和宿主投影必须来自同一个读取快照。
+        let connection = connection
+            .unchecked_transaction()
+            .map_err(|error| memory_io_error("freeze backup validation snapshot", error))?;
         let (database_id, kind, generation, workspace_id, format_version): (
             String,
             String,
@@ -219,6 +223,9 @@ impl SqliteBackupReceipt {
         }
         schema.validate_snapshot(&connection, database_kind)?;
         verify_content_hashes(&connection)?;
+        connection
+            .commit()
+            .map_err(|error| memory_io_error("close backup validation snapshot", error))?;
         let bytes = matching_existing_regular_len(path, &guard)
             .map_err(|error| memory_io_error("verify validated backup identity", error))?;
         Ok(Self {

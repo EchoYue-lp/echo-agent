@@ -304,6 +304,8 @@ pub(crate) async fn run_think(
                     None => std::future::pending().await,
                 }
             } => {
+                // 提前丢弃原响应流只证明本地读取结束，提供商的实际效果仍未知。
+                drop(llm_stream);
                 if let Some(preview) = preview.as_mut() {
                     preview.reset(echo_core::agent::AssistantPreviewResetReason::Cancelled);
                 }
@@ -363,6 +365,7 @@ pub(crate) async fn run_think(
         let chunk = match cr {
             Ok(chunk) => chunk,
             Err(error) => {
+                drop(llm_stream);
                 if let Some(preview) = preview.as_mut() {
                     preview.reset(echo_core::agent::AssistantPreviewResetReason::Failed);
                 }
@@ -1270,19 +1273,37 @@ pub(crate) async fn create_llm_stream(
         type ChunkStream = std::pin::Pin<
             Box<dyn futures::Stream<Item = Result<crate::llm::types::ChatCompletionChunk>> + Send>,
         >;
+        let execution_scope = snap
+            .tool_execution_scope
+            .as_ref()
+            .and_then(|scope| scope.model_execution_scope());
         let stream = super::super::retry::retry_llm_call(
             &snap.config.agent_name,
             snap.config.llm_max_retries,
             snap.config.llm_retry_delay_ms,
             &snap.guard.circuit_breaker,
             snap.cancel_token.as_ref(),
+            execution_scope.is_some(),
             || {
+                let execution_scope = execution_scope.clone();
                 let llm_client = llm_client.clone();
                 let request = request.clone();
                 let call_id = call_id.to_string();
                 async move {
                     let started = Instant::now();
                     let attempt_id = uuid::Uuid::new_v4().to_string();
+                    let execution = match execution_scope {
+                        Some(scope) => Some(
+                            scope
+                                .admit_model(
+                                    attempt_id.clone(),
+                                    snap.current_execution_id.clone(),
+                                    request.cancel_token.clone(),
+                                )
+                                .await?,
+                        ),
+                        None => None,
+                    };
                     let mut obtained_usage = None;
                     let result: Result<ChunkStream> = async {
                         // 公开Agent返回形式不决定HTTP传输。默认保持原流式调用；显式
@@ -1291,9 +1312,21 @@ pub(crate) async fn create_llm_stream(
                             'static,
                             Result<crate::llm::ChatChunk>,
                         > = if snap.config.model_streaming {
-                            llm_client.chat_stream(request).await?
+                            match execution {
+                                Some(attempt) => {
+                                    llm_client
+                                        .chat_stream_with_attempt(request, attempt)
+                                        .await?
+                                }
+                                None => llm_client.chat_stream(request).await?,
+                            }
                         } else {
-                            let response = llm_client.chat(request).await?;
+                            let response = match execution {
+                                Some(attempt) => {
+                                    llm_client.chat_with_attempt(request, attempt).await?
+                                }
+                                None => llm_client.chat(request).await?,
+                            };
                             obtained_usage = response.usage.clone();
                             let message = response.message;
                             let tool_calls = message
