@@ -62,7 +62,8 @@ pub use runner::{
 };
 #[cfg(feature = "sqlite")]
 pub use schedule_sqlite::{
-    SCHEDULE_DDL, SqliteScheduleStore, ensure_schedule_schema, open_schedule_store,
+    SCHEDULE_DDL, SqliteScheduleStore, SqliteScheduleTables, ensure_schedule_schema,
+    open_schedule_store,
 };
 pub use schedule_store::{
     InMemoryScheduleStore, ScheduleAdmission, ScheduleClaim, ScheduleConfig, ScheduleOccurrence,

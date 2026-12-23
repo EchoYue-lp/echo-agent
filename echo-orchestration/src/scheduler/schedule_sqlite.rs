@@ -45,7 +45,7 @@ use echo_core::error::{ReactError, Result as EchoResult};
 use echo_state::delivery::{
     DeliveryClaim, DeliveryEnvelope, DeliveryLedgerConfig, DeliveryOutcome, DeliveryPhase,
     DeliverySettlement, DeliveryStore, DeliveryStoreError, DeliveryTransition, SqliteDeliveryStore,
-    ensure_delivery_schema,
+    SqliteDeliveryTables,
 };
 use echo_state::sqlite::rusqlite::{Connection, OptionalExtension, Row, params};
 use echo_state::sqlite::{
@@ -104,6 +104,59 @@ CREATE TABLE IF NOT EXISTS echo_agent_schedule_occurrence (
 CREATE INDEX IF NOT EXISTS idx_occurrence_pending ON echo_agent_schedule_occurrence(scope_id, status, scheduled_at, occurrence_id);
 "#;
 
+use echo_state::sqlite::SqliteTableName;
+
+/// 定义、触发实例及其原投递账本的不可变绑定。表名不取自请求。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SqliteScheduleTables {
+    pub definition: SqliteTableName,
+    pub occurrence: SqliteTableName,
+    pub delivery: SqliteDeliveryTables,
+}
+
+impl SqliteScheduleTables {
+    pub const DEFAULT: Self = Self::new(
+        "echo_agent_schedule",
+        "echo_agent_schedule_occurrence",
+        SqliteDeliveryTables::DEFAULT,
+    );
+
+    pub const fn new(
+        definition: &'static str,
+        occurrence: &'static str,
+        delivery: SqliteDeliveryTables,
+    ) -> Self {
+        Self {
+            definition: SqliteTableName::new(definition),
+            occurrence: SqliteTableName::new(occurrence),
+            delivery,
+        }
+    }
+
+    fn bind(self, query: &'static str) -> String {
+        SqliteTableName::bind(
+            query,
+            &[
+                ("echo_agent_schedule", self.definition),
+                ("echo_agent_schedule_occurrence", self.occurrence),
+                ("echo_agent_delivery", self.delivery.obligation),
+            ],
+        )
+    }
+
+    pub fn ddl(self) -> String {
+        self.bind(SCHEDULE_DDL)
+    }
+
+    pub fn ensure(self, database: &SqliteDatabase) -> EchoResult<()> {
+        database.transaction_blocking(None, |connection| {
+            connection.execute_batch(&self.ddl()).map_err(|error| {
+                ReactError::Other(format!("create scheduler business tables: {error}"))
+            })
+        })
+    }
+}
+
 /// Create the scheduler business tables in `database`.
 ///
 /// Idempotent: one transaction, `CREATE ... IF NOT EXISTS` only, no read of any
@@ -111,14 +164,7 @@ CREATE INDEX IF NOT EXISTS idx_occurrence_pending ON echo_agent_schedule_occurre
 /// `ensure_*_schema` entry points; [`open_schedule_store`] also calls it so an
 /// explicit store opener is self-sufficient.
 pub fn ensure_schedule_schema(database: &SqliteDatabase) -> EchoResult<()> {
-    database
-        .transaction_blocking(None, |connection| {
-            connection.execute_batch(SCHEDULE_DDL).map_err(|error| {
-                ReactError::Other(format!("create scheduler business tables: {error}"))
-            })?;
-            Ok(())
-        })
-        .map_err(|error| ReactError::Other(format!("create scheduler business tables: {error}")))
+    SqliteScheduleTables::DEFAULT.ensure(database)
 }
 
 /// SQLite implementation of [`ScheduleStore`] bound to one business scope.
@@ -127,6 +173,7 @@ pub fn ensure_schedule_schema(database: &SqliteDatabase) -> EchoResult<()> {
 /// workspace/user partition.
 #[derive(Clone)]
 pub struct SqliteScheduleStore {
+    pub(super) tables: SqliteScheduleTables,
     database: SqliteDatabase,
     scope_id: String,
     definitions_are_authoritative: bool,
@@ -142,20 +189,32 @@ pub fn open_schedule_store(
     database: &SqliteDatabase,
     scope_id: impl Into<String>,
 ) -> EchoResult<SqliteScheduleStore> {
-    let scope_id = scope_id.into();
-    if scope_id.is_empty() {
-        return Err(ReactError::Other(
-            "scheduler business scope must not be empty".into(),
-        ));
+    SqliteScheduleStore::open(database, scope_id, SqliteScheduleTables::DEFAULT)
+}
+
+impl SqliteScheduleStore {
+    /// 使用同一表绑定初始化定义、触发实例、投递和回执。
+    pub fn open(
+        database: &SqliteDatabase,
+        scope_id: impl Into<String>,
+        tables: SqliteScheduleTables,
+    ) -> EchoResult<Self> {
+        let scope_id = scope_id.into();
+        if scope_id.is_empty() {
+            return Err(ReactError::Other(
+                "scheduler business scope must not be empty".into(),
+            ));
+        }
+        tables.delivery.ensure(database)?;
+        tables.ensure(database)?;
+        Ok(SqliteScheduleStore {
+            tables,
+            database: database.clone(),
+            scope_id,
+            definitions_are_authoritative: false,
+            admission_host: None,
+        })
     }
-    ensure_schedule_schema(database)?;
-    ensure_delivery_schema(database)?;
-    Ok(SqliteScheduleStore {
-        database: database.clone(),
-        scope_id,
-        definitions_are_authoritative: false,
-        admission_host: None,
-    })
 }
 
 fn delivery_phase_is_in_flight(phase: DeliveryPhase) -> bool {
@@ -233,6 +292,7 @@ impl SqliteScheduleStore {
             SCHEDULER_DELIVERY_ROUTE.to_string(),
             delivery_target(occurrence_id),
         )
+        .with_tables(self.tables.delivery)
         // Each target owns exactly one occurrence. Its delivery row remains a
         // referenced attempt receipt until the occurrence owner retires it.
         .with_retention(DeliveryLedgerConfig {
@@ -263,14 +323,14 @@ impl SqliteScheduleStore {
         let scheduled_at = encode_time(draft.scheduled_at);
         let occurrence_id = draft.canonical_occurrence_id();
         self.database.transaction_blocking(None, |transaction| {
-            if let Some(existing) = select_occurrence_by_slot(transaction, &self.scope_id,
+            if let Some(existing) = select_occurrence_by_slot(self.tables, transaction, &self.scope_id,
                 &draft.schedule_id, &draft.generation, &scheduled_at)? {
                 return Ok(ScheduleAdmission::Existing(existing));
             }
-            if select_occurrence(transaction, &self.scope_id, &occurrence_id)?.is_some() {
+            if select_occurrence(self.tables, transaction, &self.scope_id, &occurrence_id)?.is_some() {
                 return Err(ScheduleStoreError::Invalid(format!("occurrence identity '{occurrence_id}' belongs to another slot")).into());
             }
-            let definition = select_schedule(transaction, &self.scope_id, &draft.schedule_id)?
+            let definition = select_schedule(self.tables, transaction, &self.scope_id, &draft.schedule_id)?
                 .ok_or_else(|| ScheduleStoreError::NotFound { schedule_id: draft.schedule_id.clone() })?;
             if !definition.enabled || definition.generation != draft.generation {
                 return Err(ScheduleStoreError::Invalid("occurrence belongs to a retired, disabled or superseded definition".to_string()).into());
@@ -298,12 +358,12 @@ impl SqliteScheduleStore {
                 DeliveryEnvelope::new(occurrence_id.clone(), SCHEDULER_DELIVERY_ROUTE.to_string(), payload.clone()),
                 draft.scheduled_at).map_err(delivery_error)?;
             let payload_content_id = put_json(transaction, CODEC_JSON, &payload)?;
-            transaction.execute("INSERT INTO echo_agent_schedule_occurrence
+            transaction.execute(&format!("INSERT INTO {}
                 (scope_id, occurrence_id, schedule_id, schedule_generation, scheduled_at, status, delivery_id, payload_content_id)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?2, ?7)",
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?2, ?7)", self.tables.occurrence),
                 params![self.scope_id, occurrence_id, draft.schedule_id, draft.generation, scheduled_at,
                     ScheduleOccurrenceStatus::Pending.as_str(), payload_content_id]).map_err(store_error)?;
-            let stored = select_occurrence(transaction, &self.scope_id, &occurrence_id)?
+            let stored = select_occurrence(self.tables, transaction, &self.scope_id, &occurrence_id)?
                 .ok_or_else(|| ScheduleStoreError::Backend("occurrence disappeared inside admission transaction".into()))?;
             Ok(ScheduleAdmission::Enqueued(stored))
         }).map_err(store_error)
@@ -318,16 +378,16 @@ impl SqliteScheduleStore {
         self.database.read_blocking(None, |connection| {
             let filter = if in_flight { "d.status IN ('effect_started','mailbox_accepted','drained')" }
                 else { "d.status IN ('persisted','deferred','claimed') AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?2)" };
-            let sql = format!("SELECT o.occurrence_id FROM echo_agent_schedule_occurrence o
-                JOIN echo_agent_delivery d ON d.scope_id=o.scope_id AND d.delivery_id=o.delivery_id
+            let sql = format!("SELECT o.occurrence_id FROM {} o
+                JOIN {} d ON d.scope_id=o.scope_id AND d.delivery_id=o.delivery_id
                 WHERE o.scope_id=?1 AND o.status IN ('pending','in_progress') AND {filter}
-                ORDER BY o.scheduled_at,o.occurrence_id LIMIT ?3");
+                ORDER BY o.scheduled_at,o.occurrence_id LIMIT ?3", self.tables.occurrence, self.tables.delivery.obligation);
             let mut statement = connection.prepare(&sql).map_err(store_error)?;
             let mut rows = statement.query(params![self.scope_id, at.map(encode_time), i64::try_from(limit).unwrap_or(i64::MAX)]).map_err(store_error)?;
             let mut result=Vec::new();
             while let Some(row)=rows.next().map_err(store_error)? {
                 let id:String=row.get(0).map_err(store_error)?;
-                if let Some(occurrence)=select_occurrence(connection,&self.scope_id,&id)? { result.push(occurrence); }
+                if let Some(occurrence)=select_occurrence(self.tables, connection,&self.scope_id,&id)? { result.push(occurrence); }
             }
             Ok(result)
         }).map_err(store_error)
@@ -354,7 +414,8 @@ impl SqliteScheduleStore {
     ) -> Result<Option<ScheduleOccurrence>, ScheduleStoreError> {
         self.database
             .read_blocking(None, |connection| {
-                select_occurrence(connection, &self.scope_id, occurrence_id).map_err(Into::into)
+                select_occurrence(self.tables, connection, &self.scope_id, occurrence_id)
+                    .map_err(Into::into)
             })
             .map_err(store_error)
     }
@@ -367,7 +428,8 @@ impl ScheduleStore for SqliteScheduleStore {
     ) -> Result<Option<ScheduleConfig>, ScheduleStoreError> {
         self.database
             .read_blocking(None, |connection| {
-                select_schedule(connection, &self.scope_id, schedule_id).map_err(Into::into)
+                select_schedule(self.tables, connection, &self.scope_id, schedule_id)
+                    .map_err(Into::into)
             })
             .map_err(store_error)
     }
@@ -376,7 +438,7 @@ impl ScheduleStore for SqliteScheduleStore {
         self.database
             .transaction_blocking(None, |transaction| {
                 if self.definitions_are_authoritative {
-                    let current = select_schedule(transaction, &self.scope_id, &config.schedule_id)?
+                    let current = select_schedule(self.tables, transaction, &self.scope_id, &config.schedule_id)?
                         .ok_or_else(|| ScheduleStoreError::NotFound { schedule_id: config.schedule_id.clone() })?;
                     if current.generation != config.generation || current.revision != config.revision {
                         return Err(ScheduleStoreError::RevisionConflict { schedule_id: config.schedule_id.clone(), expected: config.revision, actual: Some(current.revision) }.into());
@@ -387,7 +449,7 @@ impl ScheduleStore for SqliteScheduleStore {
                         return Ok(());
                     }
                     if let Some(next_due_at) = config.next_due_at {
-                        transaction.execute("UPDATE echo_agent_schedule SET next_due_at=?1 WHERE scope_id=?2 AND schedule_id=?3 AND retired=0", params![encode_time(next_due_at), self.scope_id, config.schedule_id]).map_err(store_error)?;
+                        transaction.execute(&format!("UPDATE {} SET next_due_at=?1 WHERE scope_id=?2 AND schedule_id=?3 AND retired=0", self.tables.definition), params![encode_time(next_due_at), self.scope_id, config.schedule_id]).map_err(store_error)?;
                     }
                     return Ok(());
                 }
@@ -395,7 +457,7 @@ impl ScheduleStore for SqliteScheduleStore {
                     put_json(transaction, CODEC_JSON, &config.payload).map_err(store_error)?;
                 transaction
                     .execute(
-                        "INSERT INTO echo_agent_schedule
+                        &format!("INSERT INTO {}
                             (scope_id, schedule_id, generation, revision, enabled, next_due_at, payload_content_id)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                          ON CONFLICT(scope_id, schedule_id) DO UPDATE SET
@@ -404,7 +466,7 @@ impl ScheduleStore for SqliteScheduleStore {
                             enabled = excluded.enabled,
                             next_due_at = excluded.next_due_at,
                             payload_content_id = excluded.payload_content_id,
-                            retired = 0",
+                            retired = 0", self.tables.definition),
                         params![
                             self.scope_id,
                             config.schedule_id,
@@ -441,9 +503,12 @@ impl ScheduleStore for SqliteScheduleStore {
             .transaction_blocking(None, |transaction| {
                 let updated = transaction
                     .execute(
-                        "UPDATE echo_agent_schedule
+                        &format!(
+                            "UPDATE {}
                             SET revision = ?1, enabled = ?2, next_due_at = ?3
                           WHERE scope_id = ?4 AND schedule_id = ?5 AND revision = ?6 AND retired=0",
+                            self.tables.definition
+                        ),
                         params![
                             encode_sequence(revision).as_slice(),
                             enabled,
@@ -459,7 +524,10 @@ impl ScheduleStore for SqliteScheduleStore {
                 }
                 let actual: Option<Vec<u8>> = transaction
                     .query_row(
-                        "SELECT revision FROM echo_agent_schedule WHERE scope_id = ?1 AND schedule_id = ?2",
+                        &format!(
+                            "SELECT revision FROM {} WHERE scope_id = ?1 AND schedule_id = ?2",
+                            self.tables.definition
+                        ),
                         params![self.scope_id, schedule_id],
                         |row| row.get(0),
                     )
@@ -492,7 +560,7 @@ impl ScheduleStore for SqliteScheduleStore {
         self.database
             .read_blocking(None, |connection| {
                 let mut statement = connection
-                    .prepare(DUE_SCHEDULES_QUERY)
+                    .prepare(&self.tables.bind(DUE_SCHEDULES_QUERY))
                     .map_err(store_error)?;
                 let mut rows = statement
                     .query(params![self.scope_id, encode_time(now), limit])
@@ -531,7 +599,7 @@ impl ScheduleStore for SqliteScheduleStore {
         self.database
             .read_blocking(None, |connection| {
                 let mut statement = connection
-                    .prepare(UNSETTLED_OCCURRENCES_QUERY)
+                    .prepare(&self.tables.bind(UNSETTLED_OCCURRENCES_QUERY))
                     .map_err(store_error)?;
                 let mut rows = statement
                     .query(params![
@@ -545,7 +613,7 @@ impl ScheduleStore for SqliteScheduleStore {
                 while let Some(row) = rows.next().map_err(store_error)? {
                     let occurrence_id: String = row.get(0).map_err(store_error)?;
                     if let Some(occurrence) =
-                        select_occurrence(connection, &self.scope_id, &occurrence_id)
+                        select_occurrence(self.tables, connection, &self.scope_id, &occurrence_id)
                             .map_err(store_error)?
                     {
                         unsettled.push(occurrence);
@@ -567,9 +635,12 @@ impl ScheduleStore for SqliteScheduleStore {
             .transaction_blocking(None, |transaction| {
                 let updated = transaction
                     .execute(
-                        "UPDATE echo_agent_schedule_occurrence
+                        &format!(
+                            "UPDATE {}
                             SET status = ?1, delivery_id = COALESCE(?2, delivery_id)
                           WHERE scope_id = ?3 AND occurrence_id = ?4 AND status = ?5",
+                            self.tables.occurrence
+                        ),
                         params![
                             status.as_str(),
                             delivery_id,
@@ -593,8 +664,12 @@ impl ScheduleStore for SqliteScheduleStore {
             let claimed = self
                 .database
                 .transaction_blocking(None, |transaction| {
-                    let Some(current) =
-                        select_occurrence(transaction, &self.scope_id, &occurrence.occurrence_id)?
+                    let Some(current) = select_occurrence(
+                        self.tables,
+                        transaction,
+                        &self.scope_id,
+                        &occurrence.occurrence_id,
+                    )?
                     else {
                         return Ok(None);
                     };
@@ -616,8 +691,11 @@ impl ScheduleStore for SqliteScheduleStore {
                     };
                     transaction
                         .execute(
-                            "UPDATE echo_agent_schedule_occurrence SET status='in_progress'
+                            &format!(
+                                "UPDATE {} SET status='in_progress'
                     WHERE scope_id=?1 AND occurrence_id=?2",
+                                self.tables.occurrence
+                            ),
                             params![self.scope_id, current.occurrence_id],
                         )
                         .map_err(store_error)?;
@@ -752,6 +830,7 @@ impl ScheduleStore for SqliteScheduleStore {
         self.database
             .transaction_blocking(None, |transaction| {
                 let Some(current) = select_occurrence(
+                    self.tables,
                     transaction,
                     &self.scope_id,
                     &claim.occurrence.occurrence_id,
@@ -783,8 +862,11 @@ impl ScheduleStore for SqliteScheduleStore {
                 }
                 transaction
                     .execute(
-                        "UPDATE echo_agent_schedule_occurrence SET status=?1
+                        &format!(
+                            "UPDATE {} SET status=?1
                 WHERE scope_id=?2 AND occurrence_id=?3 AND status='in_progress'",
+                            self.tables.occurrence
+                        ),
                         params![
                             settlement.status.as_str(),
                             self.scope_id,
@@ -806,7 +888,10 @@ impl ScheduleStore for SqliteScheduleStore {
             .read_blocking(None, |connection| {
                 let rowid: i64 = connection
                     .query_row(
-                        "SELECT COALESCE(MAX(rowid), 0) FROM echo_agent_schedule_occurrence WHERE scope_id = ?1",
+                        &format!(
+                            "SELECT COALESCE(MAX(rowid), 0) FROM {} WHERE scope_id = ?1",
+                            self.tables.occurrence
+                        ),
                         params![self.scope_id],
                         |row| row.get(0),
                     )
@@ -829,7 +914,7 @@ impl ScheduleStore for SqliteScheduleStore {
         self.database
             .read_blocking(None, |connection| {
                 let mut statement = connection
-                    .prepare(OCCURRENCE_HISTORY_QUERY)
+                    .prepare(&self.tables.bind(OCCURRENCE_HISTORY_QUERY))
                     .map_err(store_error)?;
                 let mut rows = statement
                     .query(params![self.scope_id, after, limit])
@@ -926,15 +1011,19 @@ fn schedule_from_row(
 }
 
 fn select_schedule(
+    tables: SqliteScheduleTables,
     connection: &Connection,
     scope_id: &str,
     schedule_id: &str,
 ) -> Result<Option<ScheduleConfig>, ScheduleStoreError> {
     connection
         .query_row(
-            "SELECT schedule_id, generation, revision, enabled, next_due_at, payload_content_id
-               FROM echo_agent_schedule
+            &format!(
+                "SELECT schedule_id, generation, revision, enabled, next_due_at, payload_content_id
+               FROM {}
               WHERE scope_id = ?1 AND schedule_id = ?2 AND retired=0",
+                tables.definition
+            ),
             params![scope_id, schedule_id],
             |row| Ok(schedule_from_row(connection, row)),
         )
@@ -968,6 +1057,7 @@ fn occurrence_from_row(
 const OCCURRENCE_COLUMNS: &str = "occurrence_id, schedule_id, schedule_generation, scheduled_at, status, delivery_id, payload_content_id";
 
 fn select_occurrence(
+    tables: SqliteScheduleTables,
     connection: &Connection,
     scope_id: &str,
     occurrence_id: &str,
@@ -975,7 +1065,8 @@ fn select_occurrence(
     connection
         .query_row(
             &format!(
-                "SELECT {OCCURRENCE_COLUMNS} FROM echo_agent_schedule_occurrence WHERE scope_id = ?1 AND occurrence_id = ?2"
+                "SELECT {OCCURRENCE_COLUMNS} FROM {} WHERE scope_id = ?1 AND occurrence_id = ?2",
+                tables.occurrence
             ),
             params![scope_id, occurrence_id],
             |row| Ok(occurrence_from_row(connection, row)),
@@ -986,6 +1077,7 @@ fn select_occurrence(
 }
 
 fn select_occurrence_by_slot(
+    tables: SqliteScheduleTables,
     connection: &Connection,
     scope_id: &str,
     schedule_id: &str,
@@ -995,8 +1087,8 @@ fn select_occurrence_by_slot(
     connection
         .query_row(
             &format!(
-                "SELECT {OCCURRENCE_COLUMNS} FROM echo_agent_schedule_occurrence
-                  WHERE scope_id = ?1 AND schedule_id = ?2 AND schedule_generation = ?3 AND scheduled_at = ?4"
+                "SELECT {OCCURRENCE_COLUMNS} FROM {}
+                  WHERE scope_id = ?1 AND schedule_id = ?2 AND schedule_generation = ?3 AND scheduled_at = ?4", tables.occurrence
             ),
             params![scope_id, schedule_id, generation, scheduled_at],
             |row| Ok(occurrence_from_row(connection, row)),

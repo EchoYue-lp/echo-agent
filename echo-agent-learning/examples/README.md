@@ -15,6 +15,10 @@ Each file contains its own feature and environment requirements. Examples that
 need a provider, credential, network, local process, or platform capability
 return a clear prerequisite error rather than pretending to be deterministic.
 
+## 本地执行回执示例
+
+在框架根目录运行 `cargo run -p echo-agent-learning --example execution_receipts --features sqlite --locked`。示例使用内存数据库和本地合成字节，演示取消请求、输出排空、按原游标读取与重复结算，不连接模型或用户数据库。源码见 [execution_receipts.rs](execution_receipts.rs)。
+
 ## Numbered Walkthroughs
 
 The current runnable demos are:

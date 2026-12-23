@@ -1220,7 +1220,8 @@ impl SchedulerRunner {
     ) -> echo_core::error::Result<Self> {
         let database = store.database().clone();
         let scope_id = store.scope_id().to_string();
-        let definitions = SqliteDefinitionStore::open(&database, scope_id)?;
+        let definitions =
+            SqliteDefinitionStore::open_with_tables(&database, scope_id, store.tables)?;
         let mut cron_store = CronTaskStore::from_store(Arc::new(definitions.clone()));
         // `with_path` shares mutation ownership/health by path. Every
         // in-memory SQLite database reports the same ":memory:" path, so

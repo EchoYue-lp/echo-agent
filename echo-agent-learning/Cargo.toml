@@ -160,6 +160,10 @@ name = "database_development"
 required-features = ["database"]
 
 [[example]]
+name = "execution_receipts"
+required-features = ["sqlite"]
+
+[[example]]
 name = "business_storage_injection"
 required-features = ["sqlite"]
 

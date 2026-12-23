@@ -69,3 +69,13 @@ kernel can be defined without product coupling.
 See [ADR 0014](../adr/0014-framework-capability-placement.md) for the decision
 record, [ADR 0015](../adr/0015-keyed-execution-admission.md) for keyed admission,
 and the cross-repository candidate audit.
+
+## Execution receipts and replay
+
+The application captures the original scope, permissions, and business identifiers. The framework manages admission, physical work, cancellation, and settlement. Cancellation records a request. A command still needs process termination and drained pipes. A streaming model call needs EOF. Recovery cancels unstarted work and retains `unknown` for started work without a terminal receipt.
+
+With the `sqlite` feature, bind `echo_agent::sqlite::SqliteExecutionStore` to the existing database after registering `ensure_execution_schema`. Use the command and tool APIs for their typed observations. Only an exclusive recovery owner may call `reconcile_after_restart`. Reopening a handle in the same process does not establish owner loss.
+
+For replay, read the generation, committed head, retained range, and selected rows in one snapshot. Use `execution::replay::StreamSnapshot::select` to choose the range, then check actual positions using `ReplayWindow::verify`. The existing journal remains the only event source.
+
+Run `cargo run -p echo-agent-learning --features sqlite --example execution_receipts --locked` to exercise cancellation, binary reads, and idempotent completion without external services.

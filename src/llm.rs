@@ -82,9 +82,9 @@ pub use echo_core::llm::capabilities::{
     infer_context_window, resolve_thinking_profile,
 };
 pub use echo_core::llm::{
-    ChatChunk, ChatRequest, ChatResponse, LlmApiProtocol, LlmClient, LlmTimeouts,
-    ModelInputModality, SimpleChatOptions, ThinkingConfig, ThinkingLevel, ThinkingProtocol,
-    ToolChoice,
+    AdmittedLlmClient, ChatChunk, ChatRequest, ChatResponse, LlmApiProtocol, LlmClient,
+    LlmTimeouts, ModelInputModality, SimpleChatOptions, ThinkingConfig, ThinkingLevel,
+    ThinkingProtocol, ToolChoice,
 };
 
 // Provider implementations and explicit runtime configuration.

@@ -24,6 +24,7 @@ pub mod budget;
 pub mod circuit_breaker;
 pub mod compression;
 pub mod error;
+pub mod execution;
 pub mod guard;
 pub mod hooks;
 pub mod llm;

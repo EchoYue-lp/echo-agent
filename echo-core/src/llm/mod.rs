@@ -1,5 +1,7 @@
 //! LLM client core trait and request/response types
 
+mod admission;
+pub use admission::AdmittedLlmClient;
 pub mod cache;
 pub mod capabilities;
 pub mod thinking;
@@ -410,6 +412,36 @@ pub trait LlmClient: Send + Sync {
         &self,
         request: ChatRequest,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatChunk>>>>;
+
+    /// 带有持久身份的一次非流式调用。准入代理必须在获取配额后才将身份交给实际客户端。
+    fn chat_with_attempt(
+        &self,
+        request: ChatRequest,
+        mut attempt: crate::execution::ModelAttempt,
+    ) -> BoxFuture<'_, Result<ChatResponse>> {
+        Box::pin(async move {
+            attempt.start().await?;
+            let response = self.chat(request).await;
+            admission::observe_response(attempt, response, "provider_response").await
+        })
+    }
+
+    /// 流式调用的结束凭据来自实际 EOF，不能由最后一个内容块或界面通知代替。
+    fn chat_stream_with_attempt(
+        &self,
+        request: ChatRequest,
+        mut attempt: crate::execution::ModelAttempt,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<ChatChunk>>>> {
+        Box::pin(async move {
+            attempt.start().await?;
+            match self.chat_stream(request).await {
+                Ok(stream) => Ok(admission::observe_stream(attempt, stream)),
+                Err(error) => {
+                    admission::observe_response(attempt, Err(error), "provider_stream_error").await
+                }
+            }
+        })
+    }
 
     /// Convenience helper for simple text-only calls.
     ///

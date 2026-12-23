@@ -9,6 +9,7 @@ pub mod pagination;
 pub mod permission;
 pub mod search;
 pub mod skill;
+pub mod tool_execution;
 
 pub use native_execution::{NativeExecutionAdmissionError, NativeExecutionResourceAdmission};
 
@@ -167,7 +168,7 @@ impl ToolFailure {
                 | ToolFailureCategory::Timeout
                 | ToolFailureCategory::Transient
         ) && self.recovery == ToolRecoveryAction::Retry
-            && (self.side_effect == ToolSideEffect::None || self.idempotency_key.is_some())
+            && self.side_effect == ToolSideEffect::None
     }
 
     /// Conservatively classify framework execution errors.
@@ -1647,6 +1648,12 @@ impl std::fmt::Debug for ExternalRunContext {
 /// validate that invocation and install host task-local state only while the
 /// original future is polled. It grants no new execution or approval authority.
 pub trait ToolExecutionScope: Send + Sync {
+    /// 本次调用已捕获的持久执行作用域。只传入原始数据库绑定，不依赖任务局部状态。
+    /// 独立宿主未配置持久化时保持原行为。
+    fn model_execution_scope(&self) -> Option<crate::execution::ExecutionScope> {
+        None
+    }
+
     /// Receive the original managed transcript producer's live session identity.
     fn pin_conversation_authority(
         &self,
@@ -2198,6 +2205,11 @@ mod tool_context_tests {
 
         assert!(!permanent.allows_automatic_retry());
         assert!(!partial.allows_automatic_retry());
+        let uncertain = ToolFailure::new(ToolFailureCategory::Transient)
+            .with_idempotency_key("key")
+            .with_side_effect(ToolSideEffect::Possible)
+            .retryable();
+        assert!(!uncertain.allows_automatic_retry());
     }
 
     // ── stage4 P4.1: cache_user_id single-source ────────────────────────────

@@ -22,7 +22,7 @@
 use super::cron_task::{
     CronTask, CronTaskEdit, CronTaskStatus, LastRunUpdate, STORE_KEY, STORE_NAMESPACE,
 };
-use super::schedule_sqlite::ensure_schedule_schema;
+use super::schedule_sqlite::SqliteScheduleTables;
 use super::schedule_store::{ScheduleOccurrenceDraft, definition_generation};
 use chrono::{DateTime, SecondsFormat, Utc};
 use echo_core::error::{MemoryError, ReactError, Result as EchoResult};
@@ -248,15 +248,19 @@ struct DefinitionRow {
 }
 
 fn select_definition_row(
+    tables: SqliteScheduleTables,
     connection: &Connection,
     scope: &str,
     schedule_id: &str,
 ) -> Result<Option<DefinitionRow>, DefinitionError> {
     let raw = connection
         .query_row(
-            "SELECT schedule_id, generation, revision, enabled, retired, payload_content_id
-               FROM echo_agent_schedule
+            &format!(
+                "SELECT schedule_id, generation, revision, enabled, retired, payload_content_id
+               FROM {}
               WHERE scope_id = ?1 AND schedule_id = ?2",
+                tables.definition
+            ),
             params![scope, schedule_id],
             |row| {
                 Ok((
@@ -327,6 +331,7 @@ fn decode_definition_task(
 }
 
 fn write_definition_row(
+    tables: SqliteScheduleTables,
     connection: &Connection,
     scope: &str,
     task: &CronTask,
@@ -344,7 +349,7 @@ fn write_definition_row(
     };
     connection
         .execute(
-            "INSERT INTO echo_agent_schedule
+            &format!("INSERT INTO {}
                 (scope_id, schedule_id, generation, revision, enabled, retired, next_due_at, payload_content_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(scope_id, schedule_id) DO UPDATE SET
@@ -353,7 +358,7 @@ fn write_definition_row(
                 enabled = excluded.enabled,
                 retired = excluded.retired,
                 next_due_at = excluded.next_due_at,
-                payload_content_id = excluded.payload_content_id",
+                payload_content_id = excluded.payload_content_id", tables.definition),
             params![
                 scope,
                 task.id,
@@ -370,27 +375,30 @@ fn write_definition_row(
 }
 
 fn load_definition(
+    tables: SqliteScheduleTables,
     connection: &Connection,
     scope: &str,
     schedule_id: &str,
 ) -> Result<Option<CronTask>, DefinitionError> {
-    let row = select_definition_row(connection, scope, schedule_id)?;
+    let row = select_definition_row(tables, connection, scope, schedule_id)?;
     row.filter(|row| !row.retired)
         .map(|row| decode_definition_task(connection, &row))
         .transpose()
 }
 
 fn list_definitions(
+    tables: SqliteScheduleTables,
     connection: &Connection,
     scope: &str,
 ) -> Result<Vec<CronTask>, DefinitionError> {
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT schedule_id, generation, revision, enabled, retired, payload_content_id
-               FROM echo_agent_schedule
+               FROM {}
               WHERE scope_id = ?1 AND retired = 0
               ORDER BY schedule_id",
-        )
+            tables.definition
+        ))
         .map_err(backend)?;
     let mut rows = statement.query(params![scope]).map_err(backend)?;
     let mut tasks = Vec::new();
@@ -410,6 +418,7 @@ fn list_definitions(
 }
 
 fn run_definition_change<T, H>(
+    tables: SqliteScheduleTables,
     tx: &Transaction<'_>,
     scope: &str,
     change: DefinitionChange,
@@ -439,7 +448,7 @@ where
             if !task.validate_timezone() {
                 return Err(DefinitionError::InvalidTimezone);
             }
-            let existing = select_definition_row(tx, scope, &task.id)?;
+            let existing = select_definition_row(tables, tx, scope, &task.id)?;
             if let Some(row) = existing.as_ref().filter(|row| !row.retired) {
                 return Err(DefinitionError::AlreadyExists {
                     schedule_id: task.id.clone(),
@@ -461,7 +470,7 @@ where
             // The candidate row is written before the host callback so a host
             // foreign key to the definition row is satisfiable in this same
             // transaction; everything still rolls back together.
-            write_definition_row(tx, scope, &task, revision, false, next_due)?;
+            write_definition_row(tables, tx, scope, &task, revision, false, next_due)?;
             ensure_not_cancelled(cancel)?;
             let (_host_change, host) = apply(tx, scope, None, Some(&task))?;
             ensure_not_cancelled(cancel)?;
@@ -482,7 +491,8 @@ where
                     "expected definition id must not be empty".into(),
                 ));
             }
-            let row = select_definition_row(tx, scope, &expected.id)?.filter(|row| !row.retired);
+            let row =
+                select_definition_row(tables, tx, scope, &expected.id)?.filter(|row| !row.retired);
             let Some(row) = row else {
                 return Err(DefinitionError::NotFound {
                     schedule_id: expected.id.clone(),
@@ -537,7 +547,7 @@ where
                 })?;
                 proposed.control_revision = next_revision;
                 let next_due = due_for(&proposed, now);
-                write_definition_row(tx, scope, &proposed, next_revision, false, next_due)?;
+                write_definition_row(tables, tx, scope, &proposed, next_revision, false, next_due)?;
                 ensure_not_cancelled(cancel)?;
                 let (_host_change, host) = apply(tx, scope, Some(&before), Some(&proposed))?;
                 ensure_not_cancelled(cancel)?;
@@ -573,7 +583,7 @@ where
             let mut current = before;
             current.control_revision = next_revision;
             let next_due = due_for(&current, now);
-            write_definition_row(tx, scope, &current, next_revision, false, next_due)?;
+            write_definition_row(tables, tx, scope, &current, next_revision, false, next_due)?;
             Ok(DefinitionReceipt {
                 previous: Some(previous),
                 current: Some(current),
@@ -587,7 +597,8 @@ where
                     "expected definition id must not be empty".into(),
                 ));
             }
-            let row = select_definition_row(tx, scope, &expected.id)?.filter(|row| !row.retired);
+            let row =
+                select_definition_row(tables, tx, scope, &expected.id)?.filter(|row| !row.retired);
             let Some(row) = row else {
                 return Err(DefinitionError::NotFound {
                     schedule_id: expected.id.clone(),
@@ -615,7 +626,7 @@ where
             retired.status = CronTaskStatus::Disabled;
             // Keep the row (and its occurrence foreign keys); only retirement
             // facts change. The generation stays the same for history lookup.
-            write_definition_row(tx, scope, &retired, next_revision, true, None)?;
+            write_definition_row(tables, tx, scope, &retired, next_revision, true, None)?;
             Ok(DefinitionReceipt {
                 previous: Some(before),
                 current: None,
@@ -627,12 +638,14 @@ where
 }
 
 fn update_last_run_in_tx(
+    tables: SqliteScheduleTables,
     tx: &Transaction<'_>,
     scope: &str,
     expected: &CronTask,
     result: &str,
 ) -> Result<LastRunUpdate, DefinitionError> {
-    let Some(row) = select_definition_row(tx, scope, &expected.id)?.filter(|row| !row.retired)
+    let Some(row) =
+        select_definition_row(tables, tx, scope, &expected.id)?.filter(|row| !row.retired)
     else {
         return Ok(LastRunUpdate::Superseded);
     };
@@ -644,9 +657,12 @@ fn update_last_run_in_tx(
     task.last_result = Some(result.chars().take(500).collect());
     let payload_content_id = put_json(tx, CODEC_JSON, &task).map_err(backend)?;
     tx.execute(
-        "UPDATE echo_agent_schedule
+        &format!(
+            "UPDATE {}
             SET payload_content_id = ?1
           WHERE scope_id = ?2 AND schedule_id = ?3 AND retired = 0",
+            tables.definition
+        ),
         params![payload_content_id, scope, expected.id],
     )
     .map_err(backend)?;
@@ -661,6 +677,7 @@ fn update_last_run_in_tx(
 /// explicit full-read entry point used for startup/reload.
 #[derive(Clone)]
 pub struct SqliteDefinitionStore {
+    tables: SqliteScheduleTables,
     database: SqliteDatabase,
     scope_id: String,
 }
@@ -668,14 +685,24 @@ pub struct SqliteDefinitionStore {
 impl SqliteDefinitionStore {
     /// Open the row-level definition store for one explicit business scope.
     pub fn open(database: &SqliteDatabase, scope_id: impl Into<String>) -> EchoResult<Self> {
+        Self::open_with_tables(database, scope_id, SqliteScheduleTables::DEFAULT)
+    }
+
+    /// 与触发实例在同一组表上执行定义变更和 CAS。
+    pub fn open_with_tables(
+        database: &SqliteDatabase,
+        scope_id: impl Into<String>,
+        tables: SqliteScheduleTables,
+    ) -> EchoResult<Self> {
         let scope_id = scope_id.into();
         if scope_id.is_empty() {
             return Err(ReactError::Other(
                 "scheduler definition scope must not be empty".into(),
             ));
         }
-        ensure_schedule_schema(database)?;
+        tables.ensure(database)?;
         Ok(Self {
+            tables,
             database: database.clone(),
             scope_id,
         })
@@ -694,7 +721,12 @@ impl SqliteDefinitionStore {
     /// Read one current (non-retired) definition row.
     pub fn load(&self, schedule_id: &str) -> Result<Option<CronTask>, DefinitionError> {
         let outcome = self.database.read_blocking(None, |connection| {
-            Ok::<_, ReactError>(load_definition(connection, &self.scope_id, schedule_id))
+            Ok::<_, ReactError>(load_definition(
+                self.tables,
+                connection,
+                &self.scope_id,
+                schedule_id,
+            ))
         });
         match outcome {
             Ok(inner) => inner,
@@ -705,7 +737,7 @@ impl SqliteDefinitionStore {
     /// Read every current (non-retired) definition. Startup and reload only.
     pub fn list(&self) -> Result<Vec<CronTask>, DefinitionError> {
         let outcome = self.database.read_blocking(None, |connection| {
-            Ok::<_, ReactError>(list_definitions(connection, &self.scope_id))
+            Ok::<_, ReactError>(list_definitions(self.tables, connection, &self.scope_id))
         });
         match outcome {
             Ok(inner) => inner,
@@ -729,7 +761,7 @@ impl SqliteDefinitionStore {
         let expected = expected.clone();
         let result = result.to_string();
         let outcome = self.database.transaction_blocking(None, |transaction| {
-            match update_last_run_in_tx(transaction, &scope, &expected, &result) {
+            match update_last_run_in_tx(self.tables, transaction, &scope, &expected, &result) {
                 Ok(update) => Ok(update),
                 Err(error) => {
                     if let Ok(mut slot) = slot.lock() {
@@ -748,6 +780,32 @@ impl SqliteDefinitionStore {
                 None => Err(backend(error)),
             },
         }
+    }
+
+    /// 在原定义仓库的一次事务中按顺序应用多项 CAS。任一身份冲突、
+    /// 取消或语句失败回滚全部内容。提交结果未知时调用者必须查询原始身份。
+    pub fn compare_and_apply_batch(
+        &self,
+        changes: Vec<DefinitionChange>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<DefinitionReceipt<()>>, DefinitionError> {
+        let now = Utc::now();
+        self.definition_transaction(|transaction| {
+            changes
+                .into_iter()
+                .map(|change| {
+                    run_definition_change(
+                        self.tables,
+                        transaction,
+                        &self.scope_id,
+                        change,
+                        cancel,
+                        |_, _, _, _| Ok((HostChange::Unchanged, ())),
+                        now,
+                    )
+                })
+                .collect()
+        })
     }
 
     /// Apply one versioned definition change in a single `BEGIN IMMEDIATE`
@@ -775,26 +833,38 @@ impl SqliteDefinitionStore {
         ) -> Result<(HostChange, T), DefinitionError>,
     {
         let now = Utc::now();
-        let cancel = cancel.clone();
-        let typed_error: Arc<StdMutex<Option<DefinitionError>>> = Arc::new(StdMutex::new(None));
-        let slot = Arc::clone(&typed_error);
-        let scope = self.scope_id.clone();
-        let outcome = self.database.transaction_blocking(None, |transaction| {
-            match run_definition_change(transaction, &scope, change, &cancel, apply, now) {
-                Ok(receipt) => Ok(receipt),
-                Err(error) => {
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(error);
+        self.definition_transaction(|transaction| {
+            run_definition_change(
+                self.tables,
+                transaction,
+                &self.scope_id,
+                change,
+                cancel,
+                apply,
+                now,
+            )
+        })
+    }
+
+    fn definition_transaction<T>(
+        &self,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T, DefinitionError>,
+    ) -> Result<T, DefinitionError> {
+        let mut rejected = None;
+        let outcome =
+            self.database
+                .transaction_blocking(None, |transaction| match operation(transaction) {
+                    Ok(receipt) => Ok(receipt),
+                    Err(error) => {
+                        rejected = Some(error);
+                        Err(ReactError::Other(
+                            "scheduler definition change rolled back".into(),
+                        ))
                     }
-                    Err(ReactError::Other(
-                        "scheduler definition change rolled back".into(),
-                    ))
-                }
-            }
-        });
+                });
         match outcome {
             Ok(receipt) => Ok(receipt),
-            Err(error) => match typed_error.lock().ok().and_then(|mut slot| slot.take()) {
+            Err(error) => match rejected {
                 Some(typed) => Err(typed),
                 None => Err(DefinitionError::CommitOutcomeUnknown(error.to_string())),
             },

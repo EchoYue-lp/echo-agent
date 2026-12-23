@@ -15,20 +15,21 @@
 //! output buffer + `Notify::notify_waiters` fan-out).
 
 use dashmap::DashMap;
+use echo_core::execution::{CommandCellPersistence, ExecutionLease};
 use echo_core::sandbox::{
     SandboxCommand, SandboxExecutor, SandboxOutputChannel, SandboxStreamEvent,
 };
 use echo_core::tools::ToolOutputChannel;
 use echo_core::tools::artifact::{ToolOutputArtifactRef, ToolOutputArtifactWriter};
 use echo_core::tools::cell::{
-    CommandCellAdmission, CommandCellArtifactStatus, CommandCellDelta, CommandCellError,
-    CommandCellLaunchReceipt, CommandCellObservationLease, CommandCellPhase, CommandCellRegistry,
-    CommandCellRequest, CommandCellResourceAdmission, CommandCellSnapshot,
-    CommandCellTerminalCause, CommandCellWaitReason,
+    CommandCellAdmission, CommandCellArtifactStatus, CommandCellCancelReceipt, CommandCellDelta,
+    CommandCellError, CommandCellLaunchReceipt, CommandCellObservationLease, CommandCellOwner,
+    CommandCellPhase, CommandCellRegistry, CommandCellRequest, CommandCellResourceAdmission,
+    CommandCellRuntime, CommandCellSnapshot, CommandCellTerminalCause, CommandCellWaitReason,
 };
 use echo_core::utils::utf8::IncrementalUtf8Decoder;
-use futures::StreamExt;
 use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -126,6 +127,17 @@ impl CommandCellWatcher {
                 message: "command-cell watcher requires a non-empty cell_id".to_string(),
             });
         }
+        Self::validate_config(config)?;
+        let observation = registry.observe(&cell_id)?;
+        Ok(Self {
+            registry,
+            cell_id,
+            config,
+            _observation: observation,
+        })
+    }
+
+    fn validate_config(config: CommandCellWatchConfig) -> Result<(), CommandCellError> {
         if config.yield_ms == 0
             || matches!(
                 config.cancellation,
@@ -136,13 +148,7 @@ impl CommandCellWatcher {
                 message: "command-cell watcher yield budgets must be positive".to_string(),
             });
         }
-        let observation = registry.observe(&cell_id)?;
-        Ok(Self {
-            registry,
-            cell_id,
-            config,
-            _observation: observation,
-        })
+        Ok(())
     }
 
     pub fn cell_id(&self) -> &str {
@@ -155,22 +161,48 @@ impl CommandCellWatcher {
         self,
         cancel: &CancellationToken,
     ) -> std::result::Result<CommandCellTerminalObservation, CommandCellError> {
+        Self::drain(self.registry.as_ref(), &self.cell_id, self.config, cancel).await
+    }
+
+    /// 使用宿主在打开执行闸门前取得的观察租约。排空后，原租约仍由宿主保有，
+    /// 直到投影成功或交给明确的失败处理路径。
+    pub async fn drain_retained(
+        registry: &dyn CommandCellRegistry,
+        observation: &mut CommandCellObservationLease,
+        config: CommandCellWatchConfig,
+    ) -> Result<CommandCellTerminalObservation, CommandCellError> {
+        Self::validate_config(config)?;
+        Self::drain(
+            registry,
+            observation.cell_id(),
+            config,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn drain(
+        registry: &dyn CommandCellRegistry,
+        cell_id: &str,
+        config: CommandCellWatchConfig,
+        cancel: &CancellationToken,
+    ) -> Result<CommandCellTerminalObservation, CommandCellError> {
         let mut cursor = 0_u64;
         let mut excerpt = String::new();
         let mut output_elided = false;
         let mut cancellation_observed = false;
         loop {
-            let yield_ms = match (cancellation_observed, self.config.cancellation) {
+            let yield_ms = match (cancellation_observed, config.cancellation) {
                 (true, CommandCellWatchCancellation::DrainToTerminal { yield_ms }) => yield_ms,
-                _ => self.config.yield_ms,
+                _ => config.yield_ms,
             };
             let delta = if cancellation_observed {
-                self.registry.wait(&self.cell_id, cursor, yield_ms).await?
+                registry.wait(cell_id, cursor, yield_ms).await?
             } else {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        match self.config.cancellation {
+                        match config.cancellation {
                             CommandCellWatchCancellation::Return => {
                                 return Err(CommandCellError::Cancelled);
                             }
@@ -180,13 +212,22 @@ impl CommandCellWatcher {
                             }
                         }
                     }
-                    delta = self.registry.wait(&self.cell_id, cursor, yield_ms) => delta?,
+                    delta = registry.wait(cell_id, cursor, yield_ms) => delta?,
                 }
             };
-            append_excerpt_tail(&mut excerpt, &delta.new_output, self.config.excerpt_chars);
+            if delta.snapshot.cell_id != cell_id
+                || delta.next_cursor < cursor
+                || delta.next_cursor > delta.snapshot.total_output_bytes
+                || (delta.next_cursor == cursor && cursor < delta.snapshot.total_output_bytes)
+            {
+                return Err(CommandCellError::Runtime {
+                    message: "invalid command-cell stream identity or output cursor".into(),
+                });
+            }
+            append_excerpt_tail(&mut excerpt, &delta.new_output, config.excerpt_chars);
             output_elided |= delta.output_elided;
             cursor = delta.next_cursor;
-            if !delta.snapshot.phase.is_terminal() || cursor < delta.snapshot.total_output_bytes {
+            if !delta.is_drained() {
                 continue;
             }
             return Ok(CommandCellTerminalObservation {
@@ -323,6 +364,9 @@ pub struct CommandCellHandle {
     cell_id: String,
     name: String,
     access_scope: Option<String>,
+    owner: CommandCellOwner,
+    /// 取消与进入最后一次持久化之间的线性化点。
+    cancellation: Mutex<CancellationState>,
     /// Terminal-phase + exit code (write-once at completion).
     state: RwLock<CellState>,
     /// Tail-retained output; std Mutex (short critical sections, no await).
@@ -350,6 +394,12 @@ pub struct CommandCellHandle {
     artifact_finalize_hook: Mutex<Option<Arc<TestArtifactFinalizeHook>>>,
 }
 
+#[derive(Default)]
+struct CancellationState {
+    requested: bool,
+    completing: bool,
+}
+
 #[cfg(test)]
 struct TestArtifactFinalizeHook {
     entered: Notify,
@@ -357,6 +407,37 @@ struct TestArtifactFinalizeHook {
 }
 
 impl CommandCellHandle {
+    fn request_cancel(&self) -> CommandCellCancelReceipt {
+        let mut state = self
+            .cancellation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.completing || self.is_terminal() {
+            return CommandCellCancelReceipt::AlreadyTerminal;
+        }
+        if state.requested {
+            return CommandCellCancelReceipt::AlreadyRequested;
+        }
+        state.requested = true;
+        drop(state);
+        self.cancel.cancel();
+        CommandCellCancelReceipt::Requested
+    }
+
+    fn close_cancellation(&self) -> bool {
+        let mut state = self
+            .cancellation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.completing = true;
+        state.requested
+    }
+    fn cancel_requested(&self) -> bool {
+        self.cancellation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .requested
+    }
     /// Whether the cell has reached a terminal phase (sync, lock-free).
     fn is_terminal(&self) -> bool {
         self.terminal_flag.load(Ordering::Acquire)
@@ -378,7 +459,10 @@ impl CommandCellHandle {
 
     /// Non-blocking snapshot (state + output counters).
     async fn snapshot(&self) -> CommandCellSnapshot {
-        let state = self.current_state().await;
+        self.snapshot_with_state(self.current_state().await)
+    }
+
+    fn snapshot_with_state(&self, state: CellState) -> CommandCellSnapshot {
         let output = self
             .output
             .lock()
@@ -531,6 +615,8 @@ pub struct BackgroundCommandManager {
     shutdown: CancellationToken,
     shutting_down: AtomicBool,
     tasks: TaskTracker,
+    /// 只保留首个未能落盘的终态。命令不重跑，关停也不能报告成功。
+    persistence_failure: Arc<std::sync::OnceLock<CommandCellError>>,
 }
 
 impl Default for BackgroundCommandManager {
@@ -563,6 +649,7 @@ impl BackgroundCommandManager {
             shutdown: CancellationToken::new(),
             shutting_down: AtomicBool::new(false),
             tasks: TaskTracker::new(),
+            persistence_failure: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -623,6 +710,25 @@ impl BackgroundCommandManager {
         request: CommandCellRequest,
         access_scope: Option<String>,
     ) -> std::result::Result<CommandCellReservation, CommandCellError> {
+        self.prepare(request, access_scope, None).await
+    }
+
+    /// 交给同一监督任务保存原始接纳和物理结算。产品投影在准备与启动之间提交。
+    pub async fn prepare_persisted(
+        &self,
+        request: CommandCellRequest,
+        access_scope: Option<String>,
+        store: Arc<dyn CommandCellPersistence>,
+    ) -> Result<CommandCellReservation, CommandCellError> {
+        self.prepare(request, access_scope, Some(store)).await
+    }
+
+    async fn prepare(
+        &self,
+        request: CommandCellRequest,
+        access_scope: Option<String>,
+        store: Option<Arc<dyn CommandCellPersistence>>,
+    ) -> Result<CommandCellReservation, CommandCellError> {
         self.validate_request(&request)?;
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|error| CommandCellError::Runtime {
@@ -709,6 +815,8 @@ impl BackgroundCommandManager {
             cell_id: cell_id.clone(),
             name,
             access_scope,
+            owner: request.owner,
+            cancellation: Mutex::default(),
             state: RwLock::new(CellState {
                 phase: CommandCellPhase::Prepared,
                 exit_code: None,
@@ -766,13 +874,28 @@ impl BackgroundCommandManager {
             max_retained: self.config.max_retained_output_bytes,
         };
         let (action_tx, action_rx) = oneshot::channel();
-        self.cells.insert(cell_id.clone(), handle.clone());
+        let (prepared_tx, prepared_rx) = oneshot::channel();
+        let persistence_failure = self.persistence_failure.clone();
         let execution = self.execution.clone();
         let cells = self.cells.clone();
         let terminal_history = self.config.max_terminal_history;
         let shutdown = self.shutdown.clone();
         drop(self.tasks.spawn_on(
             async move {
+                // 接纳写入归监督任务持有。调用方在 SQLite 提交期间退出时，
+                // 闸门自动关闭，仍由原任务结算，绝不启动一个失去接收者的进程。
+                let persistence = match store {
+                    Some(store) => match PersistentCell::prepare(store, &handle).await {
+                        Ok(record) => Some(record),
+                        Err(error) => {
+                            let _ = prepared_tx.send(Err(error));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                cells.insert(handle.cell_id.clone(), handle.clone());
+                let _ = prepared_tx.send(Ok(()));
                 supervise_prepared_cell(
                     handle,
                     execution,
@@ -781,11 +904,24 @@ impl BackgroundCommandManager {
                     shutdown,
                     cells,
                     terminal_history,
+                    persistence,
+                    persistence_failure,
                 )
                 .await;
             },
             &runtime,
         ));
+        drop(_admission);
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return Err(CommandCellError::Shutdown),
+            _ = request_cancelled(request.admission.cancel.as_ref()) => return Err(CommandCellError::Cancelled),
+            _ = admission_deadline_elapsed(request.admission.deadline) => return Err(CommandCellError::CapacityDeadline),
+            _ = tokio::time::sleep_until(deadline) => return Err(CommandCellError::CapacityDeadline),
+            response = prepared_rx => response.map_err(|_| CommandCellError::Runtime {
+                message: "command-cell admission owner lost before its receipt".into(),
+            })??,
+        }
 
         Ok(CommandCellReservation {
             manager_id: self.manager_id,
@@ -909,6 +1045,59 @@ impl BackgroundCommandManager {
         }
         Ok(())
     }
+
+    /// 停止接纳并广播取消。异步 shutdown 会在登记闸门关闭后等待原监督者。
+    pub fn begin_shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.shutdown.cancel();
+        self.execution.close();
+        self.tracked.close();
+        for entry in self.cells.iter() {
+            entry.request_cancel();
+            entry.notify.notify_waiters();
+        }
+    }
+
+    /// 与启动时的不透明访问作用域同时核对。调用方无需先查询再按裸 ID 停止。
+    pub fn cancel_in_scope(
+        &self,
+        cell_id: &str,
+        scope: &str,
+    ) -> Result<CommandCellCancelReceipt, CommandCellError> {
+        self.cancel_matching(cell_id, |handle| {
+            handle.access_scope.as_deref() == Some(scope)
+        })
+    }
+
+    fn cancel_matching(
+        &self,
+        cell_id: &str,
+        matches: impl FnOnce(&CommandCellHandle) -> bool,
+    ) -> Result<CommandCellCancelReceipt, CommandCellError> {
+        self.cells
+            .get(cell_id)
+            .filter(|entry| matches(entry))
+            .map(|entry| entry.request_cancel())
+            .ok_or_else(|| CommandCellError::NotFound {
+                cell_id: cell_id.to_owned(),
+            })
+    }
+}
+
+impl CommandCellRuntime for BackgroundCommandManager {
+    fn cancel(
+        &self,
+        cell_id: &str,
+        expected_owner: &CommandCellOwner,
+    ) -> BoxFuture<'_, Result<CommandCellCancelReceipt, CommandCellError>> {
+        let expected_owner = expected_owner.clone();
+        let cell_id = cell_id.to_owned();
+        Box::pin(
+            async move { self.cancel_matching(&cell_id, |handle| handle.owner == expected_owner) },
+        )
+    }
 }
 
 /// Single-use gate for one validated and published command cell.
@@ -1028,6 +1217,11 @@ impl CommandCellRegistry for BackgroundCommandManager {
             // the lookup/prune race. Dropping `_lease` acknowledges this wait
             // round and immediately re-runs bounded terminal retention.
             let (handle, _lease) = self.acquire_waiter_lease(&cell_id)?;
+            let deadline = Instant::now()
+                .checked_add(Duration::from_millis(yield_ms))
+                .ok_or_else(|| CommandCellError::Validation {
+                    message: "command-cell wait budget overflow".into(),
+                })?;
 
             loop {
                 // 先注册 waiter 再快照: 否则 snapshot 与 await 之间的
@@ -1069,7 +1263,7 @@ impl CommandCellRegistry for BackgroundCommandManager {
                     .await);
                 }
 
-                match tokio::time::timeout(Duration::from_millis(yield_ms), notified).await {
+                match tokio::time::timeout_at(deadline, notified).await {
                     Ok(()) => continue,
                     Err(_) => {
                         // yield 超时: 重读一次快照(与唤醒可能竞争, 以最后读取为准)。
@@ -1113,20 +1307,19 @@ impl CommandCellRegistry for BackgroundCommandManager {
     }
 
     fn stop(&self, cell_id: &str) -> bool {
-        match self.cells.get(cell_id) {
-            Some(entry) => {
-                entry.value().cancel.cancel();
-                true
-            }
-            None => false,
-        }
+        self.cancel_matching(cell_id, |_| true).is_ok()
     }
 
     fn list(&self) -> BoxFuture<'_, Vec<CommandCellSnapshot>> {
         Box::pin(async move {
-            let mut snapshots = Vec::with_capacity(self.cells.len());
-            for entry in self.cells.iter() {
-                snapshots.push(entry.value().snapshot().await);
+            let handles: Vec<_> = self
+                .cells
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect();
+            let mut snapshots = Vec::with_capacity(handles.len());
+            for handle in handles {
+                snapshots.push(handle.snapshot().await);
             }
             snapshots
         })
@@ -1135,33 +1328,18 @@ impl CommandCellRegistry for BackgroundCommandManager {
     fn shutdown(&self) -> BoxFuture<'_, std::result::Result<(), CommandCellError>> {
         Box::pin(async move {
             let _admission = self.admission.lock().await;
-            if !self.shutting_down.swap(true, Ordering::AcqRel) {
-                self.shutdown.cancel();
-                self.execution.close();
-                self.tracked.close();
-                for entry in self.cells.iter() {
-                    entry.value().cancel.cancel();
-                    entry.value().notify.notify_waiters();
-                }
-                self.tasks.close();
-            }
+            self.begin_shutdown();
+            self.tasks.close();
             drop(_admission);
             self.tasks.wait().await;
-            Ok(())
+            self.persistence_failure.get().cloned().map_or(Ok(()), Err)
         })
     }
 }
 
 impl Drop for BackgroundCommandManager {
     fn drop(&mut self) {
-        self.shutting_down.store(true, Ordering::Release);
-        self.shutdown.cancel();
-        self.execution.close();
-        self.tracked.close();
-        for entry in self.cells.iter() {
-            entry.value().cancel.cancel();
-            entry.value().notify.notify_waiters();
-        }
+        self.begin_shutdown();
         self.tasks.close();
     }
 }
@@ -1173,11 +1351,102 @@ async fn request_cancelled(cancel: Option<&Arc<CancellationToken>>) {
     }
 }
 
+fn request_is_cancelled(cancel: Option<&Arc<CancellationToken>>) -> bool {
+    cancel.is_some_and(|token| token.is_cancelled())
+}
+
 /// Resolves when an admission-only budget elapses; never resolves without one.
 async fn admission_deadline_elapsed(deadline: Option<std::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(Instant::from_std(deadline)).await,
         None => std::future::pending().await,
+    }
+}
+
+/// 存储和原始租约只由监督任务持有。历史缓存不延长数据库句柄的生命周期。
+#[derive(Clone)]
+struct PersistentCell {
+    store: Arc<dyn CommandCellPersistence>,
+    lease: ExecutionLease,
+}
+
+fn persistence_error(error: impl std::fmt::Display) -> CommandCellError {
+    CommandCellError::Runtime {
+        message: format!("command-cell persistence: {error}"),
+    }
+}
+
+impl PersistentCell {
+    async fn prepare(
+        store: Arc<dyn CommandCellPersistence>,
+        handle: &CommandCellHandle,
+    ) -> Result<Self, CommandCellError> {
+        let id = handle.cell_id.clone();
+        let parent = handle.owner.execution_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let lease = store
+                .prepare_cell(&id, parent.as_deref())
+                .map_err(persistence_error)?;
+            if lease.execution_id != id
+                || lease.kind != echo_core::execution::ExecutionKind::CommandCell
+            {
+                return Err(persistence_error("wrong command-cell admission receipt"));
+            }
+            Ok(Self { store, lease })
+        })
+        .await
+        .map_err(persistence_error)?
+    }
+
+    async fn write(
+        &self,
+        action: impl FnOnce(
+            &dyn CommandCellPersistence,
+            &ExecutionLease,
+        ) -> echo_core::error::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<(), CommandCellError> {
+        let record = self.clone();
+        tokio::task::spawn_blocking(move || action(record.store.as_ref(), &record.lease))
+            .await
+            .map_err(persistence_error)?
+            .map_err(persistence_error)
+    }
+
+    async fn cancel(&self) -> Result<(), CommandCellError> {
+        self.write(|store, lease| store.cancel_cell(lease)).await
+    }
+
+    async fn finish(
+        &self,
+        snapshot: echo_core::execution::CommandCellCompletion,
+        mut cancel_pending: bool,
+    ) -> Result<(), CommandCellError> {
+        // 仅重试原租约和相同的回执。绝不重新打开启动闸门。
+        let mut delay = Duration::from_millis(10);
+        let mut attempt = 1_u8;
+        loop {
+            let terminal = snapshot.clone();
+            let result = async {
+                if cancel_pending {
+                    self.cancel().await?;
+                    cancel_pending = false;
+                }
+                self.write(move |store, lease| store.finish_observed(lease, &terminal))
+                    .await
+            }
+            .await;
+            match result {
+                Err(error) if attempt < 3 => {
+                    tracing::warn!(%error, attempt, "retrying original cell receipt");
+                    attempt = attempt.saturating_add(1);
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -1190,10 +1459,13 @@ async fn supervise_prepared_cell(
     shutdown: CancellationToken,
     cells: Arc<DashMap<String, Arc<CommandCellHandle>>>,
     terminal_history: usize,
+    persistence: Option<PersistentCell>,
+    persistence_failure: Arc<std::sync::OnceLock<CommandCellError>>,
 ) {
     let _resource_guards = run_spec.resource_guards.clone();
     let deadline = run_spec.deadline;
     let owner_cancel = run_spec.owner_cancel.clone();
+    let mut cancel_saved = false;
     let mut outcome = tokio::select! {
         biased;
         _ = shutdown.cancelled() => CellOutcome::cancelled(),
@@ -1211,7 +1483,31 @@ async fn supervise_prepared_cell(
                 };
                 handle.notify.notify_waiters();
                 let _ = started.send(());
-                run_cell(handle.clone(), execution, run_spec).await
+                let runner = std::panic::AssertUnwindSafe(run_cell(
+                    handle.clone(), execution, run_spec, persistence.as_ref(),
+                )).catch_unwind();
+                tokio::pin!(runner);
+                let result = if let Some(record) = persistence.as_ref() {
+                    tokio::select! {
+                        outcome = &mut runner => outcome,
+                        _ = cancellation_requested(&handle.cancel, owner_cancel.as_ref()) => {
+                            // 外部取消与原生 timeout 使用同一 backend token。
+                            // 仅前者写取消请求，原 runner 继续排空物理执行。
+                            if handle.cancel_requested() || request_is_cancelled(owner_cancel.as_ref()) {
+                                let (outcome, request) = tokio::join!(runner, record.cancel());
+                                cancel_saved = request.is_ok();
+                                outcome
+                            } else {
+                                runner.await
+                            }
+                        }
+                    }
+                } else {
+                    runner.await
+                };
+                result.unwrap_or_else(|_| CellOutcome::runtime_failure(
+                    CommandCellTerminalCause::WaitFailed, "command-cell execution owner lost".into()
+                ))
             }
             Ok(PreparedCellAction::Abort(message)) => CellOutcome::runtime_failure(
                 CommandCellTerminalCause::LaunchFailed,
@@ -1247,12 +1543,63 @@ async fn supervise_prepared_cell(
         | ArtifactFinalizeOutcome::Shutdown
         | ArtifactFinalizeOutcome::Cancelled => {}
     }
-    *handle.state.write().await = CellState {
+    let cancellation = handle.close_cancellation()
+        || request_is_cancelled(owner_cancel.as_ref())
+        || outcome.cause == CommandCellTerminalCause::Cancelled;
+    let mut terminal = CellState {
         phase: outcome.phase,
         exit_code: outcome.exit_code,
         terminal_cause: Some(outcome.cause),
         terminal_message: outcome.message,
     };
+    if let Some(record) = persistence {
+        let snapshot = handle.snapshot_with_state(terminal.clone());
+        let output_excerpt = {
+            let mut excerpt = String::new();
+            let output = handle
+                .output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let limit = CommandCellWatchConfig::default().excerpt_chars;
+            let start = output
+                .retained
+                .len()
+                .saturating_sub(limit.saturating_mul(4));
+            let tail = output.retained.get(start..).unwrap_or_default();
+            append_excerpt_tail(&mut excerpt, &String::from_utf8_lossy(tail), limit);
+            excerpt
+        };
+        let policy = echo_core::utils::retention::ContentRetentionPolicy {
+            max_string_chars: 1_200,
+            ..Default::default()
+        };
+        let mut snapshot = snapshot;
+        snapshot.name = policy.sanitize_text(&snapshot.name);
+        snapshot.terminal_message = snapshot
+            .terminal_message
+            .as_deref()
+            .map(|v| policy.sanitize_text(v));
+        snapshot.artifact_message = snapshot
+            .artifact_message
+            .as_deref()
+            .map(|v| policy.sanitize_text(v));
+        let receipt = echo_core::execution::CommandCellCompletion {
+            snapshot,
+            output_excerpt: policy.sanitize_text(&output_excerpt),
+            signal: outcome.signal,
+        };
+        if let Err(error) = record.finish(receipt, cancellation && !cancel_saved).await {
+            tracing::error!(cell_id=%handle.cell_id, %error, "command-cell receipt remains unconfirmed");
+            terminal.phase = CommandCellPhase::Failed;
+            terminal.terminal_cause = Some(CommandCellTerminalCause::WaitFailed);
+            terminal.terminal_message = Some(format!(
+                "{} receipt unconfirmed: {error}",
+                outcome.cause.as_str()
+            ));
+            let _ = persistence_failure.set(error);
+        }
+    }
+    *handle.state.write().await = terminal;
     handle.terminal_flag.store(true, Ordering::Release);
     handle.release_product_resource_if_settled();
     handle.notify.notify_waiters();
@@ -1288,6 +1635,7 @@ struct CellRunSpec {
 
 #[derive(Debug)]
 struct CellOutcome {
+    signal: Option<i32>,
     phase: CommandCellPhase,
     exit_code: Option<i32>,
     cause: CommandCellTerminalCause,
@@ -1297,6 +1645,7 @@ struct CellOutcome {
 impl CellOutcome {
     fn exited(exit_code: Option<i32>, success: bool) -> Self {
         Self {
+            signal: None,
             phase: if success {
                 CommandCellPhase::Succeeded
             } else {
@@ -1310,6 +1659,7 @@ impl CellOutcome {
 
     fn timed_out() -> Self {
         Self {
+            signal: None,
             phase: CommandCellPhase::Failed,
             exit_code: None,
             cause: CommandCellTerminalCause::TimedOut,
@@ -1319,11 +1669,23 @@ impl CellOutcome {
 
     fn cancelled() -> Self {
         Self {
+            signal: None,
             phase: CommandCellPhase::Cancelled,
             exit_code: None,
             cause: CommandCellTerminalCause::Cancelled,
             message: None,
         }
+    }
+
+    /// 沙箱在物理清理后返回的取消原因属于终态诊断，不占 stdout 或 stderr 游标。
+    fn stopped(cause: Option<CommandCellTerminalCause>, message: String) -> Self {
+        let mut outcome = if cause == Some(CommandCellTerminalCause::TimedOut) {
+            Self::timed_out()
+        } else {
+            Self::cancelled()
+        };
+        outcome.message = Some(message);
+        outcome
     }
 
     fn runtime_failure(cause: CommandCellTerminalCause, message: String) -> Self {
@@ -1333,6 +1695,7 @@ impl CellOutcome {
             CommandCellPhase::Failed
         };
         Self {
+            signal: None,
             phase,
             exit_code: None,
             cause,
@@ -1345,6 +1708,7 @@ async fn run_cell(
     handle: Arc<CommandCellHandle>,
     semaphore: Arc<Semaphore>,
     spec: CellRunSpec,
+    persistence: Option<&PersistentCell>,
 ) -> CellOutcome {
     let CellRunSpec {
         mut resource_guards,
@@ -1426,6 +1790,17 @@ async fn run_cell(
         }
     };
 
+    if let Some(record) = persistence
+        && let Err(error) = record.write(|store, lease| store.start_cell(lease)).await
+    {
+        if handle.cancel_requested() || request_is_cancelled(owner_cancel.as_ref()) {
+            return CellOutcome::cancelled();
+        }
+        return CellOutcome::runtime_failure(
+            CommandCellTerminalCause::LaunchFailed,
+            error.to_string(),
+        );
+    }
     *handle.state.write().await = CellState {
         phase: CommandCellPhase::Running,
         exit_code: None,
@@ -1526,7 +1901,12 @@ async fn run_cell(
             CellOutcome::timed_out()
         }
         status = child.wait() => match status {
-            Ok(status) => CellOutcome::exited(status.code(), status.success()),
+            Ok(status) => {
+                let outcome=CellOutcome::exited(status.code(),status.success());
+                #[cfg(unix)]
+                let outcome=CellOutcome {signal:std::os::unix::process::ExitStatusExt::signal(&status),..outcome};
+                outcome
+            },
             Err(error) => CellOutcome::runtime_failure(
                 CommandCellTerminalCause::WaitFailed,
                 format!("waiting for command process failed: {error}"),
@@ -1545,8 +1925,32 @@ async fn run_cell(
     } else {
         deadline
     };
-    let stdout_finish = finish_pipe_reader("stdout", stdout_join, drain_deadline).await;
-    let stderr_finish = finish_pipe_reader("stderr", stderr_join, drain_deadline).await;
+    // 父进程退出后，仍可能有子进程持有管道。排空期间也必须响应取消，
+    // 保留两个 reader 的原 JoinHandle 直到 EOF 或同一清理预算耗尽。
+    let stop_readers = CancellationToken::new();
+    let drain = async {
+        tokio::join!(
+            finish_pipe_reader("stdout", stdout_join, drain_deadline, &stop_readers),
+            finish_pipe_reader("stderr", stderr_join, drain_deadline, &stop_readers)
+        )
+    };
+    tokio::pin!(drain);
+    let (stdout_finish, stderr_finish) = tokio::select! {
+        biased;
+        result = &mut drain => result,
+        _ = cancellation_requested(&handle.cancel, owner_cancel.as_ref()),
+            if outcome.cause == CommandCellTerminalCause::Exited => {
+            outcome = CellOutcome::cancelled();
+            kill_process_group_id(process_group_id);
+            match tokio::time::timeout(CANCEL_DRAIN_GRACE, &mut drain).await {
+                Ok(result) => result,
+                Err(_) => {
+                    stop_readers.cancel();
+                    drain.await
+                }
+            }
+        }
+    };
     if matches!(stdout_finish, PipeFinish::TimedOut)
         || matches!(stderr_finish, PipeFinish::TimedOut)
     {
@@ -1617,24 +2021,16 @@ async fn run_sandbox_cell(
     let mut stream = match stream {
         Ok(stream) => stream,
         Err(error) => {
-            let message = format!("Sandbox execution failed: {error}\n");
-            append_output(
-                &handle,
-                message.as_bytes(),
-                max_retained,
-                ToolOutputChannel::Stderr,
-            );
             let failure = echo_core::tools::ToolFailure::from_error(&error, false);
             if failure.side_effect == echo_core::tools::ToolSideEffect::None {
                 if failure.category == echo_core::tools::ToolFailureCategory::Cancelled {
-                    return if stop_cause == Some(CommandCellTerminalCause::TimedOut) {
-                        CellOutcome::timed_out()
-                    } else {
-                        CellOutcome::cancelled()
-                    };
+                    return CellOutcome::stopped(stop_cause, error.to_string());
                 }
                 if failure.category == echo_core::tools::ToolFailureCategory::Timeout {
-                    return CellOutcome::timed_out();
+                    return CellOutcome::stopped(
+                        Some(CommandCellTerminalCause::TimedOut),
+                        error.to_string(),
+                    );
                 }
             }
             return CellOutcome::runtime_failure(
@@ -1648,6 +2044,7 @@ async fn run_sandbox_cell(
         }
     };
     let mut saw_stream_output = false;
+    let mut terminal: Option<CellOutcome> = None;
 
     loop {
         let event = tokio::select! {
@@ -1672,11 +2069,30 @@ async fn run_sandbox_cell(
             }
         };
         let Some(event) = event else {
-            return CellOutcome::runtime_failure(
-                CommandCellTerminalCause::OutputDrainFailed,
-                "sandbox output stream ended without a completion event".to_string(),
-            );
+            let Some(outcome) = terminal else {
+                return CellOutcome::runtime_failure(
+                    CommandCellTerminalCause::OutputDrainFailed,
+                    "sandbox output stream ended without a completion event".to_string(),
+                );
+            };
+            return match (outcome.cause, stop_cause) {
+                (CommandCellTerminalCause::Exited, Some(CommandCellTerminalCause::TimedOut)) => {
+                    CellOutcome::timed_out()
+                }
+                (CommandCellTerminalCause::Exited, Some(CommandCellTerminalCause::Cancelled)) => {
+                    CellOutcome::cancelled()
+                }
+                _ => outcome,
+            };
         };
+        // 完成事件与物理 EOF 分离。若同一执行又发来数据，继续排空并保留协议失败。
+        if terminal.is_some() {
+            terminal = Some(CellOutcome::runtime_failure(
+                CommandCellTerminalCause::OutputDrainFailed,
+                "sandbox output stream emitted data after its completion event".into(),
+            ));
+            continue;
+        }
         match event {
             SandboxStreamEvent::Output { channel, chunk } => {
                 saw_stream_output = true;
@@ -1716,36 +2132,28 @@ async fn run_sandbox_cell(
                 }
                 // Only the original completed backend/drain permits a terminal
                 // cancellation/timeout receipt; dropping its future does not.
-                if stop_cause == Some(CommandCellTerminalCause::TimedOut) {
-                    return CellOutcome::timed_out();
-                }
-                if result.cancelled || stop_cause == Some(CommandCellTerminalCause::Cancelled) {
-                    return CellOutcome::cancelled();
-                }
-                if result.timed_out {
-                    return CellOutcome::timed_out();
-                }
-                return CellOutcome::exited(Some(result.exit_code), result.success());
+                terminal = Some(if stop_cause == Some(CommandCellTerminalCause::TimedOut) {
+                    CellOutcome::timed_out()
+                } else if result.cancelled
+                    || stop_cause == Some(CommandCellTerminalCause::Cancelled)
+                {
+                    CellOutcome::cancelled()
+                } else if result.timed_out {
+                    CellOutcome::timed_out()
+                } else {
+                    CellOutcome::exited(Some(result.exit_code), result.success())
+                });
             }
             SandboxStreamEvent::Failed { failure } => {
                 let message = failure.message().to_string();
-                append_output(
-                    &handle,
-                    message.as_bytes(),
-                    max_retained,
-                    ToolOutputChannel::Stderr,
-                );
-                if failure.is_cancelled() {
-                    return if stop_cause == Some(CommandCellTerminalCause::TimedOut) {
-                        CellOutcome::timed_out()
-                    } else {
-                        CellOutcome::cancelled()
-                    };
-                }
-                return CellOutcome::runtime_failure(
-                    CommandCellTerminalCause::OutputDrainFailed,
-                    message,
-                );
+                terminal = Some(if failure.is_cancelled() {
+                    CellOutcome::stopped(stop_cause, message)
+                } else {
+                    CellOutcome::runtime_failure(
+                        CommandCellTerminalCause::OutputDrainFailed,
+                        message,
+                    )
+                });
             }
         }
     }
@@ -1813,13 +2221,19 @@ async fn finish_pipe_reader(
     channel: &str,
     join: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
     deadline: Instant,
+    stop: &CancellationToken,
 ) -> PipeFinish {
     let Some(mut join) = join else {
         return PipeFinish::Finished(None);
     };
     let result = tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(deadline) => {
+        _ = async {
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        } => {
             join.abort();
             let _ = join.await;
             return PipeFinish::TimedOut;
@@ -2286,6 +2700,8 @@ mod tests {
             cell_id: cell_id.to_string(),
             name: cell_id.to_string(),
             access_scope: None,
+            owner: CommandCellOwner::default(),
+            cancellation: Mutex::default(),
             state: RwLock::new(CellState {
                 phase: CommandCellPhase::Running,
                 exit_code: None,
@@ -2893,6 +3309,7 @@ mod tests {
                 resource_admission: None,
                 max_retained: 1024,
             },
+            None,
         )
         .await;
         drop(permit);

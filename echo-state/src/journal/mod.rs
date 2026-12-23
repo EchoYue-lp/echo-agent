@@ -284,56 +284,8 @@ pub trait JournalEvent:
 {
 }
 
-/// Stable identity of one journal generation.
-///
-/// Sequences are meaningful only inside this identity. File-backed journals
-/// persist it in every physical batch frame so replacing or mixing journal
-/// generations cannot make an unrelated checkpoint look current.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct JournalIdentity(String);
-
-impl JournalIdentity {
-    /// Allocate a new opaque journal-generation identity.
-    pub fn new() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
-    }
-
-    /// Validate and normalize a persisted journal-generation identity.
-    pub fn parse(value: impl AsRef<str>) -> Result<Self> {
-        let parsed = uuid::Uuid::parse_str(value.as_ref()).map_err(|error| {
-            ReactError::Other(format!("journal identity is not a UUID: {error}"))
-        })?;
-        Ok(Self(parsed.to_string()))
-    }
-
-    /// Canonical textual representation of this identity.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Default for JournalIdentity {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'de> Deserialize<'de> for JournalIdentity {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::parse(&value).map_err(serde::de::Error::custom)
-    }
-}
-
-impl fmt::Display for JournalIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
+// 独立 File、SQLite 与宿主日志使用同一代次类型，保留既有公开路径。
+pub use echo_core::execution::replay::JournalIdentity;
 
 impl<T> JournalEvent for T where
     T: Serialize + DeserializeOwned + Send + Sync + std::fmt::Debug + 'static

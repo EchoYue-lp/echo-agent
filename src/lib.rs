@@ -40,6 +40,10 @@ pub mod compression;
 pub mod config;
 pub mod context;
 pub mod error;
+/// 通用执行身份、租约与生命周期合同。
+pub mod execution {
+    pub use echo_core::execution::*;
+}
 #[cfg(feature = "eval")]
 #[cfg_attr(docsrs, doc(cfg(feature = "eval")))]
 pub mod eval;
