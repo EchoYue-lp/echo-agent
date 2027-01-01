@@ -932,6 +932,10 @@ pub struct AgentRunSnapshot {
     /// (stage4 E1) Layered memory manager — used by `pre_compaction_flush` to
     /// write durable facts before compression. Cloned from the parent ReactAgent.
     pub memory_layer_manager: Option<Arc<crate::evolution::MemoryLayerManager>>,
+    /// Runtime evidence used by the next-turn memory trigger detector. This is
+    /// shared with the owning ReactAgent and bounded by the producer.
+    pub(crate) memory_trigger_state:
+        Arc<std::sync::Mutex<crate::agent::react::MemoryTriggerRuntimeState>>,
     /// Optional application projection refreshed at the pre-prepare boundary.
     pub pre_model_context_projector: Option<Arc<dyn crate::compression::PreModelContextProjector>>,
     /// Consumer-supplied canonical Skill lifecycle mutation authority.
@@ -2398,6 +2402,7 @@ impl AgentRunSnapshot {
             critic: agent.critic.clone(),
             tool_execution_pipeline: agent.tool_execution_pipeline.clone(),
             memory_layer_manager: agent.memory_layer_manager.clone(),
+            memory_trigger_state: Arc::clone(&agent.memory_trigger_state),
             pre_model_context_projector: agent
                 .pre_model_context_projector
                 .read()

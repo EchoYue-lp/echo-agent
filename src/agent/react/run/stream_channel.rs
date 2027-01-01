@@ -871,7 +871,8 @@ impl ReactAgent {
             // result or producer unwind; no parked replacement task is made.
             match crate::agent::host_scope::scope_host_execution(
                 host_runtime.as_ref(),
-                snap.run_core_loop(
+                // 限制调试构建在宿主作用域内轮询完整执行 future 时的栈占用。
+                Box::pin(snap.run_core_loop(
                     context,
                     text,
                     message,
@@ -880,7 +881,7 @@ impl ReactAgent {
                     recalled,
                     true,
                     tx.clone(),
-                ),
+                )),
             )
             .await
             {

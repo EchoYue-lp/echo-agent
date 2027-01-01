@@ -343,6 +343,23 @@ pub struct SkillCandidate {
 }
 
 impl SkillCandidate {
+    /// Build one explicitly reviewed candidate that has no accumulated memory
+    /// rows yet. The caller still routes persistence through the detector's
+    /// audited candidate owner before a draft can be generated.
+    pub fn from_reviewed(name: &str, description: String, topic: String, confidence: f32) -> Self {
+        Self {
+            name: sanitize_name(name),
+            description,
+            trigger_patterns: vec![topic.clone()],
+            tool_sequence: Vec::new(),
+            sample_count: 1,
+            confidence: confidence.clamp(0.0, 1.0),
+            topic,
+            source_type: MemoryType::WorkflowPattern,
+            created_at: Utc::now(),
+        }
+    }
+
     /// Build a candidate from a group of memory entries sharing the same topic.
     fn from_group(topic: &str, source_type: MemoryType, entries: &[TypedMemoryEntry]) -> Self {
         let name = sanitize_name(topic);
@@ -502,6 +519,134 @@ impl SkillCandidateDetector {
     pub fn with_evolution_observer(mut self, observer: Arc<dyn EvolutionObserver>) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    /// Register one explicitly reviewed Skill candidate through the same
+    /// SQLite operation, Curator and ChangeLog owner used by detected rows.
+    /// This is the dedicated path for Background Reviewer `kind=skill`
+    /// proposals and does not lower the normal detector threshold.
+    pub async fn register_explicit_candidate(
+        &self,
+        typed_store: &TypedMemoryStore,
+        change_log: &dyn ChangeLog,
+        candidate: SkillCandidate,
+    ) -> Result<CandidateReport> {
+        if let Some(committer) = &self.binding_committer {
+            let audit = committer.change_log();
+            let operations = committer.operations();
+            if !Arc::ptr_eq(typed_store.inner(), &committer.store())
+                || !std::ptr::addr_eq(change_log, audit.as_ref())
+                || !self
+                    .operations
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &operations))
+            {
+                return Err(ReactError::Other(
+                    "explicit Skill candidate inputs do not belong to the injected business owner"
+                        .into(),
+                ));
+            }
+        }
+        let serial = self.operations.serial();
+        let _serial_guard = serial.lock().await;
+        let mut authority_id = self
+            .validate_candidate_authorities(typed_store, change_log, &self.operations)
+            .await?;
+        self.reconcile_candidate_operations(typed_store, change_log, &self.operations)
+            .await?;
+        let mut report = CandidateReport::default();
+        let key = candidate.name.clone();
+        if let Some(existing) = typed_store.get_typed(CANDIDATE_NAMESPACE, &key).await? {
+            let previous = parse_candidate(&existing)?;
+            if previous.description == candidate.description
+                && previous.topic == candidate.topic
+                && previous.source_type == candidate.source_type
+            {
+                report.reinforced.push(key);
+                return Ok(report);
+            }
+            let authority_id = self
+                .ensure_candidate_authority(
+                    typed_store,
+                    change_log,
+                    &self.operations,
+                    &mut authority_id,
+                )
+                .await?;
+            let updated = SkillCandidate {
+                created_at: previous.created_at,
+                sample_count: previous.sample_count.max(candidate.sample_count),
+                confidence: previous.confidence.max(candidate.confidence),
+                ..candidate
+            };
+            let content = serde_json::to_string(&updated)?;
+            let after = TypedMemoryValue::new(&content, existing.meta.clone()).to_value()?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let audit = ChangeEntryBuilder::new(EntityType::Skill, &key, ChangeType::Update)
+                .before(serde_json::to_value(&previous)?)
+                .after(serde_json::to_value(&updated)?)
+                .reason(format!(
+                    "explicit reviewed Skill candidate refreshed on topic '{}'",
+                    updated.topic
+                ))
+                .trigger("skill_candidate_review".to_string())
+                .build_with(id.clone(), Utc::now());
+            self.commit_candidate_operation(
+                typed_store,
+                change_log,
+                &self.operations,
+                CandidateOperation {
+                    id,
+                    authority_id,
+                    key: key.clone(),
+                    before: Some(existing.raw.value.clone()),
+                    after,
+                    register_candidate: false,
+                    audit,
+                },
+            )
+            .await?;
+            report.reinforced.push(key);
+            return Ok(report);
+        }
+
+        let authority_id = self
+            .ensure_candidate_authority(
+                typed_store,
+                change_log,
+                &self.operations,
+                &mut authority_id,
+            )
+            .await?;
+        let content = serde_json::to_string(&candidate)?;
+        let after = TypedMemoryValue::new(&content, default_candidate_meta()).to_value()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let audit = ChangeEntryBuilder::new(EntityType::Skill, &key, ChangeType::Create)
+            .after(serde_json::to_value(&candidate)?)
+            .reason(format!(
+                "explicit reviewed Skill candidate proposed on topic '{}'",
+                candidate.topic
+            ))
+            .trigger("skill_candidate_review".to_string())
+            .build_with(id.clone(), Utc::now());
+        self.commit_candidate_operation(
+            typed_store,
+            change_log,
+            &self.operations,
+            CandidateOperation {
+                id,
+                authority_id,
+                key,
+                before: None,
+                after,
+                register_candidate: true,
+                audit,
+            },
+        )
+        .await?;
+        report.new_candidates.push(candidate);
+        Ok(report)
     }
 
     /// Run a detection pass against the typed memory store.
@@ -2389,5 +2534,42 @@ mod tests {
         ];
         let tools = extract_tool_names(&entries);
         assert!(tools.contains(&"cargo".to_string()));
+    }
+
+    #[tokio::test]
+    async fn explicit_reviewed_candidate_uses_the_audited_owner() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let typed = TypedMemoryStore::new(Arc::new(InMemoryStore::new()));
+        let log = JsonlChangeLog::new(directory.path().join("changes.jsonl"))?;
+        let detector = SkillCandidateDetector::new(Curator::new(
+            CuratorConfig::default(),
+            directory.path().join("curator.json"),
+        ))
+        .test_wired()?;
+        let candidate = SkillCandidate::from_reviewed(
+            "reviewed-skill",
+            "A reviewed Skill candidate".to_string(),
+            "reviewed-skill".to_string(),
+            0.9,
+        );
+        let report = detector
+            .register_explicit_candidate(&typed, &log, candidate.clone())
+            .await?;
+        assert_eq!(report.new_candidates.len(), 1);
+        assert_eq!(report.new_candidates[0].name, candidate.name);
+        let stored = typed
+            .get_typed(CANDIDATE_NAMESPACE, &candidate.name)
+            .await?
+            .ok_or_else(|| ReactError::Other("explicit Skill candidate missing".into()))?;
+        let stored_candidate = parse_candidate(&stored)?;
+        assert_eq!(stored_candidate.name, candidate.name);
+        assert_eq!(stored_candidate.description, candidate.description);
+        assert_eq!(stored_candidate.topic, candidate.topic);
+        assert_eq!(
+            detector.curator.skill(&candidate.name)?.unwrap().lifecycle,
+            super::super::curator::SkillLifecycle::Candidate
+        );
+        assert_eq!(log.len(), 2);
+        Ok(())
     }
 }

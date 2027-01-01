@@ -31,6 +31,7 @@ pub struct AcpEventProjector {
     max_updates_per_turn: usize,
     max_total_update_chars: usize,
     state: Mutex<ProjectionState>,
+    pub(super) managed: Option<std::sync::Arc<super::managed::ManagedSession>>,
 }
 
 impl AcpEventProjector {
@@ -48,6 +49,7 @@ impl AcpEventProjector {
             max_updates_per_turn,
             max_total_update_chars,
             state: Mutex::new(ProjectionState::default()),
+            managed: None,
         }
     }
 
@@ -57,6 +59,9 @@ impl AcpEventProjector {
     pub async fn emit(&self, envelope: &EventEnvelope) -> Result<()> {
         for notification in self.project(envelope)? {
             self.reserve(&notification)?;
+            if let Some(session) = &self.managed {
+                session.record(&notification.update).await;
+            }
             self.connection
                 .send_notification(notification)
                 .map_err(|error| {

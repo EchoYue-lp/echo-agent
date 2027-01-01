@@ -74,6 +74,9 @@ required-features = ["subagent"]
 name = "demo72_acp_agent_adapter"
 required-features = ["acp"]
 [[example]]
+name = "demo73_acp_sessions"
+required-features = ["acp", "testing"]
+[[example]]
 name = "demo03_approval"
 required-features = ["human-loop"]
 [[example]]

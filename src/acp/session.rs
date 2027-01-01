@@ -1,3 +1,4 @@
+use super::managed::{AcpManagedHost, ManagedSession};
 use crate::agent::{Agent, CancellationToken};
 use crate::error::{ReactError, Result};
 use agent_client_protocol::schema::v1::{
@@ -180,6 +181,7 @@ impl std::fmt::Debug for SessionCloseLease {
 pub struct AcpSession {
     pub context: AcpSessionContext,
     pub agent: Arc<dyn Agent>,
+    pub(crate) managed: Option<Arc<ManagedSession>>,
     turn: StdMutex<TurnSlot>,
     turn_settled: Notify,
     closed: AtomicBool,
@@ -191,6 +193,7 @@ impl AcpSession {
         Self {
             context,
             agent: Arc::from(agent),
+            managed: None,
             turn: StdMutex::new(TurnSlot {
                 next_sequence: 0,
                 active: None,
@@ -292,6 +295,16 @@ impl AcpSession {
         Ok(())
     }
 
+    pub(crate) fn ensure_idle(&self) -> Result<()> {
+        let slot = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) || slot.active.is_some() {
+            return Err(ReactError::Other(
+                "ACP session is closing or running".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn cancel_active(&self) -> bool {
         let cancel = self
             .turn
@@ -379,9 +392,14 @@ impl AcpSession {
     }
 }
 
+pub(crate) enum SessionSource {
+    Factory(Arc<dyn AcpSessionFactory>),
+    Managed(AcpManagedHost),
+}
+
 pub struct SessionRegistry {
     registry_id: String,
-    factory: Arc<dyn AcpSessionFactory>,
+    factory: SessionSource,
     max_sessions: usize,
     admission_open: AtomicBool,
     creation_gate: Mutex<()>,
@@ -482,6 +500,17 @@ async fn run_session_close_attempt(session: Arc<AcpSession>, mut owner: SessionC
 
 impl SessionRegistry {
     pub fn new(factory: Arc<dyn AcpSessionFactory>, max_sessions: usize) -> Self {
+        Self::from_source(SessionSource::Factory(factory), max_sessions)
+    }
+
+    pub(crate) fn managed(&self) -> Option<&AcpManagedHost> {
+        match &self.factory {
+            SessionSource::Managed(host) => Some(host),
+            SessionSource::Factory(_) => None,
+        }
+    }
+
+    pub(crate) fn from_source(factory: SessionSource, max_sessions: usize) -> Self {
         Self {
             registry_id: uuid::Uuid::new_v4().to_string(),
             factory,
@@ -512,6 +541,14 @@ impl SessionRegistry {
     }
 
     pub async fn create(&self, request: NewSessionRequest) -> Result<SessionId> {
+        self.create_with_options(request, Default::default()).await
+    }
+
+    pub(crate) async fn create_with_options(
+        &self,
+        request: NewSessionRequest,
+        initial: super::managed::wire::Initial,
+    ) -> Result<SessionId> {
         validate_session_paths(&request)?;
         let context = AcpSessionContext {
             session_id: SessionId::new(format!("sess_{}", uuid::Uuid::new_v4())),
@@ -521,7 +558,7 @@ impl SessionRegistry {
             client_capabilities: self.capabilities().await?,
             meta: request.meta,
         };
-        self.insert_session(context).await
+        self.open_session(context, false, initial).await
     }
 
     /// Client capability snapshot captured during `initialize`.
@@ -538,6 +575,15 @@ impl SessionRegistry {
     /// extension profile create/load both funnel through here so the
     /// Session limit and per-Session Agent ownership stay authoritative.
     pub async fn insert_session(&self, context: AcpSessionContext) -> Result<SessionId> {
+        self.open_session(context, false, Default::default()).await
+    }
+
+    pub(crate) async fn open_session(
+        &self,
+        context: AcpSessionContext,
+        restoring: bool,
+        initial: super::managed::wire::Initial,
+    ) -> Result<SessionId> {
         let _creation = self.creation_gate.lock().await;
         self.ensure_admission()?;
         if self.sessions.read().await.len() >= self.max_sessions {
@@ -552,13 +598,31 @@ impl SessionRegistry {
                 context.session_id
             )));
         }
-        let agent = self.factory.create_session(context.clone()).await?;
+        let (agent, managed) = match &self.factory {
+            SessionSource::Factory(factory) => {
+                (factory.create_session(context.clone()).await?, None)
+            }
+            SessionSource::Managed(host) => {
+                let live = host.open(&context, restoring, initial).await?;
+                (live.handle.to_boxed_agent().await, Some(live))
+            }
+        };
         // ACP Sessions own distinct Agents, so binding the Session cwd as the
         // Agent default cannot leak across conversations. This also keeps the
         // adapter compatible with text-only Agent implementations.
         agent.set_working_dir(Some(context.cwd.clone()));
         let session_id = context.session_id.clone();
-        let session = Arc::new(AcpSession::new(context, agent));
+        let mut session = AcpSession::new(context, agent);
+        if let Some(live) = managed {
+            if let Some(last) = live.last_turn().await
+                && let Err(error) = session.reserve_recovered_turn_ids(&[last])
+            {
+                session.agent.close().await?;
+                return Err(error);
+            }
+            session.managed = Some(live);
+        }
+        let session = Arc::new(session);
         if !self.admission_open.load(Ordering::Acquire) {
             // Shutdown that raced the async factory still owns this Agent.
             // Retain it as a closed Session for close_all after the creation
@@ -741,6 +805,10 @@ impl SessionRegistry {
 
     pub async fn close_all(&self) -> Result<()> {
         self.close_admission();
+        self.close_active().await
+    }
+
+    pub(crate) async fn close_active(&self) -> Result<()> {
         let leases = {
             let _creation = self.creation_gate.lock().await;
             let guard = self.sessions.read().await;

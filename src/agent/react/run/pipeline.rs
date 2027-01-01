@@ -351,6 +351,54 @@ impl PipelineStage for PreToolUseHookStage {
 }
 
 impl crate::agent::snapshot::AgentRunSnapshot {
+    pub(crate) fn record_memory_tool_result(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        result: &crate::tools::ToolResult,
+    ) {
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let input_summary = input.to_string().chars().take(500).collect::<String>();
+        let session_id = self.config.session_id.clone().unwrap_or_default();
+        let mut state = self
+            .memory_trigger_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .tool_sequences
+            .push(crate::evolution::ToolSequenceRecord {
+                tool_name: tool_name.to_string(),
+                session_id,
+                timestamp: timestamp.clone(),
+            });
+        const MAX_TOOL_SEQUENCE_RECORDS: usize = 64;
+        if state.tool_sequences.len() > MAX_TOOL_SEQUENCE_RECORDS {
+            let excess = state.tool_sequences.len() - MAX_TOOL_SEQUENCE_RECORDS;
+            state.tool_sequences.drain(..excess);
+        }
+        if result.success {
+            state.last_tool_success = Some(crate::evolution::ToolSuccessRecord {
+                tool_name: tool_name.to_string(),
+                input_summary,
+                output_summary: result.output.chars().take(500).collect(),
+                timestamp,
+            });
+        } else {
+            state.last_tool_failure = Some(crate::evolution::ToolFailureRecord {
+                tool_name: tool_name.to_string(),
+                input_summary,
+                error: result
+                    .error
+                    .as_deref()
+                    .unwrap_or(&result.output)
+                    .chars()
+                    .take(500)
+                    .collect(),
+                timestamp,
+            });
+        }
+    }
+
     pub(crate) async fn record_permission_decision(
         &self,
         tool: &str,
@@ -1205,6 +1253,7 @@ impl PipelineStage for ExecuteStage {
             );
         }
         ctx.result = Some(result.clone());
+        snapshot.record_memory_tool_result(&ctx.tool_name, &ctx.input, &result);
 
         // A late policy denial remains blocked and unavailable while its
         // failed result still flows through terminal observation stages.

@@ -806,6 +806,7 @@ impl AcpConnectionServices {
             observers: spec.observers,
         });
         let agent = spec.session.agent.clone();
+        let managed = spec.session.managed.clone();
         let task: BoxFuture<'static, agent_client_protocol::Result<()>> = Box::pin(async move {
             let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
                 agent_client_protocol::Error::internal_error().data(format!(
@@ -821,7 +822,7 @@ impl AcpConnectionServices {
             // execution task still performs the exact cold rollback in Drop.
             let driver = runtime.spawn(async move {
                 owner.started = true;
-                let receipt = if owner.entry.is_revoked() {
+                let mut receipt = if owner.entry.is_revoked() {
                     match TurnReceipt::cancelled(owner.entry.run_id.clone()) {
                         Ok(receipt) => receipt,
                         Err(error) => {
@@ -865,6 +866,24 @@ impl AcpConnectionServices {
                         }
                     }
                 };
+                // 写入由原 driver 持有，连接观察者退出不会提前释放轮次或丢弃检查点。
+                if let Some(live) = managed
+                    && let Err(error) = live.finish(&receipt).await
+                    && !matches!(
+                        receipt.delivery,
+                        crate::runtime::TurnDeliveryOutcome::Failed(_)
+                    )
+                {
+                    receipt.delivery =
+                        crate::runtime::TurnDeliveryOutcome::Failed(crate::error::AgentFailure {
+                            category: crate::error::AgentFailureCategory::RuntimeState,
+                            terminal_kind: crate::error::AgentTerminalKind::Failed,
+                            retryable: false,
+                            code: "acp_checkpoint".into(),
+                            http_status: None,
+                            message: error.to_string().chars().take(512).collect(),
+                        });
+                }
                 owner.settle(receipt);
                 Ok(())
             });

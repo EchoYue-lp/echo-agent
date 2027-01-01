@@ -58,7 +58,7 @@ httpdate = { version = "1.0.3", optional = true }
 
 # Feature-gated dependencies
 scraper = { version = "0.27", optional = true }
-html2text = { version = "0.14", optional = true }
+html2text = { version = "=0.17.5", optional = true }
 url = { version = "2", optional = true }
 lopdf = { version = "0.44", default-features = false, optional = true }
 calamine = { workspace = true, features = ["dates"], optional = true }

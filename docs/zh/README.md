@@ -12,6 +12,8 @@
 
 ## 从这里开始
 
+[标准 ACP v1 受管会话](44-acp-sessions.md)介绍客户端协商、持久历史、权限确认和恢复。
+
 | 指南 | 作用 |
 | --- | --- |
 | [Framework 架构](./architecture.md) | Package DAG、分层、public facade、SDK consumer 和 application 边界 |
