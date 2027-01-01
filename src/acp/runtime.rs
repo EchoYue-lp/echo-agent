@@ -1536,7 +1536,7 @@ mod turn_identity_tests {
         for waiter in &mut waiters {
             assert!(futures::poll!(waiter.as_mut()).is_pending());
         }
-        let mut receipt_only = Box::pin(entry.wait_receipt());
+        let mut receipt_only = std::pin::pin!(entry.wait_receipt());
         assert!(futures::poll!(receipt_only.as_mut()).is_pending());
         task.await
             .map_err(|error| ReactError::Other(error.to_string()))?;

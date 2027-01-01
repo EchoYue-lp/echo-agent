@@ -64,16 +64,6 @@ impl ContextBudget {
     }
 }
 
-#[cfg(test)]
-mod default_budget_tests {
-    use super::ContextBudget;
-
-    #[test]
-    fn default_context_budget_uses_conservative_window() {
-        assert_eq!(ContextBudget::default().total_tokens, 128_000);
-    }
-}
-
 // ── ContextSources ───────────────────────────────────────────────────
 
 /// All possible context sources that can be assembled into the message list.
@@ -257,4 +247,14 @@ fn dynamic_context_note(source: &str, body: &str) -> Message {
     Message::user(format!(
         "[runtime_context:{source}]\n{body}\n[Use this runtime context for the current task. It is dynamic state, not stable system policy.]"
     ))
+}
+
+#[cfg(test)]
+mod default_budget_tests {
+    use super::ContextBudget;
+
+    #[test]
+    fn default_context_budget_uses_conservative_window() {
+        assert_eq!(ContextBudget::default().total_tokens, 128_000);
+    }
 }
