@@ -1,3 +1,4 @@
+use super::managed::AcpManagedHost;
 use super::prompt::{MappedPrompt, map_prompt};
 use super::runtime::{
     AcpConnectionProfile, AcpConnectionServices, ConnectionMode, RunObserverContext, RunStartSpec,
@@ -179,7 +180,7 @@ impl AcpAdapterConfig {
 
 /// Transport-neutral stable ACP v1 Agent role backed by framework Agents.
 pub struct AcpAgentAdapter {
-    factory: Arc<dyn AcpSessionFactory>,
+    factory: super::session::SessionSource,
     config: AcpAdapterConfig,
     close_owner: AcpAdapterCloseHandle,
 }
@@ -188,7 +189,7 @@ impl AcpAgentAdapter {
     /// Construct an adapter with default metadata and resource bounds.
     pub fn new(factory: impl AcpSessionFactory) -> Self {
         Self {
-            factory: Arc::new(factory),
+            factory: super::session::SessionSource::Factory(Arc::new(factory)),
             config: AcpAdapterConfig::default(),
             close_owner: AcpAdapterCloseHandle::default(),
         }
@@ -201,10 +202,24 @@ impl AcpAgentAdapter {
     ) -> crate::error::Result<Self> {
         config.validate()?;
         Ok(Self {
-            factory: Arc::new(factory),
+            factory: super::session::SessionSource::Factory(Arc::new(factory)),
             config,
             close_owner: AcpAdapterCloseHandle::default(),
         })
+    }
+
+    /// 为受管的标准 v1 会话复用原有连接、执行和关闭路径。
+    pub fn managed(
+        host: AcpManagedHost,
+        config: AcpAdapterConfig,
+    ) -> crate::error::Result<AcpAgentAdapterWithProfile<AcpManagedHost>> {
+        config.validate()?;
+        Ok(Self {
+            factory: super::session::SessionSource::Managed(host.clone()),
+            config,
+            close_owner: AcpAdapterCloseHandle::default(),
+        }
+        .with_profile(host))
     }
 
     /// Return the immutable adapter configuration.
@@ -332,7 +347,7 @@ async fn run_connection<P: AcpConnectionProfile>(
         ));
     }
     adapter.config.validate().map_err(framework_error)?;
-    let registry = Arc::new(SessionRegistry::new(
+    let registry = Arc::new(SessionRegistry::from_source(
         adapter.factory,
         adapter.config.max_sessions,
     ));
@@ -373,13 +388,22 @@ async fn run_connection<P: AcpConnectionProfile>(
         .builder()
         .name(config.name.clone())
         .on_receive_request(
-            async move |request: v1::InitializeRequest,
-                        responder: Responder<v1::InitializeResponse>,
-                        _connection: ConnectionTo<Client>| {
+            async move |initial: super::managed::wire::Initialize,
+                        responder: Responder<serde_json::Value>,
+                        connection: ConnectionTo<Client>| {
+                let request = initial.0;
+                if let Some(host) = initialize_registry.managed()
+                    && let Err(error) = host.initialize(connection)
+                {
+                    return responder.respond_with_error(error);
+                }
                 initialize_registry
                     .initialize(request.client_capabilities.clone())
                     .await;
-                let mut capabilities = v1::AgentCapabilities::new();
+                let mut capabilities = initialize_registry
+                    .managed()
+                    .map(AcpManagedHost::capabilities)
+                    .unwrap_or_default();
                 if let Some((key, value)) = initialize_profile.advertisement_meta() {
                     let mut meta = serde_json::Map::new();
                     meta.insert(key.clone(), value);
@@ -404,6 +428,12 @@ async fn run_connection<P: AcpConnectionProfile>(
                     }
                 }
                 let response = v1::InitializeResponse::new(ProtocolVersion::V1)
+                    .auth_methods(
+                        initialize_registry
+                            .managed()
+                            .map(AcpManagedHost::auth_methods)
+                            .unwrap_or_default(),
+                    )
                     .agent_capabilities(capabilities)
                     .agent_info(
                         v1::Implementation::new(
@@ -412,14 +442,19 @@ async fn run_connection<P: AcpConnectionProfile>(
                         )
                         .title(initialize_config.title.clone()),
                     );
-                responder.respond(response)
+                if initialize_registry.managed().is_some() {
+                    return responder.respond(AcpManagedHost::advertise(response)?);
+                }
+                responder.respond(serde_json::to_value(response).map_err(framework_error)?)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: v1::NewSessionRequest,
+            async move |open: super::managed::wire::NewRequest,
                         responder: Responder<v1::NewSessionResponse>,
                         connection: ConnectionTo<Client>| {
+                let request = open.base;
+                let initial = open.initial;
                 if let Err(error) = validate_session_paths(&request) {
                     return responder.respond_with_error(invalid_params(error));
                 }
@@ -432,10 +467,43 @@ async fn run_connection<P: AcpConnectionProfile>(
                 let services = new_session_services.clone();
                 let profile = new_session_profile.clone();
                 connection.spawn(async move {
-                    match services.create_session(request).await {
+                    let mut managed_settings = None;
+                    let _admin = if let Some(host) = services.sessions().managed() {
+                        let guard = host.serial.lock().await;
+                        if let Err(err) = host.ensure_access() {
+                            return responder.respond_with_error(err);
+                        }
+                        let mut settings = host.defaults();
+                        if let Err(error) = initial.apply(host, &mut settings) {
+                            return responder.respond_with_error(error);
+                        }
+                        managed_settings = Some(settings);
+                        Some(guard)
+                    } else {
+                        if !initial.config_options.is_empty() || initial.system_prompt.is_some() {
+                            return responder.respond_with_error(Error::invalid_params());
+                        }
+                        None
+                    };
+                    let result = if managed_settings.is_some() {
+                        services
+                            .sessions()
+                            .create_with_options(request, initial)
+                            .await
+                    } else {
+                        services.create_session(request).await
+                    };
+                    match result {
                         Ok(session_id) => {
                             let session_text = session_id.to_string();
                             let mut response = v1::NewSessionResponse::new(session_id.clone());
+                            if let (Some(host), Some(settings)) =
+                                (services.sessions().managed(), managed_settings)
+                            {
+                                response = response
+                                    .modes(settings.modes())
+                                    .config_options(host.options_for(&settings));
+                            }
                             if services.is_extended().await {
                                 if let Err(error) =
                                     profile.register_standard_session(&session_text, &requested_cwd)
@@ -586,6 +654,7 @@ struct PreparedPrompt {
     session: Arc<AcpSession>,
     active: ActiveTurnLease,
     turn: TurnRequest,
+    initial_blocks: Vec<v1::ContentBlock>,
 }
 
 async fn prepare_prompt(
@@ -593,10 +662,24 @@ async fn prepare_prompt(
     config: &AcpAdapterConfig,
     request: v1::PromptRequest,
 ) -> std::result::Result<PreparedPrompt, Error> {
+    let _admin = if let Some(host) = registry.managed() {
+        let guard = host.serial.try_lock().map_err(|_| {
+            Error::invalid_request().data("ACP session change in progress".to_owned())
+        })?;
+        host.ensure_access()?;
+        Some(guard)
+    } else {
+        None
+    };
     let Some(session) = registry.get(&request.session_id).await else {
         return Err(Error::invalid_params().data("unknown ACP Session ID".to_string()));
     };
-    let prompt = map_prompt(request.prompt, config.max_prompt_chars).map_err(invalid_params)?;
+    let capabilities = registry
+        .managed()
+        .map(|h| h.capabilities().prompt_capabilities)
+        .unwrap_or_default();
+    let prompt = map_prompt(&request.prompt, config.max_prompt_chars, &capabilities)
+        .map_err(invalid_params)?;
     let active = session.begin_turn().map_err(invalid_params)?;
     let identity = match EventIdentity::for_chat(
         Some(request.session_id.to_string()),
@@ -618,6 +701,7 @@ async fn prepare_prompt(
     .cancel(active.turn.cancellation());
     Ok(PreparedPrompt {
         session_id: request.session_id,
+        initial_blocks: request.prompt,
         session,
         active,
         turn,
@@ -637,9 +721,16 @@ async fn drive_prompt<P: AcpConnectionProfile>(
         session,
         active,
         turn,
-        ..
+        initial_blocks,
     } = prepared;
-    let projector = services.projector(session_id.clone(), connection.clone());
+    // 把磁盘等待放在分派循环之外，控制请求始终可以取消已预留的轮次。
+    if let Some(live) = &session.managed
+        && let Err(error) = live.begin(active.turn.id(), initial_blocks).await
+    {
+        return responder.respond_with_error(framework_error(error));
+    }
+    let mut projector = services.projector(session_id.clone(), connection.clone());
+    projector.managed = session.managed.clone();
     let run_id = active.turn.id().to_string();
     let stream_id = turn.identity.stream_id.as_str().to_string();
     let observers = if services.is_extended().await {
@@ -706,6 +797,10 @@ async fn drive_prompt<P: AcpConnectionProfile>(
         Ok(receipt) => receipt,
         Err(error) => return responder.respond_with_error(error),
     };
+    if session.managed.is_some() {
+        // 受管标准会话以检查点恢复，不需要在连接里无限保留已结算事件账本。
+        services.remove_run(&entry.run_id).await;
+    }
     if let Err(error) = profile.persist_run_settled(&entry, &receipt) {
         return responder.respond_with_error(framework_error(error));
     }

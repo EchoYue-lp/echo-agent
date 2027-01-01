@@ -14,6 +14,8 @@ echo-agent is a composable Agent development framework written in Rust, providin
 
 ## Start Here
 
+[Managed ACP v1 sessions](./44-acp-sessions.md) covers negotiation, durable context, approval and replay.
+
 | Guide | Purpose |
 | --- | --- |
 | [Framework Architecture](./architecture.md) | Package DAG, layers, public facade, SDK consumers, and application boundary |

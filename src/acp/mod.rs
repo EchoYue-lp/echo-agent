@@ -27,6 +27,7 @@
 
 mod adapter;
 mod extension;
+mod managed;
 mod projection;
 mod prompt;
 mod runtime;
@@ -39,6 +40,9 @@ pub use extension::{
     ExtensionInvocationAuthority, ExtensionInvocationLease, ExtensionLeaseError,
     ExtensionSettlement,
 };
+#[cfg(feature = "human-loop")]
+pub use managed::AcpPermissionProvider;
+pub use managed::{AcpHostFactory, AcpHostOptions, AcpManagedHost, AcpSessionSettings};
 pub use projection::AcpEventProjector;
 pub use runtime::{
     AcpConnectionProfile, AcpConnectionServices, AcpLedgerLimits, ConnectionMode, EventLedger,

@@ -223,7 +223,7 @@ echo-agent ships with **67 registered tools** across 8 crates. The prelude expos
 
 | Feature | Description | API Preview |
 |---------|-------------|-------------|
-| **ACP Agent** | Stable v1 Client-Agent adapter over `AgentTurnDriver` | `AcpAgentAdapter::new(factory)` |
+| **ACP Agent** | [Stable and managed v1 sessions](docs/en/44-acp-sessions.md) over `AgentTurnDriver` | `AcpAgentAdapter::new(factory)`, `AcpAgentAdapter::managed(host, config)` |
 | **MCP Protocol** | Connect any MCP server (stdio / SSE / HTTP) | `mcp.connect(McpServerConfig::stdio(...))` |
 | **Skill System** | Progressive disclosure: discover → activate → use | `agent.load_skill("web_research")` |
 | **IM Channels** | QQ Bot (WebSocket), Feishu (long connection/Webhook) and DingTalk (Stream) built-in | `ChannelManager::new()` |
