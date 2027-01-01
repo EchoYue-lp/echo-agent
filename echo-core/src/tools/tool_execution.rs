@@ -44,24 +44,19 @@ impl From<&ToolResult> for ToolExecutionStatus {
 impl ToolExecutionStatus {
     /// 只描述原返回值。即使可确定调用失败，产品也必须另行保留未知效果。
     pub fn result_status(result: &ToolResult) -> Self {
-        result.failure.as_ref().map_or_else(
-            || {
-                if result.success {
-                    Self::Succeeded
-                } else {
-                    Self::Failed
-                }
-            },
-            |failure| match failure.category {
-                ToolFailureCategory::Timeout => Self::TimedOut,
-                ToolFailureCategory::Cancelled => Self::Cancelled,
+        match result.failure.as_ref().map(|failure| failure.category) {
+            Some(ToolFailureCategory::Timeout) => Self::TimedOut,
+            Some(ToolFailureCategory::Cancelled) => Self::Cancelled,
+            Some(
                 ToolFailureCategory::InvalidArguments
                 | ToolFailureCategory::Unavailable
                 | ToolFailureCategory::Transient
                 | ToolFailureCategory::Permanent
-                | ToolFailureCategory::PartialSideEffect => Self::Failed,
-            },
-        )
+                | ToolFailureCategory::PartialSideEffect,
+            ) => Self::Failed,
+            None if result.success => Self::Succeeded,
+            None => Self::Failed,
+        }
     }
 }
 
@@ -437,5 +432,51 @@ impl ArtifactPageRequest<'_> {
             next_cursor,
             complete,
         })
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_failure_takes_precedence_over_the_legacy_success_flag() {
+        let mut result = ToolResult::success("ok");
+        assert_eq!(
+            ToolExecutionStatus::result_status(&result),
+            ToolExecutionStatus::Succeeded
+        );
+        result.success = false;
+        assert_eq!(
+            ToolExecutionStatus::result_status(&result),
+            ToolExecutionStatus::Failed
+        );
+        for (category, expected) in [
+            (ToolFailureCategory::Timeout, ToolExecutionStatus::TimedOut),
+            (
+                ToolFailureCategory::Cancelled,
+                ToolExecutionStatus::Cancelled,
+            ),
+            (
+                ToolFailureCategory::InvalidArguments,
+                ToolExecutionStatus::Failed,
+            ),
+            (
+                ToolFailureCategory::Unavailable,
+                ToolExecutionStatus::Failed,
+            ),
+            (ToolFailureCategory::Transient, ToolExecutionStatus::Failed),
+            (ToolFailureCategory::Permanent, ToolExecutionStatus::Failed),
+            (
+                ToolFailureCategory::PartialSideEffect,
+                ToolExecutionStatus::Failed,
+            ),
+        ] {
+            let mut failure = ToolResult::failure(category, "test");
+            for success in [false, true] {
+                failure.success = success;
+                assert_eq!(ToolExecutionStatus::result_status(&failure), expected);
+            }
+        }
     }
 }

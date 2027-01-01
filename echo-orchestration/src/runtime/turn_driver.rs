@@ -2434,9 +2434,9 @@ mod tests {
         let mut drained = input.clone();
         let mut settled = input.clone();
         for result in [
-            futures::poll!(Box::pin(accepted.wait_for_accepted()).as_mut()),
-            futures::poll!(Box::pin(drained.wait_for_drained()).as_mut()),
-            futures::poll!(Box::pin(settled.wait_for_turn_settled()).as_mut()),
+            futures::poll!(std::pin::pin!(accepted.wait_for_accepted())),
+            futures::poll!(std::pin::pin!(drained.wait_for_drained())),
+            futures::poll!(std::pin::pin!(settled.wait_for_turn_settled())),
         ] {
             assert!(matches!(result,
                 std::task::Poll::Ready(Err(ReactError::ExecutionNotSettled { run_id, execution_id }))
@@ -2571,7 +2571,7 @@ mod tests {
             input.state(),
         );
         let held_effect = tokio::fs::read(&physical.effect).await;
-        let observed_input = futures::poll!(Box::pin(input.wait_for_turn_settled()).as_mut());
+        let observed_input = futures::poll!(std::pin::pin!(input.wait_for_turn_settled()));
         if cancel_after_observation {
             cancel.cancel();
             // Poll this exact owner while its source terminal remains held,
