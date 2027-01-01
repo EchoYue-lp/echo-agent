@@ -67,6 +67,7 @@ The current runnable demos are:
 - `demo68_human_gate.rs`
 - `demo70_scheduler.rs`
 - `demo72_acp_agent_adapter.rs`
+- `demo73_acp_sessions.rs`（启用 `acp,testing`，演示受管会话创建、恢复和删除）
 
 ## Comprehensive Examples
 
@@ -133,6 +134,6 @@ terminology.
 
 ## 具名退役的历史示例
 
-当前清单保留44个独立demo与20个确定性合同源。A2A专属demo23与LSP专属demo55已随
+当前清单保留45个独立demo与20个确定性合同源。A2A专属demo23与LSP专属demo55已随
 已批准能力退出，旧源码可在固定pre-retirement-2026-10-24 tag只读对照；不恢复当前Cargo
 目标或把专属测试删除算作保留行为已通过。其它每个保留demo仍须在本索引恰好出现一次。

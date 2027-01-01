@@ -1008,9 +1008,10 @@ fn example_manifest_lists_every_demo_once() -> Result<(), Box<dyn std::error::Er
     let sources = demo_sources()?;
     assert_eq!(
         sources.len(),
-        44 + 20,
+        45 + 20,
         "unexpected retained demo source count"
     );
+    assert!(sources.contains_key("demo73_acp_sessions.rs"));
     for retired in ["demo23_a2a.rs", "demo55_lsp_tools.rs"] {
         assert!(
             !sources.contains_key(retired),
