@@ -407,7 +407,8 @@ pub struct MemoryReviewer {
 /// Tunable knobs for a review pass.
 #[derive(Debug, Clone)]
 pub struct ReviewConfig {
-    /// Run a review when the session ends. Default: `false`.
+    /// Run a review when the session ends. Default: `true` for product session
+    /// owners that call `on_session_end`.
     pub review_on_session_end: bool,
     /// Cap on conflict proposals returned per pass. Default: `10`.
     pub max_conflicts_per_review: usize,
@@ -423,7 +424,7 @@ pub struct ReviewConfig {
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
-            review_on_session_end: false,
+            review_on_session_end: true,
             max_conflicts_per_review: 10,
             max_conflict_members: 16,
             detect_skill_candidates: true,
@@ -742,7 +743,7 @@ mod tests {
     #[test]
     fn review_defaults_are_manual_and_proposal_only() {
         let config = ReviewConfig::default();
-        assert!(!config.review_on_session_end);
+        assert!(config.review_on_session_end);
         assert_eq!(config.max_conflicts_per_review, 10);
         assert_eq!(config.max_conflict_members, 16);
     }
