@@ -289,6 +289,17 @@ impl TriggerDetector {
         let failure = ctx.last_tool_failure.as_ref()?;
         let success = ctx.last_tool_success.as_ref()?;
 
+        // Producers normally update these records in order. When a caller
+        // restores or combines state, retain the guard and only infer order
+        // when both timestamps are parseable RFC3339 values.
+        if let (Ok(failure_at), Ok(success_at)) = (
+            chrono::DateTime::parse_from_rfc3339(&failure.timestamp),
+            chrono::DateTime::parse_from_rfc3339(&success.timestamp),
+        ) && success_at <= failure_at
+        {
+            return None;
+        }
+
         // The success must come after the failure and use a different approach
         // (different tool or different input)
         let different_approach = success.tool_name != failure.tool_name
@@ -337,20 +348,24 @@ impl TriggerDetector {
             return None;
         }
 
-        // Group sequences by (tool_name, session_id) to find repeated patterns
-        let mut tool_counts: HashMap<String, usize> = HashMap::new();
+        // Count distinct sessions per tool so three calls in one session do
+        // not masquerade as a cross-session reusable workflow.
+        let mut tool_sessions: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
         for seq in &ctx.tool_sequences {
-            *tool_counts.entry(seq.tool_name.clone()).or_insert(0) += 1;
+            tool_sessions
+                .entry(seq.tool_name.clone())
+                .or_default()
+                .insert(seq.session_id.clone());
         }
 
-        // Find the most repeated tool sequence (≥3 occurrences)
-        let most_repeated = tool_counts
+        // Find the most repeated tool use across distinct sessions (≥3).
+        let most_repeated = tool_sessions
             .iter()
-            .filter(|&(_, &count)| count >= 3)
-            .max_by_key(|&(_, &count)| count)?;
+            .filter(|(_, sessions)| sessions.len() >= 3)
+            .max_by_key(|(_, sessions)| sessions.len())?;
 
         let tool_name = most_repeated.0.clone();
-        let count = *most_repeated.1;
+        let count = most_repeated.1.len();
 
         let content = format!(
             "Repeated workflow pattern: tool '{}' used {} times across sessions",
@@ -766,6 +781,27 @@ mod tests {
             !matches
                 .iter()
                 .any(|m| m.source == MemorySource::RepeatedWorkflow)
+        );
+    }
+
+    #[test]
+    fn test_repeated_workflow_requires_distinct_sessions() {
+        let detector = TriggerDetector::new();
+        let ctx = TriggerContext {
+            tool_sequences: (0..4)
+                .map(|index| ToolSequenceRecord {
+                    tool_name: "search_paper".to_string(),
+                    session_id: "same-session".to_string(),
+                    timestamp: format!("2026-06-15T10:{index:02}:00Z"),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(
+            !detector
+                .detect(&ctx)
+                .iter()
+                .any(|item| item.source == MemorySource::RepeatedWorkflow)
         );
     }
 
