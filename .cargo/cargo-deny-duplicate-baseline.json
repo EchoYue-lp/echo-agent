@@ -2,7 +2,7 @@
   "schema_version": 1,
   "authorization": "ACCEPTED_BY_HUMAN",
   "repository": "EchoYue-lp/echo-agent",
-  "lock_sha256": "9ada36d1582b8f538faeee93eacb1b453bfa9fbf090e5372681bbd9067577827",
+  "lock_sha256": "392e24c4fc9d51871b53850d35acc3f69f4fd7ec6a998e90b34f44dcf1aa63b2",
   "policy_sha256": "ae97ec38fe466cecc6144b974e6ae3a20746b61eaa0f4a7e09167c82886af854",
   "tool_version": "cargo-deny 0.20.2",
   "command": [
@@ -181,11 +181,11 @@
       "name": "html5ever",
       "identities": [
         {
-          "version": "0.31.0",
+          "version": "0.39.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
-          "version": "0.39.0",
+          "version": "0.40.1",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
@@ -207,11 +207,11 @@
       "name": "markup5ever",
       "identities": [
         {
-          "version": "0.16.2",
+          "version": "0.39.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
-          "version": "0.39.0",
+          "version": "0.40.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
@@ -233,15 +233,15 @@
       "name": "phf",
       "identities": [
         {
-          "version": "0.11.3",
-          "source": "registry+https://github.com/rust-lang/crates.io-index"
-        },
-        {
           "version": "0.12.1",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
           "version": "0.13.1",
+          "source": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "version": "0.14.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
@@ -250,11 +250,11 @@
       "name": "phf_codegen",
       "identities": [
         {
-          "version": "0.11.3",
+          "version": "0.13.1",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
-          "version": "0.13.1",
+          "version": "0.14.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
@@ -263,11 +263,11 @@
       "name": "phf_generator",
       "identities": [
         {
-          "version": "0.11.3",
+          "version": "0.13.1",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
-          "version": "0.13.1",
+          "version": "0.14.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
@@ -276,15 +276,15 @@
       "name": "phf_shared",
       "identities": [
         {
-          "version": "0.11.3",
-          "source": "registry+https://github.com/rust-lang/crates.io-index"
-        },
-        {
           "version": "0.12.1",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
           "version": "0.13.1",
+          "source": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "version": "0.14.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
@@ -461,7 +461,7 @@
       "name": "string_cache",
       "identities": [
         {
-          "version": "0.8.9",
+          "version": "0.11.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
@@ -474,7 +474,7 @@
       "name": "string_cache_codegen",
       "identities": [
         {
-          "version": "0.5.4",
+          "version": "0.11.2",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
@@ -492,19 +492,6 @@
         },
         {
           "version": "3.0.3",
-          "source": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "name": "tendril",
-      "identities": [
-        {
-          "version": "0.4.3",
-          "source": "registry+https://github.com/rust-lang/crates.io-index"
-        },
-        {
-          "version": "0.5.1",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
@@ -552,11 +539,11 @@
       "name": "web_atoms",
       "identities": [
         {
-          "version": "0.1.3",
+          "version": "0.2.6",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         },
         {
-          "version": "0.2.6",
+          "version": "0.3.0",
           "source": "registry+https://github.com/rust-lang/crates.io-index"
         }
       ]
